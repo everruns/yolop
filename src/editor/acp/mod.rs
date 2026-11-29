@@ -277,6 +277,42 @@ mod tests {
         settings: Arc<SettingsStore>,
     }
 
+    struct AdmissionFactory {
+        inner: ScriptedFactory,
+        session: Arc<std::sync::Mutex<Option<everruns::Session>>>,
+    }
+
+    #[async_trait]
+    impl RuntimeFactory for AdmissionFactory {
+        async fn session_exists(&self, id: RuntimeSessionId) -> bool {
+            self.inner.session_exists(id).await
+        }
+
+        async fn build(
+            &self,
+            cwd: PathBuf,
+            resume_session_id: Option<RuntimeSessionId>,
+            client_mcp_servers: ScopedMcpServers,
+            tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
+            ask_user: Arc<dyn everruns_core::builtins::ask_user::AskUser>,
+            extras: SessionExtras,
+        ) -> Result<BuiltRuntime> {
+            let built = self
+                .inner
+                .build(
+                    cwd,
+                    resume_session_id,
+                    client_mcp_servers,
+                    tool_approver,
+                    ask_user,
+                    extras,
+                )
+                .await?;
+            *self.session.lock().unwrap() = Some(built.handles.session.clone());
+            Ok(built)
+        }
+    }
+
     #[async_trait]
     impl RuntimeFactory for ScriptedFactory {
         async fn session_exists(&self, session_id: RuntimeSessionId) -> bool {
@@ -3548,6 +3584,126 @@ mod tests {
         .await;
         let (closed, _) = v2_until_response(&mut w, &mut reader, 6, "").await;
         assert!(closed.get("result").is_some(), "{closed}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_queued_retries_recheck_native_admission_before_echoing() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let factory = Arc::new(AdmissionFactory {
+            inner: ScriptedFactory {
+                config: one_bash_call(),
+                sessions_dir: sessions.path().to_path_buf(),
+                settings: Arc::new(SettingsStore::open(sessions.path().join("settings.toml"))),
+            },
+            session: captured.clone(),
+        });
+        let (mut w, agent_r) = tokio::io::duplex(64 * 1024);
+        let (agent_w, client_r) = tokio::io::duplex(64 * 1024);
+        let _server = tokio::spawn(async move { serve(agent_r, agent_w, factory).await });
+        let mut reader = BufReader::new(client_r).lines();
+        v2_initialize(&mut w, &mut reader).await;
+        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+        let id = &created["result"]["sessionId"];
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/set_config_option",
+            "params":{"sessionId":id,"configId":"mode","type":"id","value":"protective"}}),
+        )
+        .await;
+        v2_until_response(&mut w, &mut reader, 2, "").await;
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+            "params":{"sessionId":id,"prompt":[{"type":"text","text":"go"}]}}),
+        )
+        .await;
+        v2_until_response(&mut w, &mut reader, 3, "").await;
+        let permission = loop {
+            let message = next_json(&mut reader).await;
+            if message["method"] == "session/request_permission" {
+                break message;
+            }
+        };
+
+        // The retry-capacity rejection proves the earlier 64 attempts have
+        // reached the held queue, without relying on a scheduler delay.
+        for request in 10..75 {
+            send_json(
+                &mut w,
+                json!({"jsonrpc":"2.0","id":request,"method":"session/prompt",
+                "params":{"sessionId":id,"idempotencyKey":"external-insertion",
+                "prompt":[{"type":"text","text":"held retry"}]}}),
+            )
+            .await;
+        }
+        loop {
+            let message = next_json(&mut reader).await;
+            if message.get("error").is_some() {
+                assert!(
+                    message["error"]["data"]
+                        .as_str()
+                        .unwrap()
+                        .contains("capacity"),
+                    "{message}"
+                );
+                break;
+            }
+        }
+        let native = captured.lock().unwrap().clone().unwrap();
+        let namespace = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            b"https://everruns.com/admission/v1",
+        );
+        let namespace = uuid::Uuid::new_v5(&namespace, native.session_id().uuid().as_bytes());
+        let message_id: everruns::MessageId =
+            uuid::Uuid::new_v5(&namespace, b"external-insertion").into();
+        native
+            .send_with_id(message_id, "Inserted outside the held ACP queue")
+            .await
+            .unwrap();
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":permission["id"],
+            "result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
+        )
+        .await;
+
+        let mut responses = 0;
+        let mut idle = false;
+        while responses < 64 || !idle {
+            let message = next_json(&mut reader).await;
+            if message["id"]
+                .as_i64()
+                .is_some_and(|n| (10..75).contains(&n))
+            {
+                assert_eq!(
+                    message["result"]["messageId"],
+                    message_id.to_string(),
+                    "{message}"
+                );
+                responses += 1;
+            }
+            let update = &message["params"]["update"];
+            assert_ne!(
+                update["sessionUpdate"], "user_message",
+                "held retry duplicated the native insertion: {message}"
+            );
+            idle |= update["sessionUpdate"] == "state_update" && update["state"] == "idle";
+        }
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":80,"method":"session/close","params":{"sessionId":id}}),
+        )
+        .await;
+        assert!(
+            v2_until_response(&mut w, &mut reader, 80, "allow_once")
+                .await
+                .0
+                .get("result")
+                .is_some()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

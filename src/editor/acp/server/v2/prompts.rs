@@ -46,21 +46,14 @@ pub(super) async fn enqueue<F: RuntimeFactory>(
         .map(|key| submission_id(session.handles.session_id, key.as_str()))
         .unwrap_or_default();
     if keyed {
-        let command = link.with_state(&session.acp_id, |state| {
-            state.command_messages.contains(&id)
-        });
-        match session.handles.session.admission(id).await {
-            Ok(Some(_)) => {
+        match already_inserted(&link, &session, id).await {
+            Ok(true) => {
                 let _ = responder.respond(s::PromptResponse::new(id.to_string()));
                 return;
             }
-            Ok(None) if command => {
-                let _ = responder.respond(s::PromptResponse::new(id.to_string()));
-                return;
-            }
-            Ok(None) => {}
+            Ok(false) => {}
             Err(error) => {
-                let _ = responder.respond_with_error(internal_error(error.to_string()));
+                let _ = responder.respond_with_error(error);
                 return;
             }
         }
@@ -143,6 +136,25 @@ pub(super) async fn enqueue<F: RuntimeFactory>(
     }
 }
 
+async fn already_inserted(
+    link: &Link,
+    session: &super::super::Session,
+    id: MessageId,
+) -> Result<bool, agent_client_protocol::Error> {
+    if link.with_state(&session.acp_id, |state| {
+        state.command_messages.contains(&id)
+    }) {
+        return Ok(true);
+    }
+    session
+        .handles
+        .session
+        .admission(id)
+        .await
+        .map(|admission| admission.is_some())
+        .map_err(|error| internal_error(error.to_string()))
+}
+
 async fn process<F: RuntimeFactory>(
     server: &Arc<Server<F>>,
     link: &Link,
@@ -165,6 +177,22 @@ async fn process<F: RuntimeFactory>(
             Err(agent_client_protocol::Error::request_cancelled()),
         );
         return;
+    }
+    if pending.keyed {
+        // A native submitter can accept this identity while it is held. The
+        // enqueue-time lookup cannot authorize another echo or observation.
+        match already_inserted(link, session, pending.id).await {
+            Ok(false) => {}
+            accepted => {
+                link.answer_prompt(
+                    &session.acp_id,
+                    pending.id,
+                    pending.generation,
+                    accepted.map(|_| ()),
+                );
+                return;
+            }
+        }
     }
     // Native admission can start work immediately, including permission asks.
     // Establish foreground state before any of those updates can arrive.
