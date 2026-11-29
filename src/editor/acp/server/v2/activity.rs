@@ -368,8 +368,8 @@ mod tests {
         assert!(
             patch.starts_with(&format!(
                 "diff --git {} {}\n",
-                edited.display(),
-                edited.display()
+                quote_path(&edited.to_string_lossy()),
+                quote_path(&edited.to_string_lossy())
             )),
             "{patch}"
         );
