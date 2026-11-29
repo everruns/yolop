@@ -72,9 +72,8 @@ pub(super) async fn enqueue<F: RuntimeFactory>(
         && command.name == "setup"
         && command.args.split_whitespace().next() == Some("token")
     {
-        let _ = responder.respond_with_error(invalid_params(
-            "API keys cannot be entered over ACP; configure the provider key in the agent process environment",
-        ));
+        let _ = responder
+            .respond_with_error(invalid_params(super::super::setup_token_guidance(server)));
         return;
     }
     let input = match prompt_input(&session.model, &blocks) {

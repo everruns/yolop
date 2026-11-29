@@ -443,6 +443,10 @@ mod tests {
 
     #[async_trait]
     impl RuntimeFactory for SetupHintFactory {
+        fn auth_methods(&self) -> Vec<AuthMethod> {
+            advertised_auth_methods(true)
+        }
+
         async fn session_exists(&self, session_id: RuntimeSessionId) -> bool {
             self.inner.session_exists(session_id).await
         }
@@ -3770,52 +3774,79 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_rejects_unsupported_input_without_insertion() {
-        let sessions = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
-        let (mut w, mut reader, _server) =
-            start_raw_server(fixed("hello"), sessions.path().to_path_buf());
-        v2_initialize(&mut w, &mut reader).await;
-        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
-        let id = &created["result"]["sessionId"];
-        for (request, prompt) in [
-            (2, json!([])),
-            (
-                3,
-                json!([{"type":"audio","data":"","mimeType":"audio/wav"}]),
-            ),
-            (
-                6,
-                json!([{"type":"text","text":"/setup token openai sk-fixture-do-not-log"}]),
-            ),
-        ] {
+        for setup_page in [false, true] {
+            let sessions = tempfile::tempdir().unwrap();
+            let cwd = tempfile::tempdir().unwrap();
+            let (mut w, mut reader, _server) = if setup_page {
+                let factory = Arc::new(SetupHintFactory {
+                    inner: ScriptedFactory {
+                        config: fixed("hello"),
+                        sessions_dir: sessions.path().to_path_buf(),
+                        settings: Arc::new(SettingsStore::open(
+                            sessions.path().join("settings.toml"),
+                        )),
+                    },
+                    url: "http://127.0.0.1:65000/setup?t=guidance-test".into(),
+                });
+                let (client_w, agent_r) = tokio::io::duplex(64 * 1024);
+                let (agent_w, client_r) = tokio::io::duplex(64 * 1024);
+                let server = tokio::spawn(async move { serve(agent_r, agent_w, factory).await });
+                (client_w, BufReader::new(client_r).lines(), server)
+            } else {
+                start_raw_server(fixed("hello"), sessions.path().to_path_buf())
+            };
+            v2_initialize(&mut w, &mut reader).await;
+            let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+            let id = &created["result"]["sessionId"];
+            for (request, prompt) in [
+                (2, json!([])),
+                (
+                    3,
+                    json!([{"type":"audio","data":"","mimeType":"audio/wav"}]),
+                ),
+                (
+                    6,
+                    json!([{"type":"text","text":"/setup token openai sk-fixture-do-not-log"}]),
+                ),
+            ] {
+                send_json(
+                    &mut w,
+                    json!({"jsonrpc":"2.0","id":request,"method":"session/prompt",
+                "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":prompt}}),
+                )
+                .await;
+                let (rejected, seen) = v2_until_response(&mut w, &mut reader, request, "").await;
+                assert_eq!(rejected["error"]["code"], -32602);
+                if request == 6 {
+                    let guidance = rejected["error"]["data"].as_str().unwrap();
+                    assert_eq!(guidance.contains("/setup login"), setup_page, "{guidance}");
+                    assert_eq!(
+                        guidance.contains("agent process environment"),
+                        !setup_page,
+                        "{guidance}"
+                    );
+                }
+                assert!(v2_updates(&seen, "user_message").is_empty());
+                assert!(
+                    !serde_json::to_string(&(rejected, seen))
+                        .unwrap()
+                        .contains("sk-fixture-do-not-log")
+                );
+            }
+            send_json(&mut w, json!({"jsonrpc":"2.0","id":4,"method":"session/prompt",
+            "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":[{"type":"text","text":"hi"}]}})).await;
+            let (accepted, _) = v2_until_response(&mut w, &mut reader, 4, "").await;
+            assert!(accepted["result"]["messageId"].is_string());
+            v2_until_idle(&mut w, &mut reader, "").await;
             send_json(
                 &mut w,
-                json!({"jsonrpc":"2.0","id":request,"method":"session/prompt",
-                "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":prompt}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"terminal/cancel",
+            "params":{"sessionId":"missing","terminalId":"missing"}}),
             )
             .await;
-            let (rejected, seen) = v2_until_response(&mut w, &mut reader, request, "").await;
-            assert_eq!(rejected["error"]["code"], -32602);
-            assert!(v2_updates(&seen, "user_message").is_empty());
-            assert!(
-                !serde_json::to_string(&(rejected, seen))
-                    .unwrap()
-                    .contains("sk-fixture-do-not-log")
-            );
+            let (rejected, _) = v2_until_response(&mut w, &mut reader, 5, "").await;
+            assert_eq!(rejected["error"]["code"], -32002);
         }
-        send_json(&mut w, json!({"jsonrpc":"2.0","id":4,"method":"session/prompt",
-            "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":[{"type":"text","text":"hi"}]}})).await;
-        let (accepted, _) = v2_until_response(&mut w, &mut reader, 4, "").await;
-        assert!(accepted["result"]["messageId"].is_string());
-        v2_until_idle(&mut w, &mut reader, "").await;
-        send_json(
-            &mut w,
-            json!({"jsonrpc":"2.0","id":5,"method":"terminal/cancel",
-            "params":{"sessionId":"missing","terminalId":"missing"}}),
-        )
-        .await;
-        let (rejected, _) = v2_until_response(&mut w, &mut reader, 5, "").await;
-        assert_eq!(rejected["error"]["code"], -32002);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

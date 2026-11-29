@@ -1554,6 +1554,19 @@ fn parse_shell_shortcut(rest: &str) -> ParsedCommand {
     }
 }
 
+fn setup_token_guidance<F: RuntimeFactory>(server: &Server<F>) -> &'static str {
+    let setup_page_offered = server
+        .factory
+        .auth_methods()
+        .iter()
+        .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
+    if setup_page_offered {
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; run `/setup login` to open the local setup page instead"
+    } else {
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
+    }
+}
+
 async fn run_slash_command<F: RuntimeFactory>(
     server: &Arc<Server<F>>,
     peer: Arc<Peer>,
@@ -1569,19 +1582,9 @@ async fn run_slash_command<F: RuntimeFactory>(
         return stop_reason;
     }
     if name == "setup" && args.split_whitespace().next() == Some("token") {
-        let setup_page_offered = server
-            .factory
-            .auth_methods()
-            .iter()
-            .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
-        let guidance = if setup_page_offered {
-            "API keys cannot be entered over ACP because the protocol does not provide secure secret input; run `/setup login` to open the local setup page instead"
-        } else {
-            "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
-        };
         peer.session_update(
             &session.acp_id,
-            SessionUpdate::AgentMessageChunk(protocol::text_chunk(guidance)),
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(setup_token_guidance(server))),
         );
         return StopReason::EndTurn;
     }
