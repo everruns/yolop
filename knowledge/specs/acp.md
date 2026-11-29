@@ -10,6 +10,8 @@ Status: v1 and v2 Preview agent adapters (stdio transport). Keyed prompts use
 native durable admission receipts. The key-to-message mapping matches the
 companion Everruns `IdempotencyKey` contract; replace the compatibility mapping
 with that type when the aligned published dependency family includes it.
+Local-command receipt retention is bounded per live session; reaching the bound
+rejects new keyed commands rather than forgetting earlier keys and rerunning retries.
 
 ## Why
 

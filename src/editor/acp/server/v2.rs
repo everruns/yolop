@@ -69,6 +69,10 @@ pub(in crate::editor::acp) struct Link {
     next_id: AtomicU64,
 }
 
+// Live-only command receipts cannot be evicted without allowing a retry to run
+// twice. Refuse new keyed commands at the bound instead of growing forever.
+const MAX_COMMAND_RECEIPTS: usize = 4096;
+
 #[derive(Default)]
 struct LinkSession {
     enqueue_gate: Arc<tokio::sync::Mutex<()>>,
@@ -645,6 +649,21 @@ impl Link {
 }
 
 impl LinkSession {
+    fn remember_command(
+        &mut self,
+        id: everruns::MessageId,
+    ) -> Result<(), agent_client_protocol::Error> {
+        if !self.command_messages.contains(&id)
+            && self.command_messages.len() >= MAX_COMMAND_RECEIPTS
+        {
+            return Err(internal_error(
+                "command key capacity reached; close and reopen the session",
+            ));
+        }
+        self.command_messages.insert(id);
+        Ok(())
+    }
+
     fn close_messages(&mut self) {
         if let Some(id) = self.agent_message.take() {
             self.last_agent_message = Some(id);
@@ -1734,6 +1753,27 @@ pub(in crate::editor::acp) fn list_saved_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_receipts_refuse_growth_without_forgetting_existing_keys() {
+        let mut state = LinkSession::default();
+        for seed in 0..MAX_COMMAND_RECEIPTS {
+            state
+                .remember_command(everruns::MessageId::from_seed(seed as u128))
+                .unwrap();
+        }
+        assert!(
+            state
+                .remember_command(everruns::MessageId::from_seed(MAX_COMMAND_RECEIPTS as u128))
+                .is_err()
+        );
+        assert!(
+            state
+                .remember_command(everruns::MessageId::from_seed(0))
+                .is_ok()
+        );
+        assert_eq!(state.command_messages.len(), MAX_COMMAND_RECEIPTS);
+    }
 
     fn translate(state: &mut LinkSession, update: v1s::SessionUpdate) -> Value {
         let mut updates = translate_all(state, update);

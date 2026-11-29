@@ -229,10 +229,15 @@ async fn process<F: RuntimeFactory>(
             .metadata
             .get_or_insert_default()
             .insert("yolop.observe_admission".into(), json!(pending.id));
-    } else if pending.keyed {
-        link.with_state(&session.acp_id, |state| {
-            state.command_messages.insert(pending.id);
-        });
+    } else if pending.keyed
+        && let Err(error) =
+            link.with_state(&session.acp_id, |state| state.remember_command(pending.id))
+    {
+        link.failed(&session.acp_id, error.message.clone());
+        link.answer_prompt(&session.acp_id, pending.id, pending.generation, Err(error));
+        peer.work_finished(&session.acp_id, StopReason::EndTurn)
+            .await;
+        return;
     }
     // Insertion is now authoritative (or explicitly live-only for a local command).
     link.user_message(&session.acp_id, &pending.id.to_string(), pending.content);

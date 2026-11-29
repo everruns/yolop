@@ -4,7 +4,8 @@
 
 ACP v2 keys reuse native Everruns admission receipts and message identities.
 The adapter holds busy prompts until insertion, cancels held retries together,
-and marks replay's end.
+and marks replay's end. Live command receipt limits reject new keys without
+forgetting earlier retries.
 Retained user message IDs survive reconnects. Failure states, absolute diff
 paths, input validation, and resumed client environment replacement follow the
 Preview contract. The adapter stays on its aligned published dependency family
