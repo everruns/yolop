@@ -124,7 +124,7 @@ yolop into buzz    # wire up Buzz Desktop
 yolop --acp        # speak ACP over stdio, for any other ACP client
 ```
 
-`yolop --acp` speaks ACP v1 and the draft v2, picking whichever the client asks for, so clients that only accept v2 agents, such as Zed's Delta, can run it too.
+`yolop --acp` speaks ACP v1 and v2 Preview, picking whichever the client asks for, so clients that only accept v2 agents, such as Zed's Delta, can run it too. V2 prompt retries reuse the original native message identity, including after reconnecting, and history replay preserves those identities.
 
 The same agent, hosted where your code already is.
 

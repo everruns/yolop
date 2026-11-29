@@ -84,12 +84,29 @@ impl Translator {
                 {
                     return Vec::new();
                 }
-                match data.message.text().map(str::trim) {
-                    Some(text) if !text.is_empty() => {
-                        vec![SessionUpdate::UserMessageChunk(protocol::text_chunk(text))]
-                    }
-                    _ => Vec::new(),
-                }
+                data.message
+                    .content
+                    .iter()
+                    .filter_map(|part| {
+                        let block = match part {
+                            ContentPart::Text(text) if !text.text.is_empty() => {
+                                protocol::text_block(&text.text)
+                            }
+                            ContentPart::Image(image) => ContentBlock::Image(ImageContent::new(
+                                image.base64.clone()?,
+                                image.media_type.clone()?,
+                            )),
+                            _ => return None,
+                        };
+                        Some(SessionUpdate::UserMessageChunk(
+                            protocol::ContentChunk::new(block).message_id(
+                                agent_client_protocol::v1::schema::MessageId::new(
+                                    data.message.id.to_string(),
+                                ),
+                            ),
+                        ))
+                    })
+                    .collect()
             }
             // The engine's completion check: say when it continued the turn,
             // ran out of continuations, or could not review.
@@ -120,9 +137,13 @@ impl Translator {
                     return Vec::new();
                 }
                 self.current_message_streamed = true;
-                vec![SessionUpdate::AgentMessageChunk(protocol::text_chunk(
-                    &data.delta,
-                ))]
+                vec![SessionUpdate::AgentMessageChunk(
+                    protocol::text_chunk(&data.delta).message_id(
+                        agent_client_protocol::v1::schema::MessageId::new(
+                            data.message_id.to_string(),
+                        ),
+                    ),
+                )]
             }
             EventData::OutputMessageCompleted(data) => {
                 if self.current_message_streamed {
@@ -138,7 +159,15 @@ impl Translator {
                     .or_else(|| data.message.text())
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
-                    .map(|text| vec![SessionUpdate::AgentMessageChunk(protocol::text_chunk(text))])
+                    .map(|text| {
+                        vec![SessionUpdate::AgentMessageChunk(
+                            protocol::text_chunk(text).message_id(
+                                agent_client_protocol::v1::schema::MessageId::new(
+                                    data.message.id.to_string(),
+                                ),
+                            ),
+                        )]
+                    })
                     .unwrap_or_default();
                 if data.message.has_tool_calls() {
                     if !self.replay_history {
@@ -441,10 +470,11 @@ mod tests {
     #[test]
     fn streaming_deltas_become_message_chunks() {
         let mut t = Translator::new();
+        let message_id = MessageId::new();
         let updates = t.on_event(&event(EventData::OutputMessageDelta(
             OutputMessageDeltaData {
                 turn_id: TurnId::new(),
-                message_id: MessageId::new(),
+                message_id,
                 delta: "Hel".into(),
                 accumulated: "Hel".into(),
                 phase: None,
@@ -452,9 +482,11 @@ mod tests {
         )));
         assert_eq!(
             updates,
-            vec![SessionUpdate::AgentMessageChunk(protocol::text_chunk(
-                "Hel"
-            ))]
+            vec![SessionUpdate::AgentMessageChunk(
+                protocol::text_chunk("Hel").message_id(
+                    agent_client_protocol::v1::schema::MessageId::new(message_id.to_string())
+                )
+            )]
         );
     }
 
@@ -489,9 +521,11 @@ mod tests {
     #[test]
     fn completed_message_synthesised_when_not_streamed() {
         let mut t = Translator::new();
+        let message = RuntimeMessage::assistant("full answer");
+        let message_id = message.id;
         let updates = t.on_event(&event(EventData::OutputMessageCompleted(
             OutputMessageCompletedData {
-                message: RuntimeMessage::assistant("full answer"),
+                message,
                 metadata: None,
                 usage: None,
                 error_code: None,
@@ -501,20 +535,24 @@ mod tests {
         )));
         assert_eq!(
             updates,
-            vec![SessionUpdate::AgentMessageChunk(protocol::text_chunk(
-                "full answer"
-            ))]
+            vec![SessionUpdate::AgentMessageChunk(
+                protocol::text_chunk("full answer").message_id(
+                    agent_client_protocol::v1::schema::MessageId::new(message_id.to_string())
+                )
+            )]
         );
     }
 
     #[test]
     fn provider_authentication_failure_points_to_acp_setup() {
         let mut t = Translator::new();
+        let message = RuntimeMessage::assistant(
+            "There is a misconfiguration with the AI provider. Please contact support.",
+        );
+        let message_id = message.id;
         let updates = t.on_event(&event(EventData::OutputMessageCompleted(
             OutputMessageCompletedData {
-                message: RuntimeMessage::assistant(
-                    "There is a misconfiguration with the AI provider. Please contact support.",
-                ),
+                message,
                 metadata: None,
                 usage: None,
                 error_code: Some(
@@ -533,7 +571,7 @@ mod tests {
             updates,
             vec![SessionUpdate::AgentMessageChunk(protocol::text_chunk(
                 "Codex authentication failed. Run `/setup` to sign in again, or choose another connected model."
-            ))]
+            ).message_id(agent_client_protocol::v1::schema::MessageId::new(message_id.to_string())))]
         );
     }
 
@@ -566,6 +604,7 @@ mod tests {
                 arguments: json!({ "path": "src/acp/bridge.rs" }),
             }],
         );
+        let message_id = message.id;
         message.phase = Some(ExecutionPhase::Commentary);
         let updates = t.on_event(&event(EventData::OutputMessageCompleted(
             OutputMessageCompletedData {
@@ -580,9 +619,11 @@ mod tests {
 
         assert_eq!(
             updates,
-            vec![SessionUpdate::AgentMessageChunk(protocol::text_chunk(
-                "I’ll inspect the event bridge next."
-            ))]
+            vec![SessionUpdate::AgentMessageChunk(
+                protocol::text_chunk("I’ll inspect the event bridge next.").message_id(
+                    agent_client_protocol::v1::schema::MessageId::new(message_id.to_string())
+                )
+            )]
         );
     }
 
@@ -890,14 +931,33 @@ mod tests {
     #[test]
     fn replay_mode_emits_user_messages() {
         let mut t = Translator::for_replay();
+        let mut message = RuntimeMessage::user("prior prompt");
+        message
+            .content
+            .push(ContentPart::Image(ImageContentPart::from_base64(
+                "aGVsbG8=",
+                "image/png",
+            )));
+        let message_id = message.id;
         let updates = t.on_event(&event(EventData::InputMessage(
-            everruns_core::events::InputMessageData::new(RuntimeMessage::user("prior prompt")),
+            everruns_core::events::InputMessageData::new(message),
         )));
         assert_eq!(
             updates,
-            vec![SessionUpdate::UserMessageChunk(protocol::text_chunk(
-                "prior prompt"
-            ))]
+            vec![
+                SessionUpdate::UserMessageChunk(protocol::text_chunk("prior prompt").message_id(
+                    agent_client_protocol::v1::schema::MessageId::new(message_id.to_string())
+                )),
+                SessionUpdate::UserMessageChunk(
+                    protocol::ContentChunk::new(ContentBlock::Image(ImageContent::new(
+                        "aGVsbG8=",
+                        "image/png",
+                    )))
+                    .message_id(
+                        agent_client_protocol::v1::schema::MessageId::new(message_id.to_string())
+                    )
+                ),
+            ]
         );
     }
 

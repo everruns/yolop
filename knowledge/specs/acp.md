@@ -6,7 +6,12 @@ description: Defines the acp, agent client protocol support contract for Yolop.
 
 # ACP, Agent Client Protocol support
 
-Status: v1 and draft v2 implemented (agent side, stdio transport).
+Status: v1 and v2 Preview agent adapters (stdio transport). Keyed prompts use
+native durable admission receipts. The key-to-message mapping matches the
+companion Everruns `IdempotencyKey` contract; replace the compatibility mapping
+with that type when the aligned published dependency family includes it.
+Local-command receipt retention is bounded per live session; reaching the bound
+rejects new keyed commands rather than forgetting earlier keys and rerunning retries.
 
 ## Why
 
@@ -323,13 +328,12 @@ tool for the session; a rejection blocks the tool with an error the model sees.
 The gate only runs when the host can service an interactive prompt: the ACP
 server wires a client-backed approver, while the TUI and `--print` keep the
 soft-approval guidance alone. If the client cannot answer (no permission UI, or
-the connection is closing), the gate falls back to allowing so an editor without
-`session/request_permission` keeps working, the write blocklist on filesystem
-writes (see `knowledge/specs/maintenance.md`) remains the standing guardrail either way.
+the connection is closing), the gate returns `Unavailable` and fails closed.
+Unknown permission choices also reject the operation.
 
 ## Protocol v2
 
-ACP v2 is a draft. It is what Zed's Delta requires of external agents, and the
+ACP v2 is in Preview. It is what Zed's Delta requires of external agents, and the
 reason yolop speaks it before it is stable. Everything is in
 `src/editor/acp/server/v2.rs` (activity reporting in `v2/activity.rs`), as a translation layer over the v1 session core:
 the same runtime, turn loop, approvals, and slash commands, with v2 handlers
@@ -342,18 +346,18 @@ mapping requests onto the shared helpers and a `Link` translating each v1
 | `auth/login`, `auth/logout` | Login runs the same browser flows as v1 `authenticate`. Logout forgets the Codex grant and the stored OpenRouter key; keys from the environment stay. |
 | `session/new` | Returns the session id, `configOptions` (model, reasoning effort, `mode`) and `availableCommands`. No `modes`. An optional `systemPrompt` (text only) is appended to yolop's prompt as "Client instructions", or replaces it in `override` mode; profile instructions, tools, approvals and workspace context stay either way. |
 | `session/list` | Saved sessions with a recorded absolute workspace, newest first, filtered by `cwd` when given. No paging. |
-| `session/resume` | Rehydrates like v1 `session/load`. `replayFrom: {type: "start"}` replays history first; any other cursor is `-32602`. A current-state `state_update` precedes the response, which carries `configOptions` and `availableCommands`. `systemPrompt` applies as on `session/new`; yolop does not store it, so a client resends it. |
+| `session/resume` | Rehydrates like v1 `session/load`. `replayFrom: {type: "start"}` replays history first; any other cursor is `-32602`. Replay ends with `replay_complete`, followed by a current-state `state_update` before the response, which carries `configOptions` and `availableCommands`. `systemPrompt` applies as on `session/new`; yolop does not store it, so a client resends it. |
 | `session/close` | Cancels running work, waits for its final updates, then forgets the session. Later requests for it get `-32002`. |
 | `session/delete` | Closes the session if it is active, then removes its saved directory, so it leaves `session/list` and cannot be resumed. An unknown id is `-32002`. |
-| `session/prompt` | Validates, then answers `{messageId}` at once: the message is inserted, not finished. A `user_message` echo with that id follows, then the turn. Prompts for a busy session queue in order. An error response means nothing was inserted. |
-| `session/cancel` | Cancels the running turn, which ends in `idle` with `stopReason: cancelled`. |
+| `session/prompt` | Validates and holds busy-session input in receive order. Answers `{messageId}` only after native admission commits, without waiting for completion. The user echo and replay share that native ID. `idempotencyKey` uses Everruns' session-scoped first-insertion receipt; concurrent held retries share one insertion. Local commands retain live-only receipts on the connection. An error response means nothing was inserted. |
+| `session/cancel` | Cancels foreground work, which ends in `idle` with `stopReason: cancelled` before another turn. Held prompts and their retries receive `-32800`. Listed background work continues; close stops it too. |
 | `session/set_config_option` | `{configId, type: "id", value}` for `model`, `reasoning_effort`, and `mode`; returns every option. |
 
 Session state is reported with `state_update`: `running` when foreground work
 starts (a client prompt or a background wake turn), `requires_action` while a
 permission request or form elicitation waits on the person, and `idle` with the
-stop reason and the foreground work's token `usage` once no queued work
-remains. Background wake turns therefore show up in the client as work the
+stop reason and the foreground work's token `usage` before the next held prompt
+is inserted. Failed work ends with `stopReason: error` and a JSON-RPC error object. Background wake turns therefore show up in the client as work the
 agent started on its own, which v1 could not express.
 
 Every state update lists running background tasks (subagents, background
@@ -388,7 +392,7 @@ Tool activity v1 had no update for:
   content leads with the terminal reference.
 - **Diffs.** `write_file`, `edit_file`, `delete_file` and `apply_patch` end
   with a `diff` content item: per-file `operation` and `fileType`, plus a
-  `git_patch`. Decision: the diff compares file snapshots, not tool
+  `git_patch` with absolute, Git-quoted paths and no `a`/`b` prefixes. Decision: the diff compares file snapshots, not tool
   arguments. The approval hook's observer runs before every tool call, so the
   link reads each named file before the tool and again on completion; a
   failed or no-op edit reports nothing, only files inside the workspace are
@@ -413,7 +417,10 @@ are workspace beside `cwd`: file tools and search reach them by absolute path
 (policy sees `/workspace/roots/<n>`), shell commands may write them under
 `workspace-write` on every platform sandbox, and the environment context
 names them. A resume's list is the session's complete list, so a live session
-opened with another list is rebuilt. `session/list` does not report them.
+opened with another environment is rebuilt. The same replacement rule applies
+to `mcpServers`, `cwd`, and `systemPrompt`; omitted client MCP servers clear
+the earlier client set. Close joins the old wake poller before reopening its
+SQLite authority. `session/list` does not report them.
 
 Not implemented, and not advertised: replay cursors other than `start` (the
 spec defines no other).

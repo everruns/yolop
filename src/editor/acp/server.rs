@@ -429,6 +429,7 @@ struct Session {
     last_config_options: StdMutex<Option<Vec<SessionConfigOption>>>,
     /// Retained for the ACP session lifetime so due local schedules keep polling.
     task_registry: Arc<dyn everruns_core::session_task::SessionTaskRegistry>,
+    task_schedule_store: Arc<dyn everruns_core::session_services::SessionScheduleStore>,
     /// Serializes turns for this session. Both a client prompt and a background
     /// wake turn take it, so two `run_turn`s never overlap.
     turn_lock: tokio::sync::Mutex<()>,
@@ -468,7 +469,7 @@ struct Server<F: RuntimeFactory> {
     /// *before* `serve` returns. Without that join, a poller could outlive the
     /// connection and hold the session open while a later `serve` loads the same
     /// session id from disk — a data race on the session's on-disk state.
-    poller_handles: StdMutex<Vec<JoinHandle<()>>>,
+    poller_handles: StdMutex<HashMap<String, JoinHandle<()>>>,
     /// Whether a task is already awaiting the loopback setup page, so several
     /// sessions opened with nothing connected share one watcher.
     setup_page_watch: AtomicBool,
@@ -511,7 +512,7 @@ where
         factory,
         sessions: StdMutex::new(HashMap::new()),
         shutdown: shutdown_rx,
-        poller_handles: StdMutex::new(Vec::new()),
+        poller_handles: StdMutex::new(HashMap::new()),
         setup_page_watch: AtomicBool::new(false),
         settings_watch: AtomicBool::new(false),
         elicitation_forms: Arc::new(AtomicBool::new(false)),
@@ -704,7 +705,13 @@ where
     // then join them so each drops its `Arc<Session>` — and the runtime it holds
     // open — before `serve` returns.
     let _ = shutdown_tx.send(true);
-    let pollers: Vec<JoinHandle<()>> = server.poller_handles.lock().unwrap().drain(..).collect();
+    let pollers: Vec<JoinHandle<()>> = server
+        .poller_handles
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, handle)| handle)
+        .collect();
     for poller in pollers {
         let _ = poller.await;
     }
@@ -918,6 +925,7 @@ fn register_session<F: RuntimeFactory>(
         last_config_options: StdMutex::new(None),
         settings: built.settings,
         task_registry,
+        task_schedule_store: built.task_schedule_store.clone(),
         turn_lock: tokio::sync::Mutex::new(()),
         reported_background_tasks: StdMutex::new(HashSet::new()),
         closed: AtomicBool::new(false),
@@ -941,7 +949,11 @@ fn register_session<F: RuntimeFactory>(
         built.background_wake,
         server.shutdown.clone(),
     );
-    server.poller_handles.lock().unwrap().push(wake_drain);
+    server
+        .poller_handles
+        .lock()
+        .unwrap()
+        .insert(acp_id.clone(), wake_drain);
 
     acp_id
 }
@@ -1277,13 +1289,23 @@ async fn run_client_turn<F: RuntimeFactory>(
     blocks: &[protocol::ContentBlock],
     input: InputMessage,
 ) -> StopReason {
-    let mut prompt = protocol::prompt_text(blocks);
-
     // Serialize with any proactive background wake turn (and any other in-flight
     // prompt) so two turns never run for one session at once. Held for the whole
     // dispatch; `run_prompt` does not take the lock itself, so the poller can
     // reuse it under its own guard.
     let _turn = session.turn_lock.lock().await;
+    run_client_turn_locked(server, peer, session.clone(), blocks, input).await
+}
+
+/// The v2 prompt queue holds this lock through admission and final state.
+async fn run_client_turn_locked<F: RuntimeFactory>(
+    server: &Arc<Server<F>>,
+    peer: Arc<Peer>,
+    session: Arc<Session>,
+    blocks: &[protocol::ContentBlock],
+    input: InputMessage,
+) -> StopReason {
+    let mut prompt = protocol::prompt_text(blocks);
     if session.closed.load(Ordering::Acquire) {
         return StopReason::Cancelled;
     }
@@ -1299,7 +1321,11 @@ async fn run_client_turn<F: RuntimeFactory>(
         );
     }
     let mode_peer = peer.clone();
-    let parsed_command = parse_command_prompt(&prompt);
+    let observed = input
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.contains_key("yolop.observe_admission"));
+    let parsed_command = (!observed).then(|| parse_command_prompt(&prompt)).flatten();
     // Slash commands refresh options themselves when they change the model.
     let model_before = parsed_command.is_none().then(|| {
         (
@@ -1528,6 +1554,19 @@ fn parse_shell_shortcut(rest: &str) -> ParsedCommand {
     }
 }
 
+fn setup_token_guidance<F: RuntimeFactory>(server: &Server<F>) -> &'static str {
+    let setup_page_offered = server
+        .factory
+        .auth_methods()
+        .iter()
+        .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
+    if setup_page_offered {
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; run `/setup login` to open the local setup page instead"
+    } else {
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
+    }
+}
+
 async fn run_slash_command<F: RuntimeFactory>(
     server: &Arc<Server<F>>,
     peer: Arc<Peer>,
@@ -1543,19 +1582,9 @@ async fn run_slash_command<F: RuntimeFactory>(
         return stop_reason;
     }
     if name == "setup" && args.split_whitespace().next() == Some("token") {
-        let setup_page_offered = server
-            .factory
-            .auth_methods()
-            .iter()
-            .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
-        let guidance = if setup_page_offered {
-            "API keys cannot be entered over ACP because the protocol does not provide secure secret input; run `/setup login` to open the local setup page instead"
-        } else {
-            "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
-        };
         peer.session_update(
             &session.acp_id,
-            SessionUpdate::AgentMessageChunk(protocol::text_chunk(guidance)),
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(setup_token_guidance(server))),
         );
         return StopReason::EndTurn;
     }
@@ -1967,6 +1996,18 @@ async fn run_prompt(peer: Arc<Peer>, session: Arc<Session>, mut input: InputMess
             // The engine already reviewed the turn and continued it in place;
             // its notices streamed with the turn's events.
             report_completion_check(&session, &result).await;
+            if !result.success
+                && let PeerLink::V2(link) = &peer.link
+            {
+                link.failed(
+                    &session.acp_id,
+                    result
+                        .error
+                        .as_deref()
+                        .map(crate::runtime::session::turn_failure_message)
+                        .unwrap_or_else(|| "Agent work failed".to_string()),
+                );
+            }
             return stop;
         };
         input = crate::session_state::task_completion::tag_continuation(
@@ -2130,6 +2171,9 @@ async fn run_prompt_once(
             (StopReason::EndTurn, Some(result))
         }
         Ok(Err(err)) => {
+            if let PeerLink::V2(link) = &peer.link {
+                link.failed(&acp_id, format!("Agent work failed: {err}"));
+            }
             peer.session_update(
                 &acp_id,
                 SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(

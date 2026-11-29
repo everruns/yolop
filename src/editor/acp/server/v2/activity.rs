@@ -171,14 +171,15 @@ fn git_patch(path: &str, operation: &str, before: &Snapshot, after: &Snapshot) -
     let old_name = if operation == "add" {
         "/dev/null".to_string()
     } else {
-        format!("a{path}")
+        quote_path(path)
     };
     let new_name = if operation == "delete" {
         "/dev/null".to_string()
     } else {
-        format!("b{path}")
+        quote_path(path)
     };
-    let mut out = format!("diff --git a{path} b{path}\n");
+    let quoted = quote_path(path);
+    let mut out = format!("diff --git {quoted} {quoted}\n");
     match operation {
         "add" => out.push_str("new file mode 100644\n"),
         "delete" => out.push_str("deleted file mode 100644\n"),
@@ -194,6 +195,29 @@ fn git_patch(path: &str, operation: &str, before: &Snapshot, after: &Snapshot) -
     if !out.ends_with('\n') {
         out.push('\n');
     }
+    out
+}
+
+fn quote_path(path: &str) -> String {
+    if !path
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
+    {
+        return path.to_string();
+    }
+    use std::fmt::Write;
+    let mut out = String::from("\"");
+    for byte in path.bytes() {
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            32..=126 => out.push(char::from(byte)),
+            _ => {
+                let _ = write!(out, "\\{byte:03o}");
+            }
+        }
+    }
+    out.push('"');
     out
 }
 
@@ -239,7 +263,8 @@ pub(super) fn task_tool_call_id(task: &str) -> String {
 /// A `tool_call_update` that announces or updates a background task.
 pub(super) fn task_update(task: &SessionTask) -> Value {
     let status = match task.state {
-        SessionTaskState::Queued | SessionTaskState::AwaitingInput => "pending",
+        SessionTaskState::Queued => "pending",
+        SessionTaskState::AwaitingInput => "paused",
         SessionTaskState::Running => "in_progress",
         SessionTaskState::Succeeded => "completed",
         SessionTaskState::Failed => "failed",
@@ -340,10 +365,35 @@ mod tests {
             .collect();
         assert_eq!(operations, vec!["modify", "add", "delete"]);
         let patch = diff["patch"]["text"].as_str().unwrap();
+        assert!(
+            patch.starts_with(&format!(
+                "diff --git {} {}\n",
+                quote_path(&edited.to_string_lossy()),
+                quote_path(&edited.to_string_lossy())
+            )),
+            "{patch}"
+        );
         assert!(patch.contains("-two\n+TWO"), "{patch}");
         assert!(patch.contains("new file mode"), "{patch}");
         assert!(patch.contains("+++ /dev/null"), "{patch}");
         assert_eq!(diff["patch"]["format"], "git_patch");
+    }
+
+    #[test]
+    fn patch_headers_quote_unusual_absolute_paths() {
+        let patch = git_patch(
+            "/workspace/a b\t\".txt",
+            "modify",
+            &Snapshot::Text("old\n".into()),
+            &Snapshot::Text("new\n".into()),
+        );
+        assert!(
+            patch.starts_with(
+                "diff --git \"/workspace/a b\\011\\\".txt\" \"/workspace/a b\\011\\\".txt\"\n"
+            ),
+            "{patch}"
+        );
+        assert!(!patch.contains("a/workspace"));
     }
 
     #[test]
@@ -374,6 +424,12 @@ mod tests {
 
     #[test]
     fn background_tasks_are_tool_calls_that_settle_with_their_outcome() {
+        for (state, status) in [("queued", "pending"), ("awaiting_input", "paused")] {
+            let update = task_update(&task(state, None));
+            assert_eq!(update["status"], status);
+            let _: agent_client_protocol::v2::schema::SessionUpdate =
+                serde_json::from_value(update).unwrap();
+        }
         let running = task_update(&task("running", None));
         assert_eq!(running["toolCallId"], "task_task_1");
         assert_eq!(running["status"], "in_progress");

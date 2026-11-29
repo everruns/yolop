@@ -3542,6 +3542,22 @@ pub(crate) type ExtensionFactory =
     Arc<dyn Fn(&str) -> Result<Arc<dyn everruns_core::Capability>, String> + Send + Sync>;
 
 impl RuntimeHandles {
+    /// Commit an editor submission before acknowledging it. Observation later
+    /// waits on this admission rather than resubmitting its content.
+    pub(crate) async fn admit_input(
+        &self,
+        id: everruns::MessageId,
+        mut input: InputMessage,
+    ) -> anyhow::Result<everruns::SentMessage> {
+        self.host.sync_model(self.session_id).await?;
+        self.events.materializer().ensure()?;
+        input.metadata.get_or_insert_default().insert(
+            "yolop.frontend_host".into(),
+            serde_json::json!(self.host.profile.platform.instance),
+        );
+        Ok(self.session.send_with_id(id, input).await?)
+    }
+
     /// Stop trace forwarding and wait for each extension server to flush.
     ///
     /// Every host path that ends a session calls this before dropping the
