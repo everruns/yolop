@@ -65,6 +65,18 @@ pub(super) async fn enqueue<F: RuntimeFactory>(
             return;
         }
     };
+    // The client has no secure credential-input surface. Reject before the
+    // insertion echo, which would otherwise retain the supplied secret.
+    if let Some(command) =
+        super::super::parse_command_prompt(&super::super::protocol::prompt_text(&blocks))
+        && command.name == "setup"
+        && command.args.split_whitespace().next() == Some("token")
+    {
+        let _ = responder.respond_with_error(invalid_params(
+            "API keys cannot be entered over ACP; configure the provider key in the agent process environment",
+        ));
+        return;
+    }
     let input = match prompt_input(&session.model, &blocks) {
         Ok(input) => input,
         Err(error) => {

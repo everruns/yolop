@@ -3783,6 +3783,10 @@ mod tests {
                 3,
                 json!([{"type":"audio","data":"","mimeType":"audio/wav"}]),
             ),
+            (
+                6,
+                json!([{"type":"text","text":"/setup token openai sk-fixture-do-not-log"}]),
+            ),
         ] {
             send_json(
                 &mut w,
@@ -3793,6 +3797,11 @@ mod tests {
             let (rejected, seen) = v2_until_response(&mut w, &mut reader, request, "").await;
             assert_eq!(rejected["error"]["code"], -32602);
             assert!(v2_updates(&seen, "user_message").is_empty());
+            assert!(
+                !serde_json::to_string(&(rejected, seen))
+                    .unwrap()
+                    .contains("sk-fixture-do-not-log")
+            );
         }
         send_json(&mut w, json!({"jsonrpc":"2.0","id":4,"method":"session/prompt",
             "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":[{"type":"text","text":"hi"}]}})).await;
