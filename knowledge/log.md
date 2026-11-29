@@ -1,5 +1,12 @@
 # Knowledge Log
 
+## 2026-11-29, Presence probes leave sessions available
+
+Idle-session presence probes release their temporary lease before returning,
+even when a child inherits the descriptor. The live-status fixture uses the
+production lease guard. A duplicate-descriptor regression proves a new owner
+can acquire the session immediately after a probe.
+
 ## 2026-11-29, ACP Preview admission and recovery
 
 ACP v2 keys reuse native Everruns admission receipts and message identities.
