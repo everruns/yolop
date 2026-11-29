@@ -93,8 +93,17 @@ pub(crate) fn active_elsewhere(root: &Path, session: SessionId) -> Option<bool> 
     if !file.metadata().ok()?.is_file() {
         return None;
     }
+    probe_lease(file)
+}
+
+fn probe_lease(file: std::fs::File) -> Option<bool> {
     match file.try_lock() {
-        Ok(()) => Some(false),
+        Ok(()) => {
+            // A forked child may retain this open-file description until exec.
+            // A read-only presence probe must release its lock before returning.
+            file.unlock().ok()?;
+            Some(false)
+        }
         Err(std::fs::TryLockError::WouldBlock) => Some(true),
         Err(_) => None,
     }
@@ -103,6 +112,25 @@ pub(crate) fn active_elsewhere(root: &Path, session: SessionId) -> Option<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presence_probes_release_locks_even_with_inherited_descriptors() {
+        let root = tempfile::tempdir().unwrap();
+        let id = SessionId::new();
+        let session_dir = root.path().join(id.to_string());
+        std::fs::create_dir(&session_dir).unwrap();
+        std::fs::create_dir(root.path().join(".locks")).unwrap();
+        let file = std::fs::File::create(root.path().join(".locks").join(id.to_string())).unwrap();
+        let inherited = file.try_clone().unwrap();
+
+        assert_eq!(probe_lease(file), Some(false));
+        let owner = super::super::session_log::lock_session(&session_dir).unwrap();
+        drop(inherited);
+        assert_eq!(active_elsewhere(root.path(), id), Some(true));
+        drop(owner);
+        assert_eq!(active_elsewhere(root.path(), id), Some(false));
+    }
+
     #[test]
     fn labels_are_atomic_validated_private_and_lease_status_is_live() {
         let root = tempfile::tempdir().unwrap();
