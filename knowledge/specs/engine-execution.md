@@ -56,6 +56,11 @@ display paths remain separate filesystem contracts.
 
 ## Local authority and process lifetime
 
+Successful idle-presence probes release their temporary lease before returning,
+including when a child inherits the descriptor. Listing a session must not delay
+its next execution owner. The boundary is implemented in
+[session_labels.rs](../../src/runtime/session_labels.rs).
+
 Every session owns `sessions/<session-id>/engine.sqlite`, including
 linked subagents and separately hosted coordination threads. Commands, events,
 receipts, epochs, tasks, schedules and sealed secrets route by session identity.
