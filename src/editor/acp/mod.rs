@@ -3433,6 +3433,248 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_close_stops_listed_background_work_before_responding() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = LlmSimConfig::scripted(vec![
+            SimTurn::ToolCalls(vec![SimToolCall {
+                name: "spawn_background".into(),
+                id: None,
+                arguments: json!({"tool":"bash","args":{"command":"printf started > watcher-started; while :; do sleep 1; done"},"title":"watcher","signal_on_completion":false}),
+            }]),
+            SimTurn::Assistant("The watcher is running.".into()),
+            SimTurn::Assistant(
+                r#"{"state":"waiting_on_background","reason":"watcher running"}"#.into(),
+            ),
+        ]);
+        let (mut w, mut reader, _server) = start_raw_server(config, sessions.path().to_path_buf());
+        v2_initialize(&mut w, &mut reader).await;
+        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+        let id = &created["result"]["sessionId"];
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
+            "params":{"sessionId":id,"prompt":[{"type":"text","text":"start a watcher"}]}}),
+        )
+        .await;
+        let (_, mut seen) = v2_until_response(&mut w, &mut reader, 2, "allow_once").await;
+        seen.extend(v2_until_idle(&mut w, &mut reader, "allow_once").await);
+        let idle = v2_updates(&seen, "state_update").pop().unwrap().clone();
+        assert!(
+            idle["background"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty()),
+            "{seen:#?}"
+        );
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/close","params":{"sessionId":id}}),
+        )
+        .await;
+        let (closed, seen) = v2_until_response(&mut w, &mut reader, 3, "allow_once").await;
+        assert!(closed.get("result").is_some(), "{closed}");
+        assert!(
+            v2_updates(&seen, "tool_call_update")
+                .iter()
+                .any(|update| update["status"] == "cancelled"),
+            "{seen:#?}"
+        );
+        assert_eq!(
+            v2_updates(&seen, "state_update").last().unwrap()["background"],
+            json!([])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_cancel_discards_held_prompts_and_all_their_retries() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (mut w, mut reader, _server) =
+            start_raw_server(one_bash_call(), sessions.path().to_path_buf());
+        v2_initialize(&mut w, &mut reader).await;
+        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+        let id = &created["result"]["sessionId"];
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/set_config_option",
+            "params":{"sessionId":id,"configId":"mode","type":"id","value":"protective"}}),
+        )
+        .await;
+        v2_until_response(&mut w, &mut reader, 2, "").await;
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+            "params":{"sessionId":id,"prompt":[{"type":"text","text":"go"}]}}),
+        )
+        .await;
+        v2_until_response(&mut w, &mut reader, 3, "").await;
+        // Keep the first turn blocked on permission while two attempts queue.
+        loop {
+            if next_json(&mut reader).await["method"] == "session/request_permission" {
+                break;
+            }
+        }
+        for request in [4, 5] {
+            send_json(&mut w, json!({"jsonrpc":"2.0","id":request,"method":"session/prompt",
+                "params":{"sessionId":id,"idempotencyKey":"held","prompt":[{"type":"text","text":"later"}]}})).await;
+        }
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
+        )
+        .await;
+        let mut cancelled = std::collections::HashSet::new();
+        let mut idle = false;
+        while cancelled.len() < 2 || !idle {
+            let message = next_json(&mut reader).await;
+            if let Some(request @ (4 | 5)) = message["id"].as_i64() {
+                assert_eq!(message["error"]["code"], -32800, "{message}");
+                cancelled.insert(request);
+            }
+            let update = &message["params"]["update"];
+            assert_ne!(
+                update["sessionUpdate"], "user_message",
+                "held input was never inserted"
+            );
+            if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+                assert_eq!(update["stopReason"], "cancelled");
+                idle = true;
+            }
+        }
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":6,"method":"session/close","params":{"sessionId":id}}),
+        )
+        .await;
+        let (closed, _) = v2_until_response(&mut w, &mut reader, 6, "").await;
+        assert!(closed.get("result").is_some(), "{closed}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_resume_replaces_client_mcp_servers_on_an_open_session() {
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let seen_servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory = Arc::new(RecordingFactory {
+            config: fixed("hi"),
+            sessions_dir: sessions.path().to_path_buf(),
+            settings,
+            seen_servers: seen_servers.clone(),
+        });
+        let (mut w, agent_r) = tokio::io::duplex(64 * 1024);
+        let (agent_w, client_r) = tokio::io::duplex(64 * 1024);
+        let _server = tokio::spawn(async move { serve(agent_r, agent_w, factory).await });
+        let mut reader = BufReader::new(client_r).lines();
+        let cwd = tempfile::tempdir().unwrap();
+        v2_initialize(&mut w, &mut reader).await;
+        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":9,"method":"session/prompt",
+            "params":{"sessionId":created["result"]["sessionId"],"idempotencyKey":"local-command",
+            "prompt":[{"type":"text","text":"/setup status"}]}}),
+        )
+        .await;
+        let (command, _) = v2_until_response(&mut w, &mut reader, 9, "").await;
+        assert!(command["result"]["messageId"].is_string());
+        v2_until_idle(&mut w, &mut reader, "").await;
+
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/resume",
+            "params":{"sessionId":created["result"]["sessionId"],"cwd":cwd.path(),
+            "mcpServers":[{"type":"http","name":"replacement","url":"http://127.0.0.1:1/mcp"}]}}),
+        )
+        .await;
+        let (resumed, _) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        assert!(resumed.get("result").is_some(), "{resumed}");
+        assert_eq!(*seen_servers.lock().unwrap(), vec!["replacement"]);
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":10,"method":"session/prompt",
+            "params":{"sessionId":created["result"]["sessionId"],"idempotencyKey":"local-command",
+            "prompt":[{"type":"text","text":"/setup status"}]}}),
+        )
+        .await;
+        let (retry, updates) = v2_until_response(&mut w, &mut reader, 10, "").await;
+        assert_eq!(retry["result"]["messageId"], command["result"]["messageId"]);
+        assert!(v2_updates(&updates, "user_message").is_empty());
+        assert!(v2_updates(&updates, "tool_call_update").is_empty());
+
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/resume",
+            "params":{"sessionId":created["result"]["sessionId"],"cwd":cwd.path()}}),
+        )
+        .await;
+        let (resumed, _) = v2_until_response(&mut w, &mut reader, 3, "").await;
+        assert!(resumed.get("result").is_some(), "{resumed}");
+        assert!(seen_servers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_rejects_unsupported_input_without_insertion() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (mut w, mut reader, _server) =
+            start_raw_server(fixed("hello"), sessions.path().to_path_buf());
+        v2_initialize(&mut w, &mut reader).await;
+        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+        let id = &created["result"]["sessionId"];
+        for (request, prompt) in [
+            (2, json!([])),
+            (
+                3,
+                json!([{"type":"audio","data":"","mimeType":"audio/wav"}]),
+            ),
+        ] {
+            send_json(
+                &mut w,
+                json!({"jsonrpc":"2.0","id":request,"method":"session/prompt",
+                "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":prompt}}),
+            )
+            .await;
+            let (rejected, seen) = v2_until_response(&mut w, &mut reader, request, "").await;
+            assert_eq!(rejected["error"]["code"], -32602);
+            assert!(v2_updates(&seen, "user_message").is_empty());
+        }
+        send_json(&mut w, json!({"jsonrpc":"2.0","id":4,"method":"session/prompt",
+            "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":[{"type":"text","text":"hi"}]}})).await;
+        let (accepted, _) = v2_until_response(&mut w, &mut reader, 4, "").await;
+        assert!(accepted["result"]["messageId"].is_string());
+        v2_until_idle(&mut w, &mut reader, "").await;
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":5,"method":"terminal/cancel",
+            "params":{"sessionId":"missing","terminalId":"missing"}}),
+        )
+        .await;
+        let (rejected, _) = v2_until_response(&mut w, &mut reader, 5, "").await;
+        assert_eq!(rejected["error"]["code"], -32002);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_failed_work_has_an_error_stop_reason() {
+        use everruns_llmsim::SimError;
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = LlmSimConfig::scripted(vec![SimTurn::Error(SimError::Other(
+            "permanent test failure".into(),
+        ))]);
+        let (mut w, mut reader, _server) = start_raw_server(config, sessions.path().to_path_buf());
+        v2_initialize(&mut w, &mut reader).await;
+        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+        send_json(&mut w, json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
+            "params":{"sessionId":created["result"]["sessionId"],"prompt":[{"type":"text","text":"hi"}]}})).await;
+        let (accepted, mut seen) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        assert!(accepted["result"]["messageId"].is_string());
+        seen.extend(v2_until_idle(&mut w, &mut reader, "").await);
+        let idle = v2_updates(&seen, "state_update").pop().unwrap().clone();
+        assert_eq!(idle["stopReason"], "error", "{seen:#?}");
+        assert_eq!(idle["error"]["code"], -32603);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_initialize_negotiates_protocol_two() {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let (mut w, mut reader, _server) =
@@ -3702,7 +3944,7 @@ mod tests {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let cwd = tempfile::tempdir().expect("cwd tempdir");
         let cwd_path = cwd.path().canonicalize().expect("canonical cwd");
-        let session_id = {
+        let (session_id, message_id) = {
             let (mut w, mut reader, server) =
                 start_raw_server(fixed("first answer"), sessions.path().to_path_buf());
             v2_initialize(&mut w, &mut reader).await;
@@ -3715,11 +3957,22 @@ mod tests {
                 &mut w,
                 json!({ "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
                         "params": { "sessionId": session_id,
-                                    "prompt": [{ "type": "text", "text": "remember me" }] } }),
+                                    "idempotencyKey": "private-retry-key", "prompt": [{ "type": "text", "text": "remember me" }] } }),
             )
             .await;
-            v2_until_response(&mut w, &mut reader, 2, "").await;
+            let (accepted, _) = v2_until_response(&mut w, &mut reader, 2, "").await;
+            let message_id = accepted["result"]["messageId"].clone();
             v2_until_idle(&mut w, &mut reader, "").await;
+            send_json(
+                &mut w,
+                json!({"jsonrpc":"2.0","id":20,"method":"session/prompt",
+                "params":{"sessionId":session_id,"idempotencyKey":"private-retry-key",
+                "prompt":[{"type":"text","text":"remember me"}]}}),
+            )
+            .await;
+            let (retry, updates) = v2_until_response(&mut w, &mut reader, 20, "").await;
+            assert_eq!(retry["result"]["messageId"], message_id);
+            assert!(v2_updates(&updates, "user_message").is_empty());
             send_json(
                 &mut w,
                 json!({ "jsonrpc": "2.0", "id": 3, "method": "session/close",
@@ -3740,7 +3993,7 @@ mod tests {
             drop(w);
             drop(reader);
             let _ = server.await;
-            session_id
+            (session_id, message_id)
         };
 
         let (mut w, mut reader, _server) =
@@ -3778,6 +4031,31 @@ mod tests {
         assert!(replayed.contains("remember me"), "{seen:#?}");
         // Replayed chunked messages open with an empty whole message.
         let first_chunk = &v2_updates(&seen, "user_message_chunk")[0];
+        assert_eq!(first_chunk["messageId"], message_id);
+        let replay_end = seen
+            .iter()
+            .position(|message| message["params"]["update"]["sessionUpdate"] == "replay_complete")
+            .expect("replay completion marker");
+        let snapshot = seen
+            .iter()
+            .position(|message| message["params"]["update"]["sessionUpdate"] == "state_update")
+            .unwrap();
+        assert!(replay_end < snapshot);
+        assert!(
+            !serde_json::to_string(&seen)
+                .unwrap()
+                .contains("private-retry-key")
+        );
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":20,"method":"session/prompt",
+            "params":{"sessionId":session_id,"idempotencyKey":"private-retry-key",
+            "prompt":[{"type":"text","text":"remember me"}]}}),
+        )
+        .await;
+        let (retry, updates) = v2_until_response(&mut w, &mut reader, 20, "").await;
+        assert_eq!(retry["result"]["messageId"], message_id);
+        assert!(v2_updates(&updates, "user_message").is_empty());
         assert!(
             v2_updates(&seen, "user_message")
                 .iter()

@@ -20,8 +20,9 @@
 //! See `knowledge/specs/acp.md`, "Protocol v2".
 
 mod activity;
+mod prompts;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -46,8 +47,7 @@ use serde_json::{Value, json};
 use super::{
     Peer, PeerLink, RuntimeFactory, Server, SessionExtras, StopReason, detect_client_identity,
     emit_config_options, internal_error, invalid_params, offer_setup_page, open_session,
-    prompt_input, reopen_session, replay_session_history, run_client_turn, session_config_options,
-    set_config_value,
+    prompt_input, reopen_session, replay_session_history, session_config_options, set_config_value,
 };
 use crate::capabilities::ToolObserver;
 use crate::runtime::ClientSystemPrompt;
@@ -71,6 +71,14 @@ pub(in crate::editor::acp) struct Link {
 
 #[derive(Default)]
 struct LinkSession {
+    enqueue_gate: Arc<tokio::sync::Mutex<()>>,
+    prompts: VecDeque<prompts::PendingPrompt>,
+    prompt_responses: HashMap<(everruns::MessageId, u64), Vec<acp2::Responder<s::PromptResponse>>>,
+    command_messages: HashSet<everruns::MessageId>,
+    prompt_worker: bool,
+    cancel_generation: u64,
+    prompt_cancellation: tokio_util::sync::CancellationToken,
+    worker_done: Arc<tokio::sync::Notify>,
     /// Id of the message the next chunk of each kind appends to. Any other
     /// update closes the open message, so text before and after a tool call
     /// stays two messages in the client, in order.
@@ -82,8 +90,8 @@ struct LinkSession {
     /// History replay in progress: each message starts with an empty
     /// whole-message update, as v2 asks of replayed chunked messages.
     replaying: bool,
-    /// Foreground work started and not yet finished: queued prompts plus a
-    /// running prompt or wake turn. `idle` is reported when it returns to 0.
+    /// Foreground work started and not yet finished. Held prompts are not
+    /// active work. `idle` is reported before admitting the next one.
     active: usize,
     /// Permission requests and forms in flight, so `requires_action` lasts
     /// until the last one is answered.
@@ -103,10 +111,48 @@ struct LinkSession {
     diffs: HashMap<String, Value>,
     /// Token usage of the foreground work since the last `idle`.
     usage: Option<s::Usage>,
+    failure: Option<String>,
     /// Tool calls the client cancelled: their final status is `cancelled`.
     cancelled: HashSet<String>,
     /// The additional workspace folders the session was opened with.
     directories: Vec<PathBuf>,
+    environment: Option<Value>,
+}
+
+/// A cancelled tool can drop its approval future without returning through the
+/// code after `await`. Always release the wait count and let the SDK cancel the
+/// abandoned outgoing request.
+struct UserWait<'a> {
+    link: &'a Link,
+    session: &'a str,
+    generation: u64,
+}
+
+impl<'a> UserWait<'a> {
+    fn new(link: &'a Link, session: &'a str) -> Self {
+        let generation = link.with_state(session, |state| state.cancel_generation);
+        link.set_waiting(session, true);
+        Self {
+            link,
+            session,
+            generation,
+        }
+    }
+}
+
+impl Drop for UserWait<'_> {
+    fn drop(&mut self) {
+        let cancelled = self.link.with_state(self.session, |state| {
+            if state.cancel_generation == self.generation {
+                return false;
+            }
+            state.waiting = state.waiting.saturating_sub(1);
+            true
+        });
+        if !cancelled {
+            self.link.set_waiting(self.session, false);
+        }
+    }
 }
 
 impl Link {
@@ -385,9 +431,7 @@ impl Link {
                 .filter(|task| !task.state.is_terminal())
                 .collect();
             for task in &running {
-                if !state.background.contains(&task.id) {
-                    updates.push(activity::task_update(task));
-                }
+                updates.push(activity::task_update(task));
             }
             for listed in &state.background {
                 if running.iter().any(|task| &task.id == listed) {
@@ -446,7 +490,14 @@ impl Link {
             .background(self.background(session_id))
             .usage(usage);
         if let Some(stop) = stop {
-            update = update.stop_reason(stop_reason(stop));
+            let failure = self.with_state(session_id, |state| state.failure.take());
+            update = update.stop_reason(match (stop, failure) {
+                (StopReason::Cancelled, _) => s::StopReason::Cancelled,
+                (_, Some(error)) => s::StopReason::Error(
+                    s::ErrorStopReason::new().error(s::Error::new(-32603, error)),
+                ),
+                (stop, _) => stop_reason(stop),
+            });
         }
         s::SessionUpdate::StateUpdate(s::StateUpdate::Idle(update))
     }
@@ -457,9 +508,14 @@ impl Link {
             state.active == 1
         });
         if first {
+            self.with_state(session_id, |state| state.failure = None);
             self.refresh_background(session_id).await;
             self.send(session_id, self.running(session_id));
         }
+    }
+
+    pub(super) fn failed(&self, session_id: &str, error: String) {
+        self.with_state(session_id, |state| state.failure = Some(error));
     }
 
     pub(super) async fn work_finished(&self, session_id: &str, stop: StopReason) {
@@ -509,9 +565,8 @@ impl Link {
             self.close_messages(&session_id);
             self.send_json(&session_id, upsert);
         }
-        self.set_waiting(&session_id, true);
+        let _waiting = UserWait::new(self, &session_id);
         let response = self.cx.send_request(request).block_task().await;
-        self.set_waiting(&session_id, false);
         Ok(match response?.outcome {
             s::RequestPermissionOutcome::Selected(selected) => Some(selected.option_id.to_string()),
             s::RequestPermissionOutcome::Cancelled(_) => None,
@@ -524,7 +579,7 @@ impl Link {
         let transition = self.with_state(session_id, |state| {
             if waiting {
                 state.waiting += 1;
-                (state.waiting == 1).then_some(true)
+                (state.waiting == 1 && state.active > 0).then_some(true)
             } else {
                 state.waiting = state.waiting.saturating_sub(1);
                 (state.waiting == 0 && state.active > 0).then_some(false)
@@ -551,13 +606,8 @@ impl Link {
             _ => None,
         };
         let request: s::CreateElicitationRequest = convert(&request)?;
-        if let Some(session_id) = &session_id {
-            self.set_waiting(session_id, true);
-        }
+        let _waiting = session_id.as_deref().map(|id| UserWait::new(self, id));
         let response = self.cx.send_request(request).block_task().await;
-        if let Some(session_id) = &session_id {
-            self.set_waiting(session_id, false);
-        }
         convert(&response?.action)
     }
 
@@ -591,10 +641,6 @@ impl Link {
 
     fn set_directories(&self, session_id: &str, directories: Vec<PathBuf>) {
         self.with_state(session_id, |state| state.directories = directories);
-    }
-
-    fn directories(&self, session_id: &str) -> Vec<PathBuf> {
-        self.with_state(session_id, |state| state.directories.clone())
     }
 }
 
@@ -687,8 +733,25 @@ fn translate_update(
                 "agent_thought_chunk" => (&mut state.agent_thought, "agent_thought"),
                 _ => (&mut state.user_message, "user_message"),
             };
-            let opened = open.is_none();
-            let id = open.get_or_insert_with(&mut new_id).clone();
+            let provided = object
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let opened = provided
+                .as_ref()
+                .map_or_else(|| open.is_none(), |id| open.as_ref() != Some(id));
+            if let Some(id) = provided {
+                *open = Some(id);
+            }
+            let id = open
+                .get_or_insert_with(|| {
+                    object
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(&mut new_id)
+                })
+                .clone();
             if opened && state.replaying {
                 before = Some(json!({ "sessionUpdate": whole, "messageId": id, "content": [] }));
             }
@@ -901,9 +964,22 @@ fn permission_request(
 fn prompt_blocks(
     blocks: &[s::ContentBlock],
 ) -> Result<Vec<v1s::ContentBlock>, agent_client_protocol::Error> {
+    if blocks.is_empty() {
+        return Err(invalid_params(
+            "prompt must contain at least one content block",
+        ));
+    }
     blocks
         .iter()
-        .map(|block| convert(block).map_err(|e| invalid_params(e.message.clone())))
+        .map(|block| match block {
+            s::ContentBlock::Text(_)
+            | s::ContentBlock::ResourceLink(_)
+            | s::ContentBlock::Resource(_)
+            | s::ContentBlock::Image(_) => {
+                convert(block).map_err(|e| invalid_params(e.message.clone()))
+            }
+            _ => Err(invalid_params("unsupported prompt content type")),
+        })
         .collect()
 }
 
@@ -927,7 +1003,7 @@ fn scoped_mcp_servers(
                     ..ScopedMcpServer::default()
                 },
             ),
-            s::McpServer::Stdio(stdio) => (
+            s::McpServer::Stdio(stdio) if stdio.command.0.is_absolute() => (
                 stdio.name.clone(),
                 ScopedMcpServer {
                     transport_type: McpServerTransportType::Stdio,
@@ -941,11 +1017,10 @@ fn scoped_mcp_servers(
                     ..ScopedMcpServer::default()
                 },
             ),
-            other => {
-                return Err(invalid_params(format!(
-                    "unsupported mcp transport for server: {other:?}"
-                )));
+            s::McpServer::Stdio(_) => {
+                return Err(invalid_params("MCP stdio command must be an absolute path"));
             }
+            _ => return Err(invalid_params("unsupported MCP server transport")),
         };
         if !names.insert(name.clone()) {
             return Err(invalid_params(format!(
@@ -1125,6 +1200,11 @@ pub(super) fn agent<F: RuntimeFactory>(
                 let peer_for = peer_for.clone();
                 async move |params: s::NewSessionRequest, responder: acp2::Responder<_>, cx| {
                     let (link, peer) = peer_for(&cx);
+                    let environment = json!({
+                        "cwd": params.cwd, "mcpServers": params.mcp_servers,
+                        "systemPrompt": params.system_prompt,
+                        "additionalDirectories": params.additional_directories,
+                    });
                     let mcp = match scoped_mcp_servers(&params.mcp_servers) {
                         Ok(mcp) => mcp,
                         Err(err) => return responder.respond_with_error(err),
@@ -1144,6 +1224,9 @@ pub(super) fn agent<F: RuntimeFactory>(
                             Err(err) => return responder.respond_with_error(err),
                         };
                     link.set_directories(&session.acp_id, directories);
+                    link.with_state(&session.acp_id, |state| {
+                        state.environment = Some(environment)
+                    });
                     let options = session_config_options(&session).await;
                     *session.last_config_options.lock().unwrap() = Some(options.clone());
                     let commands = session.commands.lock().unwrap().clone();
@@ -1167,6 +1250,11 @@ pub(super) fn agent<F: RuntimeFactory>(
                 let peer_for = peer_for.clone();
                 async move |params: s::ResumeSessionRequest, responder: acp2::Responder<_>, cx| {
                     let (link, peer) = peer_for(&cx);
+                    let environment = json!({
+                        "cwd": params.cwd, "mcpServers": params.mcp_servers,
+                        "systemPrompt": params.system_prompt,
+                        "additionalDirectories": params.additional_directories,
+                    });
                     let session_id = params.session_id.to_string();
                     let replay = match &params.replay_from {
                         None => false,
@@ -1200,12 +1288,17 @@ pub(super) fn agent<F: RuntimeFactory>(
                     if !known {
                         return responder.respond_with_error(session_not_found(&session_id));
                     }
+                    let command_messages =
+                        link.with_state(&session_id, |state| state.command_messages.clone());
                     // The request's folders are the session's complete list.
                     // A live session built with others is rebuilt with these.
                     if let Some(live) = server.session(&session_id)
-                        && link.directories(&session_id) != directories
+                        && link.with_state(&session_id, |state| {
+                            state.environment.as_ref() != Some(&environment)
+                        })
+                        && let Err(error) = close_live_session(&server, &link, &live).await
                     {
-                        close_live_session(&server, &link, &live).await;
+                        return responder.respond_with_error(error);
                     }
                     let session = match reopen_session(
                         &server,
@@ -1221,14 +1314,25 @@ pub(super) fn agent<F: RuntimeFactory>(
                         Err(err) => return responder.respond_with_error(err),
                     };
                     session.closed.store(false, Ordering::Release);
+                    // Rebuilding environment services is not an external
+                    // close: live-only command keys remain recorded here.
+                    link.with_state(&session_id, |state| {
+                        state.command_messages.extend(command_messages)
+                    });
                     link.set_directories(&session_id, directories);
+                    link.with_state(&session_id, |state| state.environment = Some(environment));
                     if replay {
+                        let _turn = session.turn_lock.lock().await;
                         link.set_replaying(&session_id, true);
                         let replayed = replay_session_history(&peer, &session).await;
                         link.set_replaying(&session_id, false);
                         if let Err(err) = replayed {
                             return responder.respond_with_error(err);
                         }
+                        link.send(
+                            &session_id,
+                            s::SessionUpdate::ReplayComplete(s::ReplayComplete::new()),
+                        );
                     }
                     // Current state, never history: the snapshot follows the
                     // replay and precedes the response.
@@ -1276,7 +1380,9 @@ pub(super) fn agent<F: RuntimeFactory>(
                     let Some(session) = server.session(&session_id) else {
                         return responder.respond_with_error(session_not_found(&session_id));
                     };
-                    close_live_session(&server, &link, &session).await;
+                    if let Err(error) = close_live_session(&server, &link, &session).await {
+                        return responder.respond_with_error(error);
+                    }
                     responder.respond(s::CloseSessionResponse::new())
                 }
             },
@@ -1298,8 +1404,10 @@ pub(super) fn agent<F: RuntimeFactory>(
                     }
                     // Deleting an active session closes it first, the same way
                     // `session/close` does.
-                    if let Some(session) = live {
-                        close_live_session(&server, &link, &session).await;
+                    if let Some(session) = live
+                        && let Err(error) = close_live_session(&server, &link, &session).await
+                    {
+                        return responder.respond_with_error(error);
                     }
                     match server.factory.delete_session(runtime_id).await {
                         Ok(()) => responder.respond(s::DeleteSessionResponse::new()),
@@ -1320,42 +1428,7 @@ pub(super) fn agent<F: RuntimeFactory>(
                     let Some(session) = server.session(&session_id) else {
                         return responder.respond_with_error(session_not_found(&session_id));
                     };
-                    // Everything that can reject the prompt happens before the
-                    // response: an error means the message was not inserted.
-                    let blocks = match prompt_blocks(&params.prompt) {
-                        Ok(blocks) => blocks,
-                        Err(err) => return responder.respond_with_error(err),
-                    };
-                    let input = match prompt_input(&session.model, &blocks) {
-                        Ok(input) => input,
-                        Err(err) => {
-                            return responder.respond_with_error(invalid_params(format!(
-                                "invalid prompt image: {err}"
-                            )));
-                        }
-                    };
-                    let message_id = link.new_id("user");
-                    // Count the work before answering, so a `session/close`
-                    // racing this prompt still sees it.
-                    peer.work_started(&session_id).await;
-                    if let Err(err) = responder.respond(s::PromptResponse::new(message_id.clone()))
-                    {
-                        peer.work_finished(&session_id, StopReason::Cancelled).await;
-                        return Err(err);
-                    }
-                    link.user_message(&session_id, &message_id, params.prompt);
-                    // The turn runs off the dispatch loop so `session/cancel`,
-                    // permission answers and further prompts keep flowing.
-                    // Prompts for a busy session queue on its turn lock.
-                    tokio::spawn({
-                        let server = server.clone();
-                        async move {
-                            let stop =
-                                run_client_turn(&server, peer.clone(), session, &blocks, input)
-                                    .await;
-                            peer.work_finished(&session_id, stop).await;
-                        }
-                    });
+                    prompts::enqueue(&server, link, peer, session, params, responder).await;
                     Ok(())
                 }
             },
@@ -1400,6 +1473,9 @@ pub(super) fn agent<F: RuntimeFactory>(
                 async move |params: s::CancelToolCallRequest, responder: acp2::Responder<_>, cx| {
                     let (link, _) = peer_for(&cx);
                     let session_id = params.session_id.to_string();
+                    if !link.sessions.lock().unwrap().contains_key(&session_id) {
+                        return responder.respond_with_error(session_not_found(&session_id));
+                    }
                     let tool_call_id = params.tool_call_id.to_string();
                     if link.cancel_call(&session_id, &tool_call_id) {
                         responder.respond(s::CancelToolCallResponse::new())
@@ -1418,6 +1494,9 @@ pub(super) fn agent<F: RuntimeFactory>(
                 async move |params: s::CancelTerminalRequest, responder: acp2::Responder<_>, cx| {
                     let (link, _) = peer_for(&cx);
                     let session_id = params.session_id.to_string();
+                    if !link.sessions.lock().unwrap().contains_key(&session_id) {
+                        return responder.respond_with_error(session_not_found(&session_id));
+                    }
                     let terminal_id = params.terminal_id.to_string();
                     if link.cancel_call(&session_id, &terminal_id) {
                         responder.respond(s::CancelTerminalResponse::new())
@@ -1433,8 +1512,12 @@ pub(super) fn agent<F: RuntimeFactory>(
         .on_receive_notification(
             {
                 let server = server.clone();
-                async move |params: s::CancelSessionNotification, _cx| {
-                    if let Some(session) = server.session(&params.session_id.to_string()) {
+                let peer_for = peer_for.clone();
+                async move |params: s::CancelSessionNotification, cx| {
+                    let (link, _) = peer_for(&cx);
+                    let id = params.session_id.to_string();
+                    if let Some(session) = server.session(&id) {
+                        link.cancel_pending(&id);
                         session.trigger_cancel();
                     }
                     Ok(())
@@ -1451,13 +1534,71 @@ async fn close_live_session<F: RuntimeFactory>(
     server: &Arc<Server<F>>,
     link: &Link,
     session: &Arc<super::Session>,
-) {
+) -> Result<(), agent_client_protocol::Error> {
     session.closed.store(true, Ordering::Release);
+    link.cancel_pending(&session.acp_id);
     session.trigger_cancel();
+    let done = link.with_state(&session.acp_id, |state| state.worker_done.clone());
+    loop {
+        let changed = done.notified();
+        if !link.with_state(&session.acp_id, |state| state.prompt_worker) {
+            break;
+        }
+        changed.await;
+    }
     let _turn = session.turn_lock.lock().await;
+    // The wake poller retains the runtime and its SQLite lease. Stop and join
+    // it before a resume can rebuild this session with a new environment.
+    let poller = server
+        .poller_handles
+        .lock()
+        .unwrap()
+        .remove(&session.acp_id);
+    if let Some(poller) = poller {
+        poller.abort();
+        let _ = poller.await;
+    }
+    let stop_background = async {
+        loop {
+            let tasks = session
+                .task_registry
+                .list(session.handles.session_id, None)
+                .await?;
+            let live: Vec<_> = tasks
+                .into_iter()
+                .filter(|task| !task.state.is_terminal())
+                .collect();
+            if live.is_empty() {
+                break;
+            }
+            for task in live {
+                if task.kind == everruns_core::session_task::TASK_KIND_MONITOR {
+                    crate::capabilities::session_tasks_override::cancel_monitor_task(
+                        &task,
+                        session.task_registry.as_ref(),
+                        session.task_schedule_store.as_ref(),
+                    )
+                    .await?;
+                } else if task.cancel_requested_at.is_none() {
+                    session
+                        .task_registry
+                        .request_cancel(task.session_id, &task.id)
+                        .await?;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        Ok::<_, everruns_contracts::AgentLoopError>(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), stop_background)
+        .await
+        .map_err(|_| internal_error("background cancellation did not finish; retry session/close"))?
+        .map_err(|error| internal_error(error.to_string()))?;
+    link.state_snapshot(&session.acp_id).await;
     server.sessions.lock().unwrap().remove(&session.acp_id);
     session.handles.flush_trace_exporters().await;
     link.forget(&session.acp_id);
+    Ok(())
 }
 
 /// What a v2 session adds to its runtime: the link's file snapshot observer

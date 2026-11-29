@@ -1,5 +1,15 @@
 # Knowledge Log
 
+## 2026-11-29, ACP Preview admission and recovery
+
+ACP v2 keys reuse native Everruns admission receipts and message identities.
+The adapter holds busy prompts until insertion, cancels held retries together,
+and marks replay's end.
+Retained user message IDs survive reconnects. Failure states, absolute diff
+paths, input validation, and resumed client environment replacement follow the
+Preview contract. The adapter stays on its aligned published dependency family
+and matches the native key contract through existing admission receipts.
+
 ## 2026-11-24, Auxiliary usage consumers
 
 Trajectory totals and Mira event accounting include tool-less completion usage
