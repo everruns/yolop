@@ -1307,18 +1307,19 @@ pub(super) fn agent<F: RuntimeFactory>(
                     if !known {
                         return responder.respond_with_error(session_not_found(&session_id));
                     }
-                    let command_messages =
-                        link.with_state(&session_id, |state| state.command_messages.clone());
                     // The request's folders are the session's complete list.
                     // A live session built with others is rebuilt with these.
-                    if let Some(live) = server.session(&session_id)
+                    let command_messages = if let Some(live) = server.session(&session_id)
                         && link.with_state(&session_id, |state| {
                             state.environment.as_ref() != Some(&environment)
-                        })
-                        && let Err(error) = close_live_session(&server, &link, &live).await
-                    {
-                        return responder.respond_with_error(error);
-                    }
+                        }) {
+                        match close_live_session(&server, &link, &live).await {
+                            Ok(commands) => commands,
+                            Err(error) => return responder.respond_with_error(error),
+                        }
+                    } else {
+                        HashSet::new()
+                    };
                     let session = match reopen_session(
                         &server,
                         &peer,
@@ -1553,7 +1554,7 @@ async fn close_live_session<F: RuntimeFactory>(
     server: &Arc<Server<F>>,
     link: &Link,
     session: &Arc<super::Session>,
-) -> Result<(), agent_client_protocol::Error> {
+) -> Result<HashSet<everruns::MessageId>, agent_client_protocol::Error> {
     session.closed.store(true, Ordering::Release);
     link.cancel_pending(&session.acp_id);
     session.trigger_cancel();
@@ -1616,8 +1617,13 @@ async fn close_live_session<F: RuntimeFactory>(
     link.state_snapshot(&session.acp_id).await;
     server.sessions.lock().unwrap().remove(&session.acp_id);
     session.handles.flush_trace_exporters().await;
+    // Capture only after the worker has settled: a command accepted while
+    // resume began must retain its live receipt through the internal rebuild.
+    let commands = link.with_state(&session.acp_id, |state| {
+        std::mem::take(&mut state.command_messages)
+    });
     link.forget(&session.acp_id);
-    Ok(())
+    Ok(commands)
 }
 
 /// What a v2 session adds to its runtime: the link's file snapshot observer
