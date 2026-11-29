@@ -124,9 +124,10 @@ mod tests {
         };
         assert!(write(root.path(), id, &bad).is_err());
         assert_eq!(active_elsewhere(root.path(), id), Some(false));
-        std::fs::create_dir(root.path().join(".locks")).unwrap();
-        let lease = std::fs::File::create(root.path().join(".locks").join(id.to_string())).unwrap();
-        lease.lock().unwrap();
+        // The production guard explicitly unlocks before closing; a parallel
+        // shell fixture may retain an inherited descriptor until exec.
+        let lease =
+            super::super::session_log::lock_session(&root.path().join(id.to_string())).unwrap();
         assert_eq!(active_elsewhere(root.path(), id), Some(true));
         drop(lease);
         assert_eq!(active_elsewhere(root.path(), id), Some(false));
