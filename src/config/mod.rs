@@ -942,6 +942,20 @@ fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     })
 }
 
+/// Read a settings file and the fingerprint that describes what was read.
+/// The fingerprint is taken first: an editor or `fs::write` truncates before
+/// writing, so a read can see a partial file. Fingerprinting after the read
+/// would pair that partial content with the finished file's fingerprint and
+/// the store would never reload it. Taken first, a write that lands during
+/// the read leaves a stale fingerprint, which only costs one extra reload.
+fn load_fingerprinted<T>(
+    path: &Path,
+    load: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, Option<FileFingerprint>)> {
+    let fingerprint = file_fingerprint(path);
+    Ok((load(path)?, fingerprint))
+}
+
 struct SettingsState {
     base: Settings,
     base_fingerprint: Option<FileFingerprint>,
@@ -961,8 +975,8 @@ impl SettingsState {
 
 impl SettingsStore {
     pub fn open(path: PathBuf) -> Self {
-        let settings = load_from(&path);
         let base_fingerprint = file_fingerprint(&path);
+        let settings = load_from(&path);
         Self {
             path,
             inner: Mutex::new(SettingsState {
@@ -975,10 +989,12 @@ impl SettingsStore {
     }
 
     pub fn open_with_profile(path: PathBuf, profile_name: &str) -> Result<Self> {
-        let settings = load_from(&path);
-        let active_profile = profile::ActiveProfile::load(&path, profile_name)?;
         let base_fingerprint = file_fingerprint(&path);
-        let profile_fingerprint = file_fingerprint(&active_profile.path);
+        let settings = load_from(&path);
+        let (active_profile, profile_fingerprint) = load_fingerprinted(
+            &profile::ActiveProfile::path_for(&path, profile_name)?.1,
+            |_| profile::ActiveProfile::load(&path, profile_name),
+        )?;
         Ok(Self {
             path,
             inner: Mutex::new(SettingsState {
@@ -999,9 +1015,20 @@ impl SettingsStore {
     /// read-modify-write, so writers never clobber an external change they
     /// did not see.
     fn refresh_locked(&self, state: &mut SettingsState) -> Result<()> {
+        self.refresh_locked_with(state, try_load_from)
+    }
+
+    /// `refresh_locked` with the base-file reader injectable, so tests can
+    /// land a concurrent write between the read and the bookkeeping.
+    fn refresh_locked_with(
+        &self,
+        state: &mut SettingsState,
+        load_base: impl FnOnce(&Path) -> Result<Settings>,
+    ) -> Result<()> {
         if file_fingerprint(&self.path) != state.base_fingerprint {
-            state.base = try_load_from(&self.path)?;
-            state.base_fingerprint = file_fingerprint(&self.path);
+            let (base, fingerprint) = load_fingerprinted(&self.path, load_base)?;
+            state.base = base;
+            state.base_fingerprint = fingerprint;
         }
         let Some(active) = state.profile.as_mut() else {
             state.profile_fingerprint = None;
@@ -1010,23 +1037,21 @@ impl SettingsStore {
         // Clone out of the guard so the reload below cannot race the lock.
         let overlay_path = active.path.clone();
         let profile_name = active.name.clone();
-        if file_fingerprint(&overlay_path) == state.profile_fingerprint {
+        // Fingerprint before reading, as `load_fingerprinted` does, and record
+        // that pre-read value whether or not the load succeeds, so a write
+        // landing mid-read is noticed on the next access.
+        let fingerprint = file_fingerprint(&overlay_path);
+        if fingerprint == state.profile_fingerprint {
             return Ok(());
         }
-        match profile::ActiveProfile::load(&self.path, profile_name.as_str()) {
-            Ok(reloaded) => {
-                let new_fingerprint = file_fingerprint(&reloaded.path);
-                *active = reloaded;
-                state.profile_fingerprint = new_fingerprint;
-            }
-            Err(_) => {
-                // Keep the last good overlay when the file is unparseable;
-                // record the fingerprint so we retry only after it changes
-                // again. A deleted profile file freezes the overlay until
-                // restart, it never silently falls back to base settings.
-                state.profile_fingerprint = file_fingerprint(&overlay_path);
-            }
+        if let Ok(reloaded) = profile::ActiveProfile::load(&self.path, profile_name.as_str()) {
+            *active = reloaded;
         }
+        // On failure keep the last good overlay; the recorded fingerprint means
+        // a stable malformed file is retried only after it changes again. A
+        // deleted profile file freezes the overlay until restart, it never
+        // silently falls back to base settings.
+        state.profile_fingerprint = fingerprint;
         Ok(())
     }
 
@@ -2627,6 +2652,32 @@ Authorization = "Bearer ${LINEAR_API_KEY}"
         // Simulate a hand edit or another process rewriting the file.
         let raw = std::fs::read_to_string(&path).expect("read");
         std::fs::write(&path, raw.replace("dark", "light-mode")).expect("write");
+        assert_eq!(store.snapshot().theme.as_deref(), Some("light-mode"));
+    }
+
+    #[test]
+    fn hot_reload_recovers_when_a_write_lands_during_the_read() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let path = tmp.path().join("settings.toml");
+        std::fs::write(&path, "theme = \"dark\"\n").expect("seed");
+        let store = SettingsStore::open(path.clone());
+        assert_eq!(store.snapshot().theme.as_deref(), Some("dark"));
+
+        // `fs::write` truncates first: the store reads the empty file, and the
+        // writer finishes before the store records what it read.
+        std::fs::write(&path, "").expect("truncate");
+        {
+            let mut state = store.inner.lock().expect("lock");
+            store
+                .refresh_locked_with(&mut state, |p| {
+                    let partial = try_load_from(p)?;
+                    std::fs::write(p, "theme = \"light-mode\"\n").expect("finish write");
+                    Ok(partial)
+                })
+                .expect("refresh");
+            assert_eq!(state.base.theme, None, "the read saw the partial file");
+        }
+
         assert_eq!(store.snapshot().theme.as_deref(), Some("light-mode"));
     }
 
