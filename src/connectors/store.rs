@@ -112,6 +112,10 @@ fn load_from(path: &Path) -> ConnectionsFile {
 }
 
 fn try_load_from(path: &Path) -> Result<ConnectionsFile> {
+    // Fingerprint before reading: a read can catch a truncated mid-write
+    // file, and pairing it with the finished file's fingerprint would keep
+    // the store from ever reloading. See `config::load_fingerprinted`.
+    let fingerprint = file_fingerprint(path);
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -122,7 +126,7 @@ fn try_load_from(path: &Path) -> Result<ConnectionsFile> {
     let table: Table =
         toml::from_str(&text).with_context(|| format!("parse connections {}", path.display()))?;
     let mut file = ConnectionsFile::from_table(&table);
-    file.fingerprint = file_fingerprint(path);
+    file.fingerprint = fingerprint;
     Ok(file)
 }
 
@@ -232,7 +236,7 @@ impl ConnectionStore {
         }
         let fresh = try_load_from(&self.path)?;
         guard.connections = fresh.connections;
-        guard.fingerprint = file_fingerprint(&self.path);
+        guard.fingerprint = fresh.fingerprint;
         Ok(())
     }
 
