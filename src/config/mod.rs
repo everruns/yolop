@@ -1037,24 +1037,21 @@ impl SettingsStore {
         // Clone out of the guard so the reload below cannot race the lock.
         let overlay_path = active.path.clone();
         let profile_name = active.name.clone();
-        if file_fingerprint(&overlay_path) == state.profile_fingerprint {
+        // Fingerprint before reading, as `load_fingerprinted` does, and record
+        // that pre-read value whether or not the load succeeds, so a write
+        // landing mid-read is noticed on the next access.
+        let fingerprint = file_fingerprint(&overlay_path);
+        if fingerprint == state.profile_fingerprint {
             return Ok(());
         }
-        match load_fingerprinted(&overlay_path, |_| {
-            profile::ActiveProfile::load(&self.path, profile_name.as_str())
-        }) {
-            Ok((reloaded, new_fingerprint)) => {
-                *active = reloaded;
-                state.profile_fingerprint = new_fingerprint;
-            }
-            Err(_) => {
-                // Keep the last good overlay when the file is unparseable;
-                // record the fingerprint so we retry only after it changes
-                // again. A deleted profile file freezes the overlay until
-                // restart, it never silently falls back to base settings.
-                state.profile_fingerprint = file_fingerprint(&overlay_path);
-            }
+        if let Ok(reloaded) = profile::ActiveProfile::load(&self.path, profile_name.as_str()) {
+            *active = reloaded;
         }
+        // On failure keep the last good overlay; the recorded fingerprint means
+        // a stable malformed file is retried only after it changes again. A
+        // deleted profile file freezes the overlay until restart, it never
+        // silently falls back to base settings.
+        state.profile_fingerprint = fingerprint;
         Ok(())
     }
 
