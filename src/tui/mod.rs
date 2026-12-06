@@ -2783,7 +2783,9 @@ impl App {
         };
         match self.keymap.dispatch(translated) {
             Dispatch::Command(action) => Some(action),
-            Dispatch::Pending => Some(GlobalAction::Prefix),
+            // A key the keymap used itself (it never enters a mode today, so
+            // this only guards future mode layers) must not reach the draft.
+            Dispatch::Pending | Dispatch::Consumed => Some(GlobalAction::Prefix),
             Dispatch::Unmatched => None,
         }
     }
