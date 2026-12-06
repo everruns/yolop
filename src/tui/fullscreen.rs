@@ -336,10 +336,11 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     super::workflow_render::draw(f, area, app);
     if app.setup.is_none() && !app.background_panel_focused && !app.workflow.focused {
         let input_rect = input_probe.rect();
-        if input_rect.width > 0 && input_rect.height > 0 {
-            if let Some((x, y)) = app.composer.cursor_screen() {
-                f.set_cursor_position((x, y));
-            }
+        if input_rect.width > 0
+            && input_rect.height > 0
+            && let Some((x, y)) = app.composer.cursor_screen()
+        {
+            f.set_cursor_position((x, y));
         }
     }
 }
