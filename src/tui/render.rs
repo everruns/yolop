@@ -641,6 +641,7 @@ pub(crate) fn activity_rail_view(app: &mut App, width: u16, height: u16) -> Elem
                 app.background_panel_focused
                     .then_some(app.background_selected),
                 content_width,
+                app.busy_frame,
             )
         })
         .unwrap_or_else(|| {
@@ -728,6 +729,7 @@ pub(crate) fn activity_rail_lines(
     rail: &ActivityRail,
     selected: Option<usize>,
     width: usize,
+    frame: u64,
 ) -> Vec<Line<'static>> {
     rail.rows
         .iter()
@@ -781,7 +783,7 @@ pub(crate) fn activity_rail_lines(
                     depth => format!("{}↳ ", "  ".repeat(depth.saturating_sub(1))),
                 };
                 let cursor = if is_selected { "› " } else { "  " };
-                let lead = format!("{cursor}{indent}{} ", task.status.icon(task.kind));
+                let lead = format!("{cursor}{indent}{} ", task.status.icon(task.kind, frame));
                 let usage = task
                     .usage
                     .as_deref()
@@ -808,7 +810,10 @@ pub(crate) fn activity_rail_lines(
                 Line::from(vec![
                     Span::styled(cursor.to_string(), base),
                     Span::styled(indent, base.fg(super::fullscreen::yolop_theme().dim)),
-                    Span::styled(format!("{} ", task.status.icon(task.kind)), icon_style),
+                    Span::styled(
+                        format!("{} ", task.status.icon(task.kind, frame)),
+                        icon_style,
+                    ),
                     Span::styled(name, name_style),
                     Span::styled(" ".repeat(gap), base),
                     Span::styled(

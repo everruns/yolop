@@ -1417,10 +1417,10 @@ impl App {
                     .min(self.workflow.rows.len().saturating_sub(1));
             }
             KeyCode::Char('n') if panel == Some(WorkflowPanel::Attention) => {
-                self.attention.protocol = (self.attention.protocol + 1) % 3;
+                self.attention.protocol = self.attention.protocol.next();
                 self.workflow.notice = format!(
                     "Desktop alerts for this process: {}. Only new events while focus is known to be elsewhere notify. Terminal support is required.",
-                    ["Off", "OSC 9", "OSC 777"][usize::from(self.attention.protocol)]
+                    self.attention.protocol.label()
                 );
                 self.set_attention_protocol();
             }

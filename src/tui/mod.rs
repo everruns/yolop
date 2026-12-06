@@ -41,18 +41,17 @@ use tuika::mouse::{SelectionRange, selected_text, word_at};
 use tuika::routing::Router;
 use tuika::term::hyperlink::BufferLink;
 use tuika::term::pointer::{self, PointerShape};
-use tuika::term::progress::TerminalProgress;
 use tuika::term::terminal::Terminal;
 use tuika::term::traits::Backend;
 use tuika::ui::{Color, Line, Modifier, Rect, Span, Style};
 
 pub(crate) mod fullscreen;
 mod keymap;
-mod program_status;
 mod render;
 mod repo_pulse;
 pub(crate) mod routing;
 mod setup;
+pub(crate) mod terminal_reports;
 
 pub mod host_ui;
 pub mod input;
@@ -70,8 +69,8 @@ mod transcript_selection;
 // (the single boundary that interprets `everruns_core` events); re-export them
 // here so the TUI's own submodules keep referring to them as `crate::tui::*`.
 pub(crate) use self::keymap::{GlobalAction, global_keymap};
-use self::program_status::ProgramStatus;
 pub(crate) use self::render::*;
+use self::terminal_reports::TerminalReports;
 pub(crate) use crate::tui::presentation::*;
 pub(crate) use crate::tui::transcript::*;
 
@@ -381,13 +380,15 @@ pub struct App {
     /// Click targets from the last fullscreen status layout.
     status_hit_regions: Vec<(Rect, StatusAction)>,
     pending_copy: bool,
-    /// Drives the terminal's native OSC 9;4 progress indicator (Ghostty top
-    /// bar / taskbar) while a turn runs. Works in both renderers. Enabled only
-    /// for real TUI sessions via [`App::enable_native_progress`] so tests and
-    /// non-terminal hosts emit no escape sequences.
-    term_progress: TerminalProgress,
+    /// Whether this is a real terminal session that may write out-of-band
+    /// escapes (images, focus reporting). Enabled only via
+    /// [`App::enable_native_progress`] so tests and non-terminal hosts emit
+    /// no escape sequences.
     native_progress: bool,
-    program_status: Option<ProgramStatus>,
+    /// OSC 7501 status (mirrored to the OSC 9;4 indicator), task records,
+    /// window title, resume command, and notifications. See
+    /// [`terminal_reports`].
+    reports: Option<TerminalReports>,
     focus_reporting: Option<tuika::term::attention::FocusReporting<std::io::Stdout>>,
     /// Shell-style Up/Down recall of previously submitted composer prompts,
     /// persisted across sessions. See [`crate::tui::prompt_history`].
@@ -895,9 +896,8 @@ impl App {
             pointer_shape: PointerShape::Default,
             status_hit_regions: Vec::new(),
             pending_copy: false,
-            term_progress: TerminalProgress::new(),
             native_progress: false,
-            program_status: None,
+            reports: None,
             focus_reporting: None,
             // Tests run in-memory so recall never reads or appends to the real
             // per-user history file.
@@ -1252,7 +1252,47 @@ impl App {
     /// Called by `run_tui`; left off for tests and non-terminal hosts.
     pub(crate) fn enable_native_progress(&mut self) {
         self.native_progress = true;
-        self.program_status = Some(ProgramStatus::stdout());
+        self.reports = Some(TerminalReports::stdout());
+    }
+
+    /// Tell a pane-restoring terminal (OSC 7577) the command that brings this
+    /// session back. A no-op unless the terminal offered a token.
+    pub(crate) fn set_resume_command(&mut self, command: terminal_reports::ResumeCommand) {
+        if let Some(reports) = self.reports.as_mut() {
+            reports.set_resume(command);
+        }
+    }
+
+    /// The user ended the session on purpose: drop the resume command.
+    pub(crate) fn clear_resume_command(&mut self) {
+        if let Some(reports) = self.reports.as_mut() {
+            reports.clear_resume();
+        }
+    }
+
+    /// The window title: the app and the folder it works in.
+    fn window_title(&self) -> String {
+        match self
+            .startup
+            .workspace_root
+            .file_name()
+            .map(|name| name.to_string_lossy())
+        {
+            Some(name) if !name.is_empty() => format!("yolop · {name}"),
+            _ => "yolop".to_string(),
+        }
+    }
+
+    /// Send whatever out-of-band report changed since the last frame: the task
+    /// tree's child records and the title, plus any held notification.
+    fn sync_terminal_reports(&mut self) {
+        let title = self.window_title();
+        let tasks = self.session_tasks.status_tasks();
+        if let Some(reports) = self.reports.as_mut() {
+            reports.set_tasks(&tasks);
+            reports.set_title(&title);
+            reports.poll();
+        }
     }
 
     pub fn should_show_resume_hint(&self) -> bool {
@@ -1487,7 +1527,7 @@ impl App {
         if self.awaiting_approval.as_ref() == Some(&pending) {
             return;
         }
-        if let Some(status) = self.program_status.as_mut() {
+        if let Some(status) = self.reports.as_mut() {
             status.blocked_permission();
         }
         self.push_system(format!(
@@ -1958,6 +1998,7 @@ impl App {
         if self.native_progress {
             self.workflow.image_layer.emit(&mut std::io::stdout())?;
         }
+        self.sync_terminal_reports();
 
         // 1) drain background turn events
         if let Some(rx) = self.rx.as_mut() {
@@ -2018,9 +2059,9 @@ impl App {
                         self.workflow.failure = Some("The turn ended with a failure. Inspect retained work details before continuing.".into());
                         self.push_system("Task failed. Open /recover for continuation, model, sign-in, and inspection actions.".into());
                     }
-                    if let Some(status) = self.program_status.as_mut() {
+                    if let Some(status) = self.reports.as_mut() {
                         if cancelled {
-                            status.clear();
+                            status.cancelled();
                         } else if success {
                             status.done();
                         } else {
@@ -2052,7 +2093,7 @@ impl App {
                 Ok(TurnEvent::Failed(err)) => {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
-                    if let Some(status) = self.program_status.as_mut() {
+                    if let Some(status) = self.reports.as_mut() {
                         status.error();
                     }
                     self.push_system(format!("turn failed: {err}"));
@@ -2071,7 +2112,7 @@ impl App {
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
-                    if let Some(status) = self.program_status.as_mut() {
+                    if let Some(status) = self.reports.as_mut() {
                         status.error();
                     }
                     self.start_next_queued_turn().await;
@@ -2651,7 +2692,7 @@ impl App {
             self.push_system(format!(
                 "press y to approve {scope} once, a to approve {scope} for this session, n or Esc to deny"
             ));
-            if let Some(status) = self.program_status.as_mut() {
+            if let Some(status) = self.reports.as_mut() {
                 status.blocked_permission();
             }
             self.pending_sandbox_approval = Some(PendingSandboxApproval {
@@ -2721,7 +2762,7 @@ impl App {
         }
         if self.pending_sandbox_approval.is_none()
             && self.busy
-            && let Some(status) = self.program_status.as_mut()
+            && let Some(status) = self.reports.as_mut()
         {
             status.working();
         }
@@ -4453,9 +4494,6 @@ impl App {
         self.turn_cancel = None;
         self.turn_cancel_requested = false;
         self.turn_steering = None;
-        if self.native_progress {
-            self.term_progress.clear();
-        }
         self.esc_pending_cancel = false;
     }
 
@@ -4588,7 +4626,7 @@ impl App {
                 crate::session_state::task_completion::has_pending_execution(&tasks)
             });
         if crate::session_state::task_completion::ended_blocked(&events, &result, background) {
-            if let Some(status) = self.program_status.as_mut() {
+            if let Some(status) = self.reports.as_mut() {
                 status.blocked_question();
             }
             self.session
@@ -4682,7 +4720,7 @@ impl App {
     ) {
         self.workflow.phase = workflow_presentation::ExecutionPhase::Thinking;
         self.workflow.failure = None;
-        if let Some(status) = self.program_status.as_mut() {
+        if let Some(status) = self.reports.as_mut() {
             status.working();
         }
         self.rx = Some(handle.events);
@@ -4698,11 +4736,6 @@ impl App {
             self.update_compact_activity(&activity);
         }
         self.stream_preview = None;
-        if self.native_progress {
-            // Turn length is unknown, so show the terminal's busy/indeterminate
-            // indicator until the turn completes.
-            self.term_progress.indeterminate();
-        }
     }
 
     fn start_turn(&mut self, prompt: String) {
@@ -8463,7 +8496,7 @@ flowchart TD
             ],
         };
 
-        let lines = render::activity_rail_lines(&rail, None, 38);
+        let lines = render::activity_rail_lines(&rail, None, 38, 0);
         let lead = &lines[1];
         let worker = &lines[2];
         assert_eq!(lead.spans[3].style.fg, Some(ACCENT_GOLD));
