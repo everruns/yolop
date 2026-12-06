@@ -1012,6 +1012,7 @@ mod tests {
             tool_result_fingerprint: None,
             display_name: Some("Bash".into()),
             status: "error".into(),
+            command_outcome: None,
             result: None,
             duration_ms: None,
             capability_id: None,
@@ -1055,6 +1056,7 @@ mod tests {
             tool_result_fingerprint: None,
             display_name: Some("Spawn background".into()),
             status: "error".into(),
+            command_outcome: None,
             result: None,
             duration_ms: None,
             capability_id: None,
@@ -1090,6 +1092,7 @@ mod tests {
             tool_result_fingerprint: None,
             display_name: Some("Bash".into()),
             status: "error".into(),
+            command_outcome: None,
             result: None,
             duration_ms: None,
             capability_id: None,
@@ -1240,6 +1243,7 @@ mod tests {
             display_name: Some("Web Fetch".into()),
             success: false,
             status: "error".into(),
+            command_outcome: None,
             result: Some(vec![ContentPart::text(json!({ "ok": false }).to_string())]),
             error: Some("Invalid URL: must start with http:// or https://".into()),
             duration_ms: None,
@@ -1273,6 +1277,7 @@ mod tests {
         use everruns_core::{CompactionStepData, ContextCompactedData};
 
         let event = event(ContextCompactedData {
+            history_evidence_allowed: false,
             checkpoint_bytes: None,
             replay_source: None,
             checkpoint_id: None,
@@ -1318,6 +1323,7 @@ mod tests {
         use everruns_core::ContextCompactedData;
 
         let event = event(ContextCompactedData {
+            history_evidence_allowed: false,
             checkpoint_bytes: None,
             replay_source: None,
             checkpoint_id: Some("checkpoint-test".into()),

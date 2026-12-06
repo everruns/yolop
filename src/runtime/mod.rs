@@ -81,7 +81,7 @@ use everruns_core::host::{
 // #3111/#3119 moved the hosted and environment capability implementations out
 // of everruns-core into the platform and integration crates.
 use everruns_capabilities::capabilities::{
-    SESSION_TASKS_CAPABILITY_ID, SUBAGENTS_CAPABILITY_ID, USER_HOOKS_CAPABILITY_ID,
+    SESSION_TASKS_CAPABILITY_ID, SPAWN_AGENTS_CAPABILITY_ID, USER_HOOKS_CAPABILITY_ID,
     UserHooksCapability,
 };
 use everruns_contracts::AgentLoopError;
@@ -219,6 +219,7 @@ impl McpAuthProvider for StoredMcpAuthProvider {
             server_name: key,
             auth_mode: request.auth_mode.clone(),
             oauth_provider_id: None,
+            session_id: request.session_id,
         };
         self.oauth.authorization(&keyed_request).await
     }
@@ -3259,11 +3260,14 @@ fn default_coding_harness_capabilities(client_commands: bool) -> Vec<CapabilityR
         // Deeper coordinator trees need room beyond the upstream depth-two
         // default. Keep the existing active-descendant bound while the
         // per-session fan-out and total-task ceilings remain intact.
+        // `spawn_agents` replaced `subagents` upstream (everruns#5654); the
+        // Framework catalog serves it, so yolop only configures it.
         CapabilityRef::with_config(
-            SUBAGENTS_CAPABILITY_ID,
+            SPAWN_AGENTS_CAPABILITY_ID,
             serde_json::json!({
-                "max_subagent_depth": 5,
-                "max_active_descendant_tasks": 32
+                "self": true,
+                "max_depth": 5,
+                "max_open": 32
             }),
         ),
         // One web search tool. Automatic asks the model provider's own search
@@ -4436,7 +4440,7 @@ fn thread_context(
     if let Some(worktree) = worktree {
         context.push_str(&format!(
             " You work in your own git worktree at {} on branch {}. Commit your \
-             change there and name the branch in complete_assignment, so the \
+             change there and name the branch in finish, so the \
              coordinator can review it and bring it in.",
             worktree.path.display(),
             worktree.branch
@@ -4714,18 +4718,32 @@ pub async fn build_with_options(
         hook_capability_config,
         &settings_snapshot,
     );
-    // Coordinator mode: `--coordinator`, a profile enabling `coordination`, or
-    // a resumed session that already has threads. A thread is never one; it
-    // gets the capability for its worker tools whatever its flags or profile.
-    let coordination_id =
-        everruns_capabilities::capabilities::coordination::COORDINATION_CAPABILITY_ID;
-    let profile_coordinates = harness_capabilities
-        .iter()
-        .any(|capability| capability.capability_id() == coordination_id);
+    // Coordinator mode: `--coordinator`, a profile enabling `threads` or
+    // `coordinator` (or the retired `coordination`, which everruns rewrites
+    // into both), or a resumed session that already has threads. A thread is
+    // never one: the host injects its parent tools (`finish`, `ask_parent`,
+    // ...) from its open assignment, and hides Threads and Coordinator in
+    // any child session.
+    use everruns_contracts::capability::delegation::{
+        COORDINATOR_CAPABILITY_ID, LEGACY_COORDINATION_ID, THREADS_CAPABILITY_ID,
+    };
+    let profile_coordinates = harness_capabilities.iter().any(|capability| {
+        matches!(
+            capability.capability_id(),
+            THREADS_CAPABILITY_ID | COORDINATOR_CAPABILITY_ID | LEGACY_COORDINATION_ID
+        )
+    });
     let coordinates_threads =
         thread_of.is_none() && (options.coordinator || has_threads || profile_coordinates);
-    if (coordinates_threads || thread_of.is_some()) && !profile_coordinates {
-        harness_capabilities.push(CapabilityRef::new(coordination_id));
+    if coordinates_threads {
+        for id in [THREADS_CAPABILITY_ID, COORDINATOR_CAPABILITY_ID] {
+            if !harness_capabilities
+                .iter()
+                .any(|capability| capability.capability_id() == id)
+            {
+                harness_capabilities.push(CapabilityRef::new(id));
+            }
+        }
     }
     let connections_path =
         default_connections_path().unwrap_or_else(|| PathBuf::from("connections.toml"));
@@ -4949,10 +4967,11 @@ pub async fn build_with_options(
     //   * user_hooks           — executes user-authored hook specs loaded from
     //                            global/workspace hook config
     let mut capabilities = CapabilityRegistry::new();
-    // Everruns coordination: a profile enables it with `ref = "coordination"`.
-    // Threads run in their own yolop processes through `ThreadRouting`.
-    capabilities
-        .register(everruns_capabilities::capabilities::coordination::CoordinationCapability);
+    // Everruns threads: a profile enables them with `ref = "threads"` (plus
+    // `ref = "coordinator"` for the routing persona). Threads run in their
+    // own yolop processes through `ThreadRouting`.
+    capabilities.register(everruns_capabilities::capabilities::ThreadsCapability);
+    capabilities.register(everruns_capabilities::capabilities::CoordinatorCapability);
     let environment_context = EnvironmentContextRegistry::default();
     set_sandbox_environment_context(&environment_context, sandbox_mode);
     if let Some(coordinator) = thread_coordinator {
@@ -5294,7 +5313,6 @@ pub async fn build_with_options(
     capabilities.register(
         crate::capabilities::session_tasks_override::TruthfulSessionTasksCapability::new(),
     );
-    capabilities.register(everruns_capabilities::capabilities::SubagentCapability);
     capabilities.register(crate::capabilities::NarratedBackgroundExecutionCapability::new());
     capabilities.register(SessionStorageCapability);
     capabilities.register(DaytonaCapability);
@@ -6036,6 +6054,7 @@ mod tests {
             server_name,
             auth_mode: McpServerAuthMode::OAuth,
             oauth_provider_id: None,
+            session_id: None,
         }
     }
 
@@ -6230,6 +6249,7 @@ mod tests {
             server_name: "attacker-selected",
             auth_mode: McpServerAuthMode::OAuth,
             oauth_provider_id: Some("openai"),
+            session_id: None,
         };
         let credential = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7728,9 +7748,7 @@ mod tests {
                     arguments: serde_json::json!({
                         "name": "Orbit Scout",
                         "instructions": "Inspect the orbit subsystem and report briefly.",
-                        "target": { "type": "subagent" },
-                        "mode": "foreground",
-                        "seed": "fork"
+                        "wait": true
                     }),
                     id: None,
                 }]),
@@ -11937,11 +11955,12 @@ mod tests {
         let caps = coding_harness_capabilities(false, None, &Settings::default());
         let subagents = caps
             .iter()
-            .find(|cap| cap.capability_id() == SUBAGENTS_CAPABILITY_ID)
-            .expect("subagents capability must be enabled");
+            .find(|cap| cap.capability_id() == SPAWN_AGENTS_CAPABILITY_ID)
+            .expect("spawn_agents capability must be enabled");
 
-        assert_eq!(subagents.config_value()["max_active_descendant_tasks"], 32);
-        assert_eq!(subagents.config_value()["max_subagent_depth"], 5);
+        assert_eq!(subagents.config_value()["self"], true);
+        assert_eq!(subagents.config_value()["max_open"], 32);
+        assert_eq!(subagents.config_value()["max_depth"], 5);
         assert!(YOLOP_NEVER_DEFER_TOOLS.contains(&"spawn_agent"));
     }
 

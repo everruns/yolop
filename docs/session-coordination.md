@@ -19,7 +19,7 @@ Coordinator mode keeps your settings, provider, model, and any `--profile`
 you pass; it only adds the coordination tools. For Zed or Paseo, run
 `yolop into zed` or `yolop into paseo`, then add `"--coordinator"` to the
 generated `args`. A profile can make it permanent with
-`[[capabilities]] ref = "coordination"`.
+`[[capabilities]] ref = "threads"` plus `ref = "coordinator"`.
 
 ## Threads and assignments
 
@@ -29,15 +29,15 @@ The coordinator gets these tools:
 - `message_thread` sends it a follow-up.
 - `list_threads` and `get_thread` show each thread's state, checklist and
   recent messages.
-- `resolve_thread` closes a thread whose work is done.
+- `close_thread` closes a thread whose work is done.
 
 Each brief is an assignment the coordinator owns. While a thread works on one,
 it has its own tools:
 
-- `update_checklist` keeps its progress steps current.
-- `complete_assignment` reports the result with a summary and artifacts.
-- `ask_decision` asks a question with up to four options and a recommended one.
-- `report_to_coordinator` and `redirect_to_coordinator` send it a note.
+- `report_progress` keeps its progress steps current.
+- `finish` reports the result with a summary and artifacts.
+- `ask_parent` asks a question with up to four options and a recommended one.
+- `hand_back` returns work the thread should not do.
 
 Every change to an assignment wakes the coordinator with an automatic update,
 and the coordinator reads the thread before acting on it. A thread turn that

@@ -29,7 +29,7 @@ use everruns_core::builtins::soft_approval::{
 pub use everruns_core::builtins::soft_approval::{PendingApproval, PendingApprovalStore};
 
 /// Yolop's level as upstream spells it. Total both ways: the enums carry the
-/// same three variants because upstream's is a copy of this one.
+/// same three variants; upstream's `Auto` reads back as Protective.
 fn to_upstream(mode: ApprovalMode) -> UpstreamApprovalMode {
     match mode {
         ApprovalMode::Protective => UpstreamApprovalMode::Protective,
@@ -43,6 +43,9 @@ fn from_upstream(mode: UpstreamApprovalMode) -> ApprovalMode {
         UpstreamApprovalMode::Protective => ApprovalMode::Protective,
         UpstreamApprovalMode::Normal => ApprovalMode::Normal,
         UpstreamApprovalMode::Off => ApprovalMode::Off,
+        // Upstream's reviewer-model level (everruns#5464). Yolop does not
+        // offer it yet; without a reviewer it asks a person like Protective.
+        UpstreamApprovalMode::Auto => ApprovalMode::Protective,
     }
 }
 

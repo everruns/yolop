@@ -51,7 +51,7 @@ use crate::runtime::background_wake::{WakeMessage, WakeSender};
 use crate::sandbox_approval::{
     ApprovalDecision, ApprovalGate, ApprovalReceiver, ApprovalRequest, ApprovalScope,
 };
-use everruns_capabilities::capabilities::coordination::{
+use everruns_capabilities::capabilities::threads::{
     THREAD_RESOLVED_DETAIL, ThreadTurn, settle_thread_turn,
 };
 use everruns_contracts::typed_id::SessionId;
@@ -79,7 +79,7 @@ const THREAD_SPAWN_BACKOFF_MS: i64 = 30_000;
 const MAX_DELIVERY_ATTEMPTS: i64 = 3;
 const DELIVERY_RETRY_BACKOFF_MS: i64 = 30_000;
 /// What a thread restarted mid-assignment is told first.
-const RESUME_NOTE: &str = "[automatic] This thread's process stopped while it was working on its assignment, and it has been restarted. Commands it was running were stopped, so builds, tests or servers it had started need starting again. Check where the work stands, then continue it or report with complete_assignment.";
+const RESUME_NOTE: &str = "[automatic] This thread's process stopped while it was working on its assignment, and it has been restarted. Commands it was running were stopped, so builds, tests or servers it had started need starting again. Check where the work stands, then continue it or report with finish.";
 /// Host-only input metadata naming the inbox message a wake turn delivers.
 pub(crate) const DELIVERY_METADATA_KEY: &str = "yolop.coordination_delivery";
 pub(crate) const MAX_MESSAGE_BYTES: usize = 32 * 1024;

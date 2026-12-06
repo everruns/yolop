@@ -236,6 +236,7 @@ impl SessionHost {
         let effective = configuration
             .model
             .flatten()
+            .map(|binding| binding.spec)
             .unwrap_or_else(|| self.default_model.clone());
         if effective != desired {
             self.engine
@@ -980,6 +981,7 @@ mod tests {
                 forked_from_session_id: None,
                 budget_root_session_id: None,
                 seed: everruns_core::session::SessionSeedMode::Fresh,
+                helper_model: None,
                 reason: "delegated test".into(),
             })
             .await

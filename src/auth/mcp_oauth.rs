@@ -308,6 +308,7 @@ mod tests {
                     server_name: "server",
                     auth_mode: everruns_core::McpServerAuthMode::OAuth,
                     oauth_provider_id: None,
+                    session_id: None,
                 })
                 .await
                 .unwrap()
@@ -349,6 +350,7 @@ mod tests {
                 server_name: "server",
                 auth_mode: everruns_core::McpServerAuthMode::OAuth,
                 oauth_provider_id: None,
+                session_id: None,
             })
             .await
             .unwrap_err();
@@ -411,6 +413,7 @@ mod tests {
                         server_name: &provider_name,
                         auth_mode: everruns_core::McpServerAuthMode::OAuth,
                         oauth_provider_id: None,
+                        session_id: None,
                     })
                 )
                 .await
@@ -424,6 +427,7 @@ mod tests {
                 server_name: &provider_name,
                 auth_mode: everruns_core::McpServerAuthMode::OAuth,
                 oauth_provider_id: None,
+                session_id: None,
             })
             .await;
         if std::env::var_os("YOLOP_TEST_REFRESH_ERROR").is_some() {
@@ -683,6 +687,7 @@ mod tests {
                     server_name: provider_name,
                     auth_mode: everruns_core::McpServerAuthMode::OAuth,
                     oauth_provider_id: None,
+                    session_id: None,
                 }),
             )
             .await
@@ -711,6 +716,7 @@ mod tests {
                 server_name: "server",
                 auth_mode: everruns_core::McpServerAuthMode::OAuth,
                 oauth_provider_id: None,
+                session_id: None,
             }),
         )
         .await;

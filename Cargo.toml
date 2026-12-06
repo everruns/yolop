@@ -176,3 +176,19 @@ debug = false
 [profile.dev-debuginfo]
 inherits = "dev"
 debug = true
+
+# Tracks everruns main ahead of its next release. Every everruns crate in the
+# graph is patched to the same commit so their types stay one family; drop this
+# block and bump the `=0.x` pins above once main is published.
+[patch.crates-io]
+everruns = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-ard = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-capabilities = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-cli-contract = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-coding = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-contracts = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-core = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-drivers = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-integrations = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-integrations-experimental = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
+everruns-llmsim = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }

@@ -14,13 +14,15 @@ through a durable local inbox.
 
 The coordination model is everruns', not Yolop's: threads, assignments, the
 coordinator and worker tools, wake text, and the rule that settles a thread
-turn all come from `everruns_capabilities::capabilities::coordination`, the
-capability Platform Chat runs. A session coordinates when started with
+turn all come from everruns' `threads` and `coordinator` capabilities
+(`everruns_capabilities::capabilities::threads`, which replaced `coordination`
+in everruns#5654), the ones Platform Chat runs. A session coordinates when started with
 `--coordinator` (TUI, ACP, or `--print`), when its profile enables
-`ref = "coordination"`, or when it is resumed and already has threads, so a
+`threads` or `coordinator` (the retired `coordination` still counts), or when it is resumed and already has threads, so a
 coordinator never needs the flag again. Coordinator mode is not a profile: it
-layers on whatever settings and profile are active, models included. A thread
-always gets the capability, for its worker tools, and is never a coordinator. Yolop must not grow a parallel dispatch protocol; a
+layers on whatever settings and profile are active, models included. A thread gets
+its parent tools (`report_progress`, `finish`, `ask_parent`, `hand_back`) from
+the host while it has an open assignment, and is never a coordinator. Yolop must not grow a parallel dispatch protocol; a
 missing seam is an upstream change.
 
 Yolop owns three things:
@@ -58,7 +60,7 @@ In a Git repository a thread session resolves the default `auto` worktree mode
 to `always`, because threads run side by side on one repository; an explicit
 `off` is honored. The thread's environment context names its coordinator and,
 with a worktree, its path and branch, and tells it to name the branch in
-`complete_assignment` so the coordinator can review and bring it in.
+`finish` so the coordinator can review and bring it in.
 
 ## Messages and wakes
 

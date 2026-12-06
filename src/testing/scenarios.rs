@@ -355,7 +355,18 @@ async fn coding_evidence_reaches_the_provider_after_a_later_edit() {
     assert!(continued.success, "{continued:?}");
     {
         let requests = captured.lock().unwrap();
-        let prompt = requests[0]
+        // Since everruns#5780 an unset compaction budget follows the model,
+        // so resuming this long session first sends summarization requests,
+        // and a completion review may follow the turn. The turn's own request
+        // is the one carrying the agent's system prompt.
+        let prompt = requests
+            .iter()
+            .find(|messages| {
+                messages
+                    .first()
+                    .is_some_and(|message| message.content_as_text().starts_with("<system-prompt>"))
+            })
+            .expect("the resumed turn reached the provider")
             .iter()
             .map(|message| message.content_as_text())
             .collect::<Vec<_>>()
