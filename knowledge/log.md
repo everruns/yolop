@@ -1,5 +1,17 @@
 # Knowledge Log
 
+## 2026-12-06, Adopting tuika main
+
+- [Tuika](specs/tuika.md): yolop may track tuika's `main` between releases on
+  unreleased `main` only. The custom loop adopts the runner's reporting through
+  its custom-loop halves (status with task records, title, resume, notifier);
+  runner-only features (color scheme, OSC 5522 reads, screen reader) are
+  recorded as waiting on a runner migration. The boundary table now covers the
+  composer (TextArea and chips), prompt history (InputHistory), badges, colors
+  and images.
+- [Terminal workflows](specs/terminal-workflows.md): attachments and long
+  pastes are text chips; notifications carry fixed event wording.
+
 ## 2026-11-29, Presence probes leave sessions available
 
 Idle-session presence probes release their temporary lease before returning,

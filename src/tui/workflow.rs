@@ -393,8 +393,11 @@ impl App {
 
     pub(crate) async fn edit_prompt(&mut self) {
         let original = self.input_text();
+        // The editor sees chips as their labels; labels left in place come
+        // back as the same chips.
+        let chips = self.attached_pastes();
         match tokio::task::spawn_blocking(move || edit_in_external_editor(&original)).await {
-            Ok(Ok(text))=>self.set_input_text(text),
+            Ok(Ok(text))=>super::draft::restore_composer(&mut self.composer, &text, &chips),
             Ok(Err(error))=>self.push_system(format!("Prompt editor failed: {error:#}. Draft preserved. Set VISUAL or EDITOR to an editor command.")),
             Err(error)=>self.push_system(format!("Prompt editor failed: {error}. Draft preserved.")),
         }

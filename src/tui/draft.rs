@@ -18,8 +18,13 @@ struct Draft {
 
 /// Rebuild a composer from drawn text and its chips: each chip's label, found
 /// in order after the previous one, becomes that chip again. A label that is
-/// no longer in the text is dropped with its content.
-fn restore_composer(composer: &mut TextAreaState, text: &str, chips: &[(String, String)]) {
+/// no longer in the text is dropped with its content. Used for saved drafts
+/// and for text coming back from the external editor.
+pub(super) fn restore_composer(
+    composer: &mut TextAreaState,
+    text: &str,
+    chips: &[(String, String)],
+) {
     composer.clear();
     let mut rest = text;
     for (label, content) in chips {
