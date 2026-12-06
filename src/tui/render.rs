@@ -641,7 +641,7 @@ pub(crate) fn activity_rail_view(app: &mut App, width: u16, height: u16) -> Elem
                 app.background_panel_focused
                     .then_some(app.background_selected),
                 content_width,
-                app.busy_frame,
+                app.animation_frame(),
             )
         })
         .unwrap_or_else(|| {
@@ -2330,8 +2330,11 @@ pub(crate) fn thinking_title(
     elapsed_secs: Option<u64>,
     queued_messages: usize,
 ) -> Line<'static> {
-    const SPINNER: [&str; 4] = ["-", "\\", "|", "/"];
-    let spinner = SPINNER[((frame / 2) as usize) % SPINNER.len()];
+    // tuika's ASCII line spinner, one step every other frame. A host that
+    // honours reduced motion passes a fixed frame.
+    let spinner = tuika::components::Spinner::new(frame / 2)
+        .style(tuika::components::SpinnerStyle::Line)
+        .glyph();
     let text = format!("{activity}...");
     let text_style = Style::default()
         .fg(super::fullscreen::yolop_theme().muted)

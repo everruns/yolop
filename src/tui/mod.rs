@@ -391,6 +391,9 @@ pub struct App {
     /// window title, resume command, and notifications. See
     /// [`terminal_reports`].
     reports: Option<TerminalReports>,
+    /// Hold spinners and badges on one frame (tuika's reduced-motion
+    /// preference, read once at startup).
+    reduced_motion: bool,
     focus_reporting: Option<tuika::term::attention::FocusReporting<std::io::Stdout>>,
     /// Shell-style Up/Down recall and Ctrl+R reverse search over previously
     /// submitted composer prompts: tuika's `InputHistory`, persisted across
@@ -890,6 +893,7 @@ impl App {
             pending_copy: false,
             native_progress: false,
             reports: None,
+            reduced_motion: tuika::access::prefers_reduced_motion(),
             focus_reporting: None,
             // Tests run in-memory so recall never reads or appends to the real
             // per-user history file.
@@ -1246,6 +1250,35 @@ impl App {
         self.reports = Some(TerminalReports::stdout());
     }
 
+    /// The frame animations draw: the busy counter, or a still frame when
+    /// the user asked for reduced motion (`TUIKA_REDUCED_MOTION`, or a screen
+    /// reader announced through `TUIKA_SCREEN_READER`).
+    pub(crate) fn animation_frame(&self) -> u64 {
+        if self.reduced_motion {
+            0
+        } else {
+            self.busy_frame
+        }
+    }
+
+    /// Choose how Kitty-protocol images are placed. On Kitty and Ghostty (and
+    /// inside tmux with passthrough) images become Unicode placeholder cells:
+    /// they scroll with the panel, clip to what is visible, and sit under
+    /// dialogs. A placeholder names its image in a 24-bit color, so below
+    /// truecolor images keep direct placement.
+    pub(crate) fn configure_images(&mut self, depth: tuika::term::capabilities::ColorDepth) {
+        use tuika::term::image::{ImageSupport, KittyPlacement};
+        if ImageSupport::detect() != ImageSupport::Kitty {
+            return;
+        }
+        let placement = if depth == tuika::term::capabilities::ColorDepth::TrueColor {
+            KittyPlacement::detect()
+        } else {
+            KittyPlacement::Direct
+        };
+        self.workflow.image_layer.set_kitty_placement(placement);
+    }
+
     /// Tell a pane-restoring terminal (OSC 7577) the command that brings this
     /// session back. A no-op unless the terminal offered a token.
     pub(crate) fn set_resume_command(&mut self, command: terminal_reports::ResumeCommand) {
@@ -1334,7 +1367,7 @@ impl App {
                 Vec::new()
             },
             history_search,
-            busy_frame: self.busy_frame,
+            busy_frame: self.animation_frame(),
             presentation,
         }
     }

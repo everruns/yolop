@@ -2190,6 +2190,7 @@ async fn run_tui(
         App::new(runtime, pending_images)
     };
     app.enable_native_progress();
+    app.configure_images(tuika::term::capabilities::ColorDepth::from_env());
     app.set_resume_command(tui::terminal_reports::ResumeCommand {
         argv: continuation_argv(std::env::args_os(), &app.session_id().to_string()),
         cwd: std::env::current_dir().ok(),
@@ -2291,7 +2292,11 @@ async fn run_terminal_session(app: &mut App, fullscreen: bool) -> Result<()> {
     // YOLOP_HYPERLINK_MAILTO, mailto) URLs in rendered output become clickable.
     // OSC 8 hyperlinks via HyperlinkBackend — see `hyperlink_policy` (auto-on
     // for Ghostty and other known OSC 8 terminals; override with YOLOP_HYPERLINKS).
-    let backend = HyperlinkBackend::with_policy(stdout, hyperlink_policy());
+    // Truecolor themes are downsampled to what the terminal can show (256 or
+    // 16 colors), so yolop's palette stays legible on the Linux console and
+    // `TERM=xterm-256color` hosts without truecolor.
+    let backend = HyperlinkBackend::with_policy(stdout, hyperlink_policy())
+        .with_color_depth(tuika::term::capabilities::ColorDepth::from_env());
     let mut terminal = Terminal::with_options(
         backend,
         TerminalOptions {
