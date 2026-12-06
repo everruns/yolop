@@ -3,6 +3,7 @@
 use super::*;
 use tuika::components::{
     Boxed, Scroll, SelectList, SelectState, SelectViewportState, Spacer, Text, TextInput,
+    TextInputState,
 };
 use tuika::probe::RectProbe;
 use tuika::term::terminal::Frame;

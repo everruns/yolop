@@ -35,7 +35,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tuika::InputOutcome;
-use tuika::components::{ScrollState, SingleLineInputState, TextInputState};
+#[cfg(test)]
+use tuika::components::TextInputState;
+use tuika::components::{ScrollState, SingleLineInputState, TextAreaState};
 use tuika::keymap::Dispatch;
 use tuika::mouse::{SelectionRange, selected_text, word_at};
 use tuika::routing::Router;
@@ -207,13 +209,15 @@ pub struct App {
     /// would leave a hole whenever one tall entry crossed the edge.
     printed_rows: usize,
     /// The single composer model, shared by **both** renderers: a tuika
-    /// [`TextInputState`](TextInputState) that owns the draft text and
-    /// cursor and applies its own edits (emacs bindings, word movement, wrapping).
-    /// Inline and full-screen both read and write it, render it through the same
-    /// [`TextInput`](tuika::components::TextInput) view, and place the terminal cursor via
-    /// [`cursor_screen`](TextInputState::cursor_screen) — so the two modes
-    /// can never drift.
-    composer: TextInputState,
+    /// [`TextAreaState`] that owns the draft text, cursor, selection, and undo
+    /// history and applies its own edits (readline keys, editor word motions,
+    /// Shift-extended selection, Ctrl+Z/Ctrl+Y, wrapped-row movement). Long
+    /// pastes and attached files live in it as atomic chips that show a label
+    /// and submit their content. Inline and full-screen both render it through
+    /// the same [`TextArea`](tuika::components::TextArea) view and place the
+    /// terminal cursor from [`cursor_screen`](TextAreaState::cursor_screen), so
+    /// the two modes can never drift.
+    composer: TextAreaState,
     /// Inputs awaiting admission or assignment. Engine steers active turns;
     /// local shell work and startup retain FIFO delivery until an agent can run.
     queued_messages: VecDeque<QueuedMessage>,
@@ -350,8 +354,6 @@ pub struct App {
     workspace_host: Arc<crate::exec::workspace_host::WorkspaceHost>,
     /// Images from `--image` / `-i` on the CLI, consumed on the first turn.
     pending_images: Vec<ContentPart>,
-    /// Large paste placeholders mapped to their full clipboard/terminal payloads.
-    pending_pastes: Vec<(String, String)>,
     /// Which renderer this session drives. `Fullscreen` is the CLI default;
     /// `SplitFooter` is the scrollback-native composer selected by `--inline`.
     render_mode: RenderMode,
@@ -788,8 +790,11 @@ impl App {
             printed_lines: 0,
             printed_rows: 0,
             composer: {
-                let mut composer = TextInputState::new();
+                let mut composer = TextAreaState::new();
                 composer.set_mode(tuika::components::TextInputMode::SubmitOnEnter);
+                composer.set_paste_chip_threshold(Some(
+                    crate::tui::input::paste_attachment::LARGE_PASTE_CHAR_THRESHOLD,
+                ));
                 composer
             },
             queued_messages: VecDeque::new(),
@@ -872,7 +877,6 @@ impl App {
             worktree: runtime.worktree,
             workspace_host: runtime.workspace_host,
             pending_images,
-            pending_pastes: Vec::new(),
             render_mode: RenderMode::default(),
             scroll: ScrollState::new(),
             scroll_metrics: (0, 0),
@@ -1360,7 +1364,7 @@ impl App {
         );
         PresentationState {
             command_prefix: !self.keymap.pending().is_empty(),
-            draft_attachments: self.pending_pastes.len() + self.pending_images.len(),
+            draft_attachments: self.composer.chips().len() + self.pending_images.len(),
             attention_unread: self.attention.items.len(),
             changes_open: self.workflow.panel == Some(workflow::WorkflowPanel::Changes),
             failure_available: self.workflow.failure.is_some(),
@@ -2263,6 +2267,9 @@ impl App {
                         continue;
                     }
                     if self.render_mode.is_fullscreen() {
+                        if self.composer_mouse(mouse) {
+                            continue;
+                        }
                         if let Some(shape) = self.update_link_pointer(mouse) {
                             let _ = pointer::write(&mut std::io::stdout(), shape);
                         }
@@ -2762,6 +2769,7 @@ impl App {
                 if key.modifiers.is_empty() && {
                     let (row, col) = self.composer.cursor();
                     self.composer
+                        .input()
                         .text()
                         .lines()
                         .nth(row)
@@ -2771,10 +2779,7 @@ impl App {
             {
                 self.open_workflow(workflow::WorkflowPanel::Files)
             }
-            KeyCode::Enter => match self
-                .composer
-                .handle_enter(key.modifiers == KeyModifiers::SHIFT)
-            {
+            KeyCode::Enter => match self.composer_enter(key.modifiers == KeyModifiers::SHIFT) {
                 InputOutcome::Submitted => return Some(Deferred::SubmitInput),
                 InputOutcome::Ignored
                 | InputOutcome::Consumed
@@ -2817,7 +2822,36 @@ impl App {
         }
     }
 
-    /// Feed one editing key to the composer. The tuika `TextInputState` handles
+    /// Full-screen mouse over the composer: click places the cursor, drag
+    /// selects, Shift+click extends, the wheel scrolls a tall draft. The
+    /// TextArea resolves cells against where it last drew and ignores events
+    /// outside it. Returns whether the composer took the event.
+    fn composer_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if self.setup.is_some()
+            || self.pending_ask.is_some()
+            || self.pending_sandbox_approval.is_some()
+            || self.workflow.focused
+            || self.background_panel_focused
+        {
+            return false;
+        }
+        tuika::translate_event(CrosstermEvent::Mouse(mouse))
+            .is_some_and(|event| self.composer.handle(&event) != InputOutcome::Ignored)
+    }
+
+    /// Enter in the composer: submit, or with Shift a newline (the
+    /// `SubmitOnEnter` mode decides which).
+    fn composer_enter(&mut self, shift: bool) -> InputOutcome {
+        let enter = tuika::Event::Key(tuika::event::Key {
+            code: tuika::event::KeyCode::Enter,
+            ctrl: false,
+            alt: false,
+            shift,
+        });
+        self.composer.handle(&enter)
+    }
+
+    /// Feed one editing key to the composer. The tuika `TextAreaState` handles
     /// the event itself (component-driven input) after translation from crossterm.
     fn composer_edit_key(&mut self, key: KeyEvent) {
         if let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) {
@@ -2902,19 +2936,26 @@ impl App {
         self.composer_lines().into_iter().next().unwrap_or_default()
     }
 
-    // ---- composer read/write surface (over the shared `TextInputState`) --------
+    // ---- composer read/write surface (over the shared `TextAreaState`) ---------
 
-    fn input_text(&self) -> String {
-        self.composer.text()
+    /// The composer's chips as `(label, content)`, in reading order: long
+    /// pastes and attached files or diffs, which submit as their content.
+    fn attached_pastes(&self) -> Vec<(String, String)> {
+        self.composer
+            .chips()
+            .into_iter()
+            .map(|(_, chip)| (chip.label.clone(), chip.content.clone()))
+            .collect()
     }
 
-    /// The composer's logical lines.
+    /// The composer text as drawn: each chip shown as its label.
+    fn input_text(&self) -> String {
+        self.composer.display_text()
+    }
+
+    /// The composer's logical lines, as drawn.
     fn composer_lines(&self) -> Vec<String> {
-        self.composer
-            .text()
-            .split('\n')
-            .map(str::to_string)
-            .collect()
+        self.input_text().split('\n').map(str::to_string).collect()
     }
 
     fn set_input_text(&mut self, text: String) {
@@ -2923,21 +2964,23 @@ impl App {
         self.composer.set_text(&text);
     }
 
-    /// Clear the composer text (only) to a single empty line, leaving pending
-    /// pastes intact — used by reverse-search's "no match" state.
-    fn clear_composer_text(&mut self) {
-        self.composer.clear();
-    }
-
+    /// Clear the composer, chips included, and its undo history: a submitted
+    /// prompt is not something Ctrl+Z should bring back into the next one.
     fn reset_input(&mut self) {
-        self.clear_composer_text();
-        self.pending_pastes.clear();
+        self.composer.clear();
+        self.composer.clear_history();
     }
 
     fn input_height(&self, input_width: u16) -> u16 {
-        self.composer
-            .visual_height(input_width)
-            .clamp(1, MAX_INPUT_HEIGHT)
+        use tuika::View;
+        let theme = crate::tui::fullscreen::yolop_theme();
+        let rows = tuika::components::TextArea::new(&self.composer)
+            .measure(
+                tuika::geometry::Size::new(input_width.max(1), u16::MAX),
+                &tuika::RenderCtx::new(&theme),
+            )
+            .height;
+        rows.clamp(1, MAX_INPUT_HEIGHT)
     }
 
     /// Deliver pasted text, from a bracketed paste or from Ctrl+V, to whichever
@@ -3006,22 +3049,11 @@ impl App {
         }
     }
 
-    /// Insert a paste into the composer, attaching it as a placeholder when it
-    /// is large enough that inlining it would bury the prompt.
+    /// Insert a paste into the composer. A paste long enough to bury the
+    /// prompt becomes a `[Pasted N chars]` chip that submits in full.
     fn composer_paste(&mut self, pasted: &str) {
         self.esc_pending_cancel = false;
-
-        if crate::tui::input::paste_attachment::is_large_paste(pasted) {
-            let char_count = pasted.chars().count();
-            let placeholder = crate::tui::input::paste_attachment::next_large_paste_placeholder(
-                char_count,
-                &self.pending_pastes,
-            );
-            self.composer_insert_str(&placeholder);
-            self.pending_pastes.push((placeholder, pasted.to_string()));
-        } else {
-            self.composer_insert_str(pasted);
-        }
+        self.composer.paste(pasted);
     }
 
     /// Insert a string at the composer cursor (honoring embedded newlines).
@@ -3218,17 +3250,16 @@ impl App {
                 .await;
             return;
         }
-        crate::tui::input::paste_attachment::prune_pending_pastes(&raw, &mut self.pending_pastes);
-        let pending_pastes = std::mem::take(&mut self.pending_pastes);
-        let expanded =
-            crate::tui::input::paste_attachment::expand_pending_pastes(&raw, &pending_pastes);
+        // Chips (long pastes, attached files and diffs) expand to their
+        // content in what is sent; the transcript shows their labels.
+        let expanded = self.composer.text();
         self.reset_input();
         let text = expanded.trim().to_string();
         let display_text = raw.trim().to_string();
         // Record what the user typed (including slash/bang commands) for
-        // shell-style Up/Down recall. Uses the pre-expansion display text so
-        // paste placeholders recall as the user saw them.
-        self.history.push(&display_text);
+        // shell-style Up/Down recall. A recalled entry has no chips, so it
+        // records the expanded text: a label alone would recall as nothing.
+        self.history.push(&text);
         if !self.busy {
             if let Some(command) = parse_bang_shell_command(&text) {
                 if command.is_empty() {
@@ -4274,6 +4305,18 @@ impl App {
     }
 
     fn handle_ctrl_c(&mut self) {
+        // With text selected in the composer, Ctrl+C copies it (OSC 52), the
+        // way it does in an editor, instead of clearing the draft or arming exit.
+        if let Some(selected) = self.composer.selected_text() {
+            if self.native_progress
+                && let Err(error) = tuika::term::clipboard::write(&mut std::io::stdout(), &selected)
+            {
+                tracing::warn!("copying the composer selection failed: {error}");
+            }
+            self.composer.clear_selection();
+            self.disarm_ctrl_c_pending_exit();
+            return;
+        }
         if self.setup.is_none() && !self.input_text().trim().is_empty() {
             self.reset_input();
             self.disarm_ctrl_c_pending_exit();
@@ -9527,7 +9570,7 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn large_paste_attaches_placeholder_and_expands_on_submit() {
+    async fn large_paste_becomes_a_chip_and_expands_on_submit() {
         use crate::tui::input::paste_attachment::LARGE_PASTE_CHAR_THRESHOLD;
 
         let mut fixture = app_with_llmsim().await;
@@ -9539,10 +9582,10 @@ flowchart TD
         app.handle_paste(payload.clone()).await;
         let placeholder = app.input_text();
         assert!(
-            placeholder.contains("[Pasted Content"),
+            placeholder.contains("[Pasted 1,013 chars]"),
             "large paste should insert a placeholder: {placeholder:?}"
         );
-        assert_eq!(app.pending_pastes.len(), 1);
+        assert_eq!(app.attached_pastes().len(), 1);
 
         app.submit_input().await;
 
@@ -9552,7 +9595,7 @@ flowchart TD
         );
         assert!(
             app.lines.iter().any(|line| {
-                matches!(line.author, Author::User) && line.text.contains("[Pasted Content")
+                matches!(line.author, Author::User) && line.text.contains("[Pasted 1,013 chars]")
             }),
             "transcript should show the compact placeholder: {:?}",
             app.lines
@@ -9564,7 +9607,7 @@ flowchart TD
             "transcript should not inline the full pasted payload: {:?}",
             app.lines
         );
-        assert!(app.pending_pastes.is_empty());
+        assert!(app.attached_pastes().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11301,6 +11344,30 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn composer_undoes_by_word_and_ctrl_c_copies_a_selection() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        for ch in "hello world".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
+                .await;
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.input_text(), "hello ");
+
+        // Shift+Left selects; Ctrl+C copies it instead of clearing the draft.
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT))
+            .await;
+        assert!(app.composer.selection().is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.input_text(), "hello ");
+        assert!(app.composer.selection().is_none());
+        assert!(app.ctrl_c_pending_exit_at.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submitting_a_prompt_records_it_for_recall() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
@@ -11395,7 +11462,7 @@ flowchart TD
             .await;
         settle_file_picker(app).await;
         assert!(
-            app.pending_pastes
+            app.attached_pastes()
                 .iter()
                 .any(|(_, text)| text.contains("hi"))
         );

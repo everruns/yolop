@@ -6,11 +6,32 @@ use std::io::{Read, Write};
 
 const MAX_DRAFT_BYTES: usize = 32 * 1024 * 1024;
 
+/// `text` is the composer as drawn; `pastes` are its chips as
+/// `(label, content)`, in reading order, so restore can put each label back as
+/// the chip it was.
 #[derive(Serialize, Deserialize)]
 struct Draft {
     text: String,
     pastes: Vec<(String, String)>,
     images: Vec<ContentPart>,
+}
+
+/// Rebuild a composer from drawn text and its chips: each chip's label, found
+/// in order after the previous one, becomes that chip again. A label that is
+/// no longer in the text is dropped with its content.
+fn restore_composer(composer: &mut TextAreaState, text: &str, chips: &[(String, String)]) {
+    composer.clear();
+    let mut rest = text;
+    for (label, content) in chips {
+        let Some(at) = rest.find(label.as_str()) else {
+            continue;
+        };
+        composer.insert_str(&rest[..at]);
+        composer.insert_chip(label.clone(), content.clone());
+        rest = &rest[at + label.len()..];
+    }
+    composer.insert_str(rest);
+    composer.clear_history();
 }
 
 impl App {
@@ -27,7 +48,7 @@ impl App {
         let path = self.draft_path();
         let draft = Draft {
             text: self.input_text(),
-            pastes: self.pending_pastes.clone(),
+            pastes: self.attached_pastes(),
             images: self.pending_images.clone(),
         };
         if draft.text.is_empty() && draft.images.is_empty() {
@@ -103,12 +124,44 @@ impl App {
         })();
         match result {
             Ok(Some(draft)) => {
-                self.set_input_text(draft.text);
-                self.pending_pastes = draft.pastes;
+                restore_composer(&mut self.composer, &draft.text, &draft.pastes);
                 self.pending_images.extend(draft.images);
             }
             Ok(None) => {}
             Err(error) => self.push_system(format!("Could not restore saved draft: {error:#}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_turns_labels_back_into_chips() {
+        let mut composer = TextAreaState::new();
+        restore_composer(
+            &mut composer,
+            "see [Pasted 1,200 chars] and [Pasted 1,200 chars] ok",
+            &[
+                ("[Pasted 1,200 chars]".into(), "first".into()),
+                ("[Pasted 1,200 chars]".into(), "second".into()),
+            ],
+        );
+        assert_eq!(composer.text(), "see first and second ok");
+        assert_eq!(composer.chips().len(), 2);
+        assert!(!composer.can_undo());
+    }
+
+    #[test]
+    fn restore_drops_chips_whose_label_is_gone() {
+        let mut composer = TextAreaState::new();
+        restore_composer(
+            &mut composer,
+            "typed only",
+            &[("[x #1]".into(), "payload".into())],
+        );
+        assert_eq!(composer.text(), "typed only");
+        assert!(composer.chips().is_empty());
     }
 }

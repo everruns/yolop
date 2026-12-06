@@ -635,16 +635,17 @@ impl App {
         }));
     }
 
+    /// The attachments panel lists the composer's chips (long pastes, files,
+    /// diffs) in reading order, then attached images.
     fn refresh_attachments(&mut self) {
-        let raw = self.input_text();
-        crate::tui::input::paste_attachment::prune_pending_pastes(&raw, &mut self.pending_pastes);
         self.workflow.rows = self
-            .pending_pastes
-            .iter()
+            .composer
+            .chips()
+            .into_iter()
             .enumerate()
-            .map(|(i, (label, text))| Row {
-                label: format!("{} · {} bytes", label, text.len()),
-                detail: text.clone(),
+            .map(|(i, (_, chip))| Row {
+                label: format!("{} · {} bytes", chip.label, chip.content.len()),
+                detail: chip.content.clone(),
                 action: Action::Paste(i),
             })
             .chain(self.pending_images.iter().enumerate().map(|(i, _)| Row {
@@ -1009,18 +1010,26 @@ impl App {
         Some(view)
     }
 
+    /// Attach `text` as an atomic chip at the cursor: drawn as `[label #n]`,
+    /// deleted as one character, and expanded to the labelled text on submit.
     fn attach_text(&mut self, label: &str, text: &str) {
         let mut index = 1;
         let placeholder = loop {
             let candidate = format!("[{label} #{index}]");
-            if !self.pending_pastes.iter().any(|(key, _)| key == &candidate) {
+            if !self
+                .composer
+                .chips()
+                .iter()
+                .any(|(_, chip)| chip.label == candidate)
+            {
                 break candidate;
             }
             index += 1;
         };
-        self.composer_insert_str(&format!(" {placeholder} "));
-        self.pending_pastes
-            .push((placeholder, format!("{label}\n{text}")));
+        self.composer_insert_str(" ");
+        self.composer
+            .insert_chip(placeholder, format!("{label}\n{text}"));
+        self.composer_insert_str(" ");
     }
 
     pub(super) fn attach_file(&mut self, reference: String) {
@@ -1401,8 +1410,12 @@ impl App {
             KeyCode::Delete | KeyCode::Backspace if panel == Some(WorkflowPanel::Attachments) => {
                 match self.workflow.selected_row().map(|row| row.action.clone()) {
                     Some(Action::Paste(index)) => {
-                        let (key, _) = self.pending_pastes.remove(index);
-                        self.set_input_text(self.input_text().replace(&key, ""));
+                        // A chip is one character: put the cursor after it and
+                        // delete backwards, which keeps it undoable.
+                        if let Some(((row, col), _)) = self.composer.chips().get(index).copied() {
+                            self.composer.set_cursor(row, col + 1);
+                            self.composer.backspace();
+                        }
                     }
                     Some(Action::Image(index)) => {
                         self.pending_images.remove(index);
