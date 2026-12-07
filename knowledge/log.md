@@ -1,9 +1,10 @@
 # Knowledge Log
 
-## 2026-12-06, Adopting tuika main
+## 2026-12-07, Adopting tuika 0.15
 
 - [Tuika](specs/tuika.md): yolop may track tuika's `main` between releases on
-  unreleased `main` only. The custom loop adopts the runner's reporting through
+  unreleased `main` only; this adoption did so, then moved to the published
+  tuika 0.15.0 (mermaid 0.7, html 0.5, codeformatters 0.10) before merging. The custom loop adopts the runner's reporting through
   its custom-loop halves (status with task records, title, resume, notifier);
   runner-only features (color scheme, OSC 5522 reads, screen reader) are
   recorded as waiting on a runner migration. The boundary table now covers the
