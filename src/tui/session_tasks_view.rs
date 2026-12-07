@@ -760,6 +760,16 @@ mod tests {
         task
     }
 
+    impl TaskTreeRow {
+        fn input_request_for_test(&mut self) {
+            self.task.input_request = Some(everruns_core::TaskInputRequest {
+                id: "q".into(),
+                prompt: "Continue?".into(),
+                expected: None,
+            });
+        }
+    }
+
     fn tree(tasks: Vec<SessionTask>) -> TaskTree {
         TaskTree {
             rows: tasks
@@ -775,6 +785,49 @@ mod tests {
                 .collect(),
             errors: Vec::new(),
         }
+    }
+
+    #[test]
+    fn status_tasks_report_live_work_under_its_ancestors() {
+        let mut tree = tree(vec![
+            task("lead", SessionTaskState::Succeeded, "Lead"),
+            task("worker", SessionTaskState::Running, "Worker"),
+            task("old", SessionTaskState::Failed, "Old"),
+            task("ask", SessionTaskState::AwaitingInput, "Ask"),
+        ]);
+        tree.rows[1].parent = Some(0);
+        tree.rows[1].depth = 1;
+        tree.rows[3].input_request_for_test();
+        let reports = tuika::term::program_status::task_reports(None, &tree.status_tasks());
+        let ids: Vec<_> = reports
+            .iter()
+            .map(|report| report.record_id().unwrap().to_string())
+            .collect();
+        // The finished parent stays to hold its running child; the finished
+        // root with nothing live leaves the tree.
+        assert_eq!(ids, ["lead", "lead/worker", "ask"]);
+        assert_eq!(reports[1].record_title(), Some("Worker"));
+        assert_eq!(
+            reports[2].state(),
+            tuika::term::program_status::State::Blocked
+        );
+        assert_eq!(
+            reports[2].block_kind(),
+            Some(tuika::term::program_status::BlockKind::Question)
+        );
+    }
+
+    #[test]
+    fn badges_follow_the_osc_7501_states() {
+        use ActivityStatus::*;
+        let kind = ActivityTaskKind::Background;
+        assert_eq!(Running.badge(kind), BadgeState::Working);
+        assert_eq!(AwaitingInput.badge(kind), BadgeState::Blocked);
+        assert_eq!(Succeeded.badge(kind), BadgeState::Done);
+        assert_eq!(Failed.badge(kind), BadgeState::Error);
+        assert_eq!(Canceled.badge(kind), BadgeState::Idle);
+        assert_eq!(Running.badge(ActivityTaskKind::Monitor), BadgeState::Idle);
+        assert_eq!(Failed.icon(kind, 3), "×");
     }
 
     #[test]

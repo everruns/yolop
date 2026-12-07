@@ -97,6 +97,10 @@ const CTRL_C_EXIT_ARM_GRACE: Duration = Duration::from_secs(5);
 /// before confirming, so the click reads as a selection instead of the
 /// dialog vanishing under the cursor.
 const SETUP_CLICK_FLASH: Duration = Duration::from_millis(150);
+/// Largest prompt recorded in prompt history. Long pastes submit in full but
+/// are not kept for recall, so `prompt_history.jsonl` does not grow by
+/// hundreds of KiB per paste.
+const MAX_HISTORY_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_INPUT_HEIGHT: u16 = 12;
 const RECENT_TRANSCRIPT_SOURCE_LINES: usize = 80;
 const RECENT_TRANSCRIPT_MAX_TEXT_BYTES: usize = 4_000;
@@ -3292,7 +3296,13 @@ impl App {
         // Record what the user typed (including slash/bang commands) for
         // shell-style Up/Down recall. A recalled entry has no chips, so it
         // records the expanded text: a label alone would recall as nothing.
-        self.history.push(&text);
+        // A prompt past the cap (a large paste) is not recorded, so the
+        // append-only history file, reread at startup, stays small.
+        if text.len() <= MAX_HISTORY_ENTRY_BYTES {
+            self.history.push(&text);
+        } else {
+            self.history.reset();
+        }
         if !self.busy {
             if let Some(command) = parse_bang_shell_command(&text) {
                 if command.is_empty() {
@@ -11398,6 +11408,71 @@ flowchart TD
         assert_eq!(app.input_text(), "hello ");
         assert!(app.composer.selection().is_none());
         assert!(app.ctrl_c_pending_exit_at.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn window_title_names_the_workspace_and_reports_stay_off_in_tests() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let name = app
+            .startup
+            .workspace_root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(app.window_title(), format!("yolop · {name}"));
+        // Without a real terminal there is no reporter: these are no-ops.
+        app.sync_terminal_reports();
+        app.set_resume_command(terminal_reports::ResumeCommand {
+            argv: vec!["yolop".into()],
+            cwd: None,
+        });
+        app.clear_resume_command();
+        app.configure_images(tuika::term::capabilities::ColorDepth::Ansi256);
+        assert!(app.reports.is_none());
+        assert_eq!(app.animation_frame(), app.busy_frame);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fullscreen_click_places_the_composer_cursor() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.set_render_mode(RenderMode::Fullscreen);
+        app.set_input_text("hello world".into());
+        let _ = render_app_lines(app, 80, 20);
+        let (x, y) = app.composer.cursor_screen().expect("composer drawn");
+        let click = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: y,
+            modifiers: KeyModifiers::empty(),
+        };
+        // "hello world" ends at x; clicking six cells left lands after "hello".
+        assert!(app.composer_mouse(click(MouseEventKind::Down(MouseButton::Left), x - 6)));
+        assert!(app.composer_mouse(click(MouseEventKind::Up(MouseButton::Left), x - 6)));
+        assert_eq!(app.composer.cursor(), (0, 5));
+        // Outside the composer the event is left for the transcript.
+        assert!(!app.composer_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        }));
+        app.workflow.focused = true;
+        assert!(!app.composer_mouse(click(MouseEventKind::Down(MouseButton::Left), x)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_prompts_are_not_recorded_for_recall() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.handle_paste(format!("/{}", "x".repeat(MAX_HISTORY_ENTRY_BYTES)))
+            .await;
+        app.submit_input().await;
+        assert!(app.history.entries().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

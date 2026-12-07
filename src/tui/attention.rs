@@ -275,6 +275,26 @@ mod tests {
         }
     }
     #[test]
+    fn notify_choice_cycles_through_every_protocol_back_to_off() {
+        let mut choice = NotifyChoice::Off;
+        let mut seen = vec![choice];
+        for _ in 0..5 {
+            choice = choice.next();
+            seen.push(choice);
+        }
+        assert_eq!(seen[1], NotifyChoice::Auto);
+        assert_eq!(seen[5], NotifyChoice::Off);
+        assert_eq!(NotifyChoice::Off.protocol(), None);
+        assert_eq!(
+            NotifyChoice::Fixed(Protocol::Osc99).protocol(),
+            Some(Protocol::Osc99)
+        );
+        let labels: Vec<_> = seen[2..5].iter().map(|c| c.label()).collect();
+        assert_eq!(labels, ["OSC 9", "OSC 777", "OSC 99"]);
+        assert!(NotifyChoice::Auto.label().starts_with("Auto"));
+    }
+
+    #[test]
     fn inbox_deduplicates_acknowledged_items_and_notifies_only_known_blurred_focus() {
         let mut state = Attention {
             protocol: NotifyChoice::Fixed(Protocol::Osc9),
