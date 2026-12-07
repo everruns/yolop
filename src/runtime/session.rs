@@ -142,9 +142,7 @@ impl Session {
     }
 
     /// Read discovery state without making a connection-check request.
-    pub async fn mcp_readiness(
-        &self,
-    ) -> Result<Vec<(String, super::mcp_readiness::McpDiscoveryStatus)>> {
+    pub async fn mcp_readiness(&self) -> Result<Vec<(String, everruns::McpDiscoveryStatus)>> {
         self.handles.mcp_discovery_statuses().await
     }
 

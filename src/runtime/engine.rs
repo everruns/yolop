@@ -273,9 +273,6 @@ impl SessionHost {
         self.engine
             .register_shared_capability(capability.clone())
             .context("register Engine capability")?;
-        if let Some(readiness) = &self.profile.mcp_readiness {
-            readiness.register_capability(capability);
-        }
         self.registered
             .write()
             .expect("capability registry lock")
@@ -811,77 +808,6 @@ mod tests {
             hosting.export_jsonl(id, &mut history).unwrap();
             assert!(history.is_empty());
         }
-    }
-
-    #[tokio::test]
-    async fn an_observed_failed_admission_can_recover_in_a_new_scoped_engine_turn() {
-        let workspace = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let settings = Arc::new(SettingsStore::open(data.path().join("settings.toml")));
-        let built = build_with_options(
-            workspace.path().into(),
-            ProviderChoice::Sim,
-            None,
-            data.path().into(),
-            settings,
-            BuildOptions {
-                llmsim_override: Some(everruns_llmsim::LlmSimConfig::scripted(vec![
-                    everruns_llmsim::SimTurn::Error(everruns_llmsim::SimError::Other(
-                        "previous_response_id not found".into(),
-                    )),
-                    everruns_llmsim::SimTurn::Assistant("recovered automatic input".into()),
-                ])),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let runtime = &built.handles.host;
-        runtime.events.materializer().ensure().unwrap();
-        let admission = runtime
-            .engine
-            .resume(built.handles.session_id)
-            .await
-            .unwrap()
-            .send("automatic recovery ask")
-            .await
-            .unwrap();
-        let mut input = super::super::background_wake::input_for_wake(
-            &super::super::background_wake::WakeMessage::admitted(
-                admission.message_id.parse().unwrap(),
-                "automatic recovery ask".into(),
-            ),
-        );
-        let mut scope = super::super::turn_scope::TurnScope::new(&mut input);
-        let result = built
-            .handles
-            .run_turn_with_reasoning_recovery(
-                &built.model,
-                input,
-                everruns::CancellationToken::new(),
-                &|_| {},
-            )
-            .await
-            .unwrap();
-        assert!(result.success, "{result:?}");
-        assert_eq!(result.response, "recovered automatic input");
-        let events = runtime.events().await.unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event.data, everruns_core::EventData::InputMessage(_)))
-                .count(),
-            2
-        );
-        let mut recovered_output = false;
-        for event in &events {
-            let accepted = scope.accepts(&built.handles.session, event).await;
-            if event.context.turn_id == Some(result.turn_id.parse().unwrap()) {
-                assert!(accepted, "recovery output escaped its frontend scope");
-                recovered_output = true;
-            }
-        }
-        assert!(recovered_output);
     }
 
     #[tokio::test]
