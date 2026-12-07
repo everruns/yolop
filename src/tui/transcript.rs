@@ -569,6 +569,20 @@ pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
     }
 }
 
+fn todo_summary(completed: usize, total: usize) -> String {
+    format!("{completed} of {total} todos completed")
+}
+
+/// Read completed and total back from a todo summary line (the inverse of
+/// [`todo_summary`]), so the host can report todo progress without a second
+/// copy of the tool's result parsing.
+pub(crate) fn parse_todo_summary(text: &str) -> Option<(usize, usize)> {
+    let head = text.split("  ").next()?;
+    let rest = head.strip_suffix(" todos completed")?;
+    let (completed, total) = rest.split_once(" of ")?;
+    Some((completed.parse().ok()?, total.parse().ok()?))
+}
+
 pub(crate) fn todo_lines_for_result(data: &ToolCompletedData) -> Vec<ChatLine> {
     todo_lines_for_result_or_args(data, &mut HashMap::new())
 }
@@ -608,7 +622,7 @@ fn todo_lines_for_result_or_args(
         .iter()
         .filter(|todo| todo.get("status").and_then(Value::as_str) == Some("completed"))
         .count();
-    let summary = format!("{completed} of {total} todos completed");
+    let summary = todo_summary(completed, total);
     let mut rendered_todos = Vec::new();
     for todo in todos.iter().take(MAX_RENDERED_TODOS) {
         let status = todo

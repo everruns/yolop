@@ -236,6 +236,9 @@ pub struct App {
     esc_pending_cancel: bool,
     busy_frame: u64,
     turn_activity: Option<String>,
+    /// Completed and total todos from the latest todo-list update, reported
+    /// as program-status progress while a turn works.
+    todo_progress: Option<(usize, usize)>,
     /// Live tail of streaming assistant text (and other delta events).
     /// Cleared on turn completion; never enters the persistent transcript.
     stream_preview: Option<StreamPreview>,
@@ -813,6 +816,7 @@ impl App {
             esc_pending_cancel: false,
             busy_frame: 0,
             turn_activity: None,
+            todo_progress: None,
             stream_preview: None,
             rx: None,
             turn_cancel: None,
@@ -1311,12 +1315,34 @@ impl App {
         }
     }
 
-    /// Send whatever out-of-band report changed since the last frame: the task
-    /// tree's child records and the title, plus any held notification.
+    /// What a running turn is doing, as the status bar words it, for the
+    /// program-status `msg=`. `None` while idle.
+    fn status_activity(&self) -> Option<String> {
+        if !self.busy {
+            return None;
+        }
+        Some(workflow_presentation::execution_summary(
+            self.workflow.phase,
+            self.turn_activity.as_deref().unwrap_or(""),
+            self.background_counts()
+                .map(|counts| counts.running)
+                .unwrap_or(0),
+        ))
+    }
+
+    /// Send whatever out-of-band report changed since the last frame: the
+    /// turn's activity and todo progress, the task tree's child records and
+    /// the title, plus any held notification.
     fn sync_terminal_reports(&mut self) {
         let title = self.window_title();
         let tasks = self.session_tasks.status_tasks();
+        let activity = self.status_activity();
+        let progress = self
+            .todo_progress
+            .filter(|&(_, total)| total > 0)
+            .map(|(completed, total)| (completed.min(total) * 100 / total) as u8);
         if let Some(reports) = self.reports.as_mut() {
+            reports.set_activity(activity.as_deref(), progress);
             reports.set_tasks(&tasks);
             reports.set_title(&title);
             reports.poll();
@@ -1556,7 +1582,7 @@ impl App {
             return;
         }
         if let Some(status) = self.reports.as_mut() {
-            status.blocked_permission();
+            status.blocked_permission(&pending.action);
         }
         self.push_system(format!(
             "⏸ waiting for your approval — {} · {} (reply \"yes\" to proceed)",
@@ -1638,6 +1664,14 @@ impl App {
     }
 
     fn apply_turn_lines(&mut self, lines: Vec<ChatLine>) {
+        if let Some(progress) = lines
+            .iter()
+            .rev()
+            .filter(|line| line.author == Author::Tool)
+            .find_map(|line| transcript::parse_todo_summary(&line.text))
+        {
+            self.todo_progress = Some(progress);
+        }
         let Some(turn_index) = self.active_compact_turn else {
             self.lines.extend(lines);
             return;
@@ -2093,7 +2127,7 @@ impl App {
                         } else if success {
                             status.done();
                         } else {
-                            status.error();
+                            status.error(None);
                         }
                     }
                     if let Some(notice) = self.session.take_checkpoint_notice() {
@@ -2122,7 +2156,7 @@ impl App {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
                     if let Some(status) = self.reports.as_mut() {
-                        status.error();
+                        status.error(Some(&err));
                     }
                     self.push_system(format!("turn failed: {err}"));
                     self.record_attention(
@@ -2141,7 +2175,7 @@ impl App {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
                     if let Some(status) = self.reports.as_mut() {
-                        status.error();
+                        status.error(None);
                     }
                     self.start_next_queued_turn().await;
                 }
@@ -2724,7 +2758,7 @@ impl App {
                 "press y to approve {scope} once, a to approve {scope} for this session, n or Esc to deny"
             ));
             if let Some(status) = self.reports.as_mut() {
-                status.blocked_permission();
+                status.blocked_permission(&request.command);
             }
             self.pending_sandbox_approval = Some(PendingSandboxApproval {
                 request: Some(request),
@@ -10309,6 +10343,39 @@ flowchart TD
 
         assert!(app.should_quit, "second Ctrl-C within grace should quit");
         assert!(app.ctrl_c_exit, "second Ctrl-C should count as Ctrl-C exit");
+    }
+
+    #[test]
+    fn todo_summary_parses_back_to_progress() {
+        assert_eq!(
+            transcript::parse_todo_summary("1 of 3 todos completed  ✓ Read  › Write"),
+            Some((1, 3))
+        );
+        assert_eq!(
+            transcript::parse_todo_summary("4 of 4 todos completed"),
+            Some((4, 4))
+        );
+        assert_eq!(transcript::parse_todo_summary("✓ Write Todos"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn working_status_reports_activity_and_todo_progress() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        assert_eq!(app.status_activity(), None, "idle reports no activity");
+        app.apply_turn_lines(vec![ChatLine {
+            author: Author::Tool,
+            text: "2 of 4 todos completed".into(),
+        }]);
+        assert_eq!(app.todo_progress, Some((2, 4)));
+        app.busy = true;
+        app.workflow.phase = workflow_presentation::ExecutionPhase::Running;
+        app.turn_activity = Some("cargo test".into());
+        assert_eq!(
+            app.status_activity().as_deref(),
+            Some("Running · cargo test")
+        );
+        app.sync_terminal_reports();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

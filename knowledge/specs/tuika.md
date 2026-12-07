@@ -53,7 +53,11 @@ through that half, in `tui/terminal_reports.rs`:
 
 - OSC 7501 program status through `StatusReporter`, with the OSC 9;4
   indicator mirrored from the same value. The exit rule clears `working` and
-  `blocked` but leaves `done` and `error` for the user.
+  `blocked` but leaves `done` and `error` for the user. A `working` record
+  carries the status bar's activity line as `msg=` and todo-list completion as
+  `progress=`; `blocked` names the action awaiting approval or the pending
+  reply, and `error` the failure. Text is folded to one control-free line,
+  since tuika drops a report whose text holds control characters.
 - The task tree as OSC 7501 child records through `TaskReporter`: unfinished
   tasks under the ancestors that hold them.
 - The window title through `WindowTitle`, restored at exit and around the

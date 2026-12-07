@@ -8,7 +8,9 @@
   runner-only features (color scheme, OSC 5522 reads, screen reader) are
   recorded as waiting on a runner migration. The boundary table now covers the
   composer (TextArea and chips), prompt history (InputHistory), badges, colors
-  and images.
+  and images. Program status records now carry the activity line, todo
+  progress, the blocked reason, and the failure text, for Rex and other OSC
+  7501 terminals.
 - [Terminal workflows](specs/terminal-workflows.md): attachments and long
   pastes are text chips; notifications carry fixed event wording.
 

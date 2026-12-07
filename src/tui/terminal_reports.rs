@@ -63,6 +63,13 @@ pub(crate) struct TerminalReports<W: Write = io::Stdout> {
     title: WindowTitle,
     resume: Option<program_resume::Reporter>,
     notifier: Option<Notifier>,
+    /// The turn-level state last declared, before the live detail is added.
+    base: Option<Report>,
+    /// What a working turn is doing now (`msg=`) and how far through its todo
+    /// list it is (`progress=`). Applied only to `working`, so a blocked or
+    /// finished record never carries a stale activity.
+    activity: Option<String>,
+    progress: Option<u8>,
 }
 
 impl TerminalReports<io::Stdout> {
@@ -85,41 +92,76 @@ impl<W: Write> TerminalReports<W> {
             title: WindowTitle::new(),
             resume,
             notifier: None,
+            base: None,
+            activity: None,
+            progress: None,
         }
     }
 
     fn set_status(&mut self, report: Option<Report>) {
+        self.base = report;
+        self.send_status();
+    }
+
+    /// Send the declared state with the live detail merged in. The reporter
+    /// drops a report equal to the last one, so calling this every frame
+    /// costs nothing while nothing changed.
+    fn send_status(&mut self) {
+        let report = self.base.clone().map(|mut report| {
+            if report.state() == State::Working {
+                if let Some(activity) = &self.activity {
+                    report = report.msg(activity);
+                }
+                if let Some(percent) = self.progress {
+                    report = report.progress(percent);
+                }
+            }
+            report
+        });
         if let Err(error) = self.status.update(&mut self.out, report.as_ref()) {
             tracing::debug!("program status report failed: {error}");
         }
+    }
+
+    /// Update what the working turn is doing and its todo progress. Re-sent
+    /// only when it changes the record.
+    pub(crate) fn set_activity(&mut self, activity: Option<&str>, progress: Option<u8>) {
+        self.activity = activity.and_then(status_line);
+        self.progress = progress.map(|percent| percent.min(100));
+        self.send_status();
     }
 
     pub(crate) fn working(&mut self) {
         self.set_status(Some(Report::new(State::Working).app(APP)));
     }
 
-    pub(crate) fn blocked_permission(&mut self) {
-        self.set_status(Some(
+    /// Waiting on an approval; `action` says what for.
+    pub(crate) fn blocked_permission(&mut self, action: &str) {
+        self.set_status(Some(with_msg(
             Report::new(State::Blocked)
                 .kind(BlockKind::Permission)
                 .app(APP),
-        ));
+            Some(action),
+        )));
     }
 
+    /// The turn ended asking the user something.
     pub(crate) fn blocked_question(&mut self) {
-        self.set_status(Some(
+        self.set_status(Some(with_msg(
             Report::new(State::Blocked)
                 .kind(BlockKind::Question)
                 .app(APP),
-        ));
+            Some("Waiting for your reply"),
+        )));
     }
 
     pub(crate) fn done(&mut self) {
         self.set_status(Some(Report::new(State::Done).app(APP)));
     }
 
-    pub(crate) fn error(&mut self) {
-        self.set_status(Some(Report::new(State::Error).app(APP)));
+    /// The turn failed; `message` is the error, when there is one.
+    pub(crate) fn error(&mut self, message: Option<&str>) {
+        self.set_status(Some(with_msg(Report::new(State::Error).app(APP), message)));
     }
 
     /// A cancelled turn: the spec's `idle` for a program the user stopped.
@@ -221,6 +263,37 @@ impl<W: Write> TerminalReports<W> {
     }
 }
 
+/// Longest `msg=` yolop sends: one glanceable line in a tab tooltip or
+/// sidebar, well under the spec's 2048-byte cap.
+const MAX_STATUS_MSG_CHARS: usize = 160;
+
+/// Fold `text` into one control-free line for `msg=`: tuika refuses a report
+/// whose text holds control characters, and an action or error message from
+/// a tool can hold anything. `None` when nothing printable is left.
+fn status_line(text: &str) -> Option<String> {
+    let line = text
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    let mut chars = line.chars();
+    let mut out: String = chars.by_ref().take(MAX_STATUS_MSG_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn with_msg(report: Report, msg: Option<&str>) -> Report {
+    match msg.and_then(status_line) {
+        Some(line) => report.msg(&line),
+        None => report,
+    }
+}
+
 impl<W: Write> Drop for TerminalReports<W> {
     fn drop(&mut self) {
         self.finish();
@@ -243,17 +316,80 @@ mod tests {
             let mut status = reports(&mut out);
             status.working();
             status.working();
-            status.blocked_permission();
+            status.blocked_permission("rm -rf target");
             status.done();
         }
         let out = String::from_utf8(out).unwrap();
         assert_eq!(out.matches("state=working").count(), 1, "{out:?}");
-        assert!(out.contains("\x1b]7501;state=blocked:kind=permission:app=yolop\x1b\\"));
+        let blocked = status_reports(&out)
+            .into_iter()
+            .find(|report| report.state() == State::Blocked)
+            .unwrap();
+        assert_eq!(blocked.block_kind(), Some(BlockKind::Permission));
+        assert_eq!(blocked.message(), Some("rm -rf target"));
         assert!(out.contains("\x1b]7501;state=done:app=yolop\x1b\\"));
         // OSC 9;4 follows the same value.
         assert!(out.contains("\x1b]9;4;3"), "{out:?}");
         // Done stays for the user on exit; only the indicator is hidden.
         assert!(!out.contains("state=clear"), "{out:?}");
+    }
+
+    /// Every OSC 7501 report in `out`, read back the way a terminal reads it.
+    fn status_reports(out: &str) -> Vec<StatusReport> {
+        out.split("\x1b]7501;")
+            .skip(1)
+            .filter_map(|rest| {
+                let body = rest.split("\x1b\\").next()?;
+                StatusReport::decode(body.as_bytes())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn working_carries_activity_and_todo_progress() {
+        let mut out = Vec::new();
+        {
+            let mut status = reports(&mut out);
+            status.working();
+            status.set_activity(Some("Running · cargo test"), Some(40));
+            // Unchanged detail sends nothing new.
+            status.set_activity(Some("Running · cargo test"), Some(40));
+            status.blocked_question();
+            // Detail never leaks onto a blocked record.
+            status.set_activity(Some("Thinking"), Some(80));
+            status.error(Some("provider\nreturned 500"));
+        }
+        let out = String::from_utf8(out).unwrap();
+        let sent = status_reports(&out);
+        let working: Vec<_> = sent
+            .iter()
+            .filter(|report| report.state() == State::Working)
+            .collect();
+        assert_eq!(working.len(), 2, "{sent:?}");
+        assert_eq!(working[1].message(), Some("Running · cargo test"));
+        assert_eq!(working[1].percent(), Some(40));
+        let blocked: Vec<_> = sent
+            .iter()
+            .filter(|report| report.state() == State::Blocked)
+            .collect();
+        assert_eq!(blocked.len(), 1, "{sent:?}");
+        assert_eq!(blocked[0].block_kind(), Some(BlockKind::Question));
+        assert_eq!(blocked[0].message(), Some("Waiting for your reply"));
+        assert_eq!(blocked[0].percent(), None);
+        let error = sent.last().unwrap();
+        assert_eq!(error.state(), State::Error);
+        // Control characters fold into one line instead of voiding the report.
+        assert_eq!(error.message(), Some("provider returned 500"));
+    }
+
+    #[test]
+    fn status_line_folds_and_truncates() {
+        assert_eq!(status_line(" \t\n "), None);
+        assert_eq!(status_line("a\u{1b}[31mb  c").as_deref(), Some("a [31mb c"));
+        let long = "x".repeat(MAX_STATUS_MSG_CHARS + 5);
+        let line = status_line(&long).unwrap();
+        assert_eq!(line.chars().count(), MAX_STATUS_MSG_CHARS + 1);
+        assert!(line.ends_with('…'));
     }
 
     #[test]
