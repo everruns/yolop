@@ -35,24 +35,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tuika::InputOutcome;
-use tuika::components::{ScrollState, SingleLineInputState, TextInputState};
+#[cfg(test)]
+use tuika::components::TextInputState;
+use tuika::components::{ScrollState, SingleLineInputState, TextAreaState};
 use tuika::keymap::Dispatch;
 use tuika::mouse::{SelectionRange, selected_text, word_at};
 use tuika::routing::Router;
 use tuika::term::hyperlink::BufferLink;
 use tuika::term::pointer::{self, PointerShape};
-use tuika::term::progress::TerminalProgress;
 use tuika::term::terminal::Terminal;
 use tuika::term::traits::Backend;
 use tuika::ui::{Color, Line, Modifier, Rect, Span, Style};
 
 pub(crate) mod fullscreen;
 mod keymap;
-mod program_status;
 mod render;
 mod repo_pulse;
 pub(crate) mod routing;
 mod setup;
+pub(crate) mod terminal_reports;
 
 pub mod host_ui;
 pub mod input;
@@ -70,8 +71,8 @@ mod transcript_selection;
 // (the single boundary that interprets `everruns_core` events); re-export them
 // here so the TUI's own submodules keep referring to them as `crate::tui::*`.
 pub(crate) use self::keymap::{GlobalAction, global_keymap};
-use self::program_status::ProgramStatus;
 pub(crate) use self::render::*;
+use self::terminal_reports::TerminalReports;
 pub(crate) use crate::tui::presentation::*;
 pub(crate) use crate::tui::transcript::*;
 
@@ -96,6 +97,10 @@ const CTRL_C_EXIT_ARM_GRACE: Duration = Duration::from_secs(5);
 /// before confirming, so the click reads as a selection instead of the
 /// dialog vanishing under the cursor.
 const SETUP_CLICK_FLASH: Duration = Duration::from_millis(150);
+/// Largest prompt recorded in prompt history. Long pastes submit in full but
+/// are not kept for recall, so `prompt_history.jsonl` does not grow by
+/// hundreds of KiB per paste.
+const MAX_HISTORY_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_INPUT_HEIGHT: u16 = 12;
 const RECENT_TRANSCRIPT_SOURCE_LINES: usize = 80;
 const RECENT_TRANSCRIPT_MAX_TEXT_BYTES: usize = 4_000;
@@ -208,13 +213,15 @@ pub struct App {
     /// would leave a hole whenever one tall entry crossed the edge.
     printed_rows: usize,
     /// The single composer model, shared by **both** renderers: a tuika
-    /// [`TextInputState`](TextInputState) that owns the draft text and
-    /// cursor and applies its own edits (emacs bindings, word movement, wrapping).
-    /// Inline and full-screen both read and write it, render it through the same
-    /// [`TextInput`](tuika::components::TextInput) view, and place the terminal cursor via
-    /// [`cursor_screen`](TextInputState::cursor_screen) — so the two modes
-    /// can never drift.
-    composer: TextInputState,
+    /// [`TextAreaState`] that owns the draft text, cursor, selection, and undo
+    /// history and applies its own edits (readline keys, editor word motions,
+    /// Shift-extended selection, Ctrl+Z/Ctrl+Y, wrapped-row movement). Long
+    /// pastes and attached files live in it as atomic chips that show a label
+    /// and submit their content. Inline and full-screen both render it through
+    /// the same [`TextArea`](tuika::components::TextArea) view and place the
+    /// terminal cursor from [`cursor_screen`](TextAreaState::cursor_screen), so
+    /// the two modes can never drift.
+    composer: TextAreaState,
     /// Inputs awaiting admission or assignment. Engine steers active turns;
     /// local shell work and startup retain FIFO delivery until an agent can run.
     queued_messages: VecDeque<QueuedMessage>,
@@ -229,6 +236,9 @@ pub struct App {
     esc_pending_cancel: bool,
     busy_frame: u64,
     turn_activity: Option<String>,
+    /// Completed and total todos from the latest todo-list update, reported
+    /// as program-status progress while a turn works.
+    todo_progress: Option<(usize, usize)>,
     /// Live tail of streaming assistant text (and other delta events).
     /// Cleared on turn completion; never enters the persistent transcript.
     stream_preview: Option<StreamPreview>,
@@ -351,8 +361,6 @@ pub struct App {
     workspace_host: Arc<crate::exec::workspace_host::WorkspaceHost>,
     /// Images from `--image` / `-i` on the CLI, consumed on the first turn.
     pending_images: Vec<ContentPart>,
-    /// Large paste placeholders mapped to their full clipboard/terminal payloads.
-    pending_pastes: Vec<(String, String)>,
     /// Which renderer this session drives. `Fullscreen` is the CLI default;
     /// `SplitFooter` is the scrollback-native composer selected by `--inline`.
     render_mode: RenderMode,
@@ -381,20 +389,24 @@ pub struct App {
     /// Click targets from the last fullscreen status layout.
     status_hit_regions: Vec<(Rect, StatusAction)>,
     pending_copy: bool,
-    /// Drives the terminal's native OSC 9;4 progress indicator (Ghostty top
-    /// bar / taskbar) while a turn runs. Works in both renderers. Enabled only
-    /// for real TUI sessions via [`App::enable_native_progress`] so tests and
-    /// non-terminal hosts emit no escape sequences.
-    term_progress: TerminalProgress,
+    /// Whether this is a real terminal session that may write out-of-band
+    /// escapes (images, focus reporting). Enabled only via
+    /// [`App::enable_native_progress`] so tests and non-terminal hosts emit
+    /// no escape sequences.
     native_progress: bool,
-    program_status: Option<ProgramStatus>,
+    /// OSC 7501 status (mirrored to the OSC 9;4 indicator), task records,
+    /// window title, resume command, and notifications. See
+    /// [`terminal_reports`].
+    reports: Option<TerminalReports>,
+    /// Hold spinners and badges on one frame (tuika's reduced-motion
+    /// preference, read once at startup).
+    reduced_motion: bool,
     focus_reporting: Option<tuika::term::attention::FocusReporting<std::io::Stdout>>,
-    /// Shell-style Up/Down recall of previously submitted composer prompts,
-    /// persisted across sessions. See [`crate::tui::prompt_history`].
-    history: crate::tui::prompt_history::PromptHistory,
-    /// Active Ctrl+R reverse-history search, if any. While set it owns the
-    /// keyboard and the composer previews the current match.
-    history_search: Option<HistorySearch>,
+    /// Shell-style Up/Down recall and Ctrl+R reverse search over previously
+    /// submitted composer prompts: tuika's `InputHistory`, persisted across
+    /// sessions by [`crate::tui::prompt_history`]. While a search runs it owns
+    /// the keyboard and the composer previews the current match.
+    history: tuika::components::InputHistory,
     /// App-global chord shortcuts (Ctrl+R/C/D/B/V), resolved through `tuika`'s
     /// keymap engine rather than a hand-rolled match. See [`crate::tui::keymap`].
     keymap: tuika::keymap::Keymap<GlobalAction>,
@@ -404,17 +416,6 @@ pub struct App {
     /// Prompt tokens the most recent LLM generation consumed — the current fill
     /// of the model's context window. `None` until the first generation.
     context_used_tokens: Option<u32>,
-}
-
-/// In-progress Ctrl+R reverse search over [`App::history`].
-#[derive(Clone, Debug)]
-pub(crate) struct HistorySearch {
-    /// The incremental search query typed so far.
-    query: String,
-    /// Index of the entry currently matched, or `None` when nothing matches.
-    match_index: Option<usize>,
-    /// The composer rows captured on entry, restored if the search is cancelled.
-    saved_lines: Vec<String>,
 }
 
 /// The renderer backing a TUI session — yolop's side of tuika's
@@ -799,8 +800,11 @@ impl App {
             printed_lines: 0,
             printed_rows: 0,
             composer: {
-                let mut composer = TextInputState::new();
+                let mut composer = TextAreaState::new();
                 composer.set_mode(tuika::components::TextInputMode::SubmitOnEnter);
+                composer.set_paste_chip_threshold(Some(
+                    crate::tui::input::paste_attachment::LARGE_PASTE_CHAR_THRESHOLD,
+                ));
                 composer
             },
             queued_messages: VecDeque::new(),
@@ -812,6 +816,7 @@ impl App {
             esc_pending_cancel: false,
             busy_frame: 0,
             turn_activity: None,
+            todo_progress: None,
             stream_preview: None,
             rx: None,
             turn_cancel: None,
@@ -883,7 +888,6 @@ impl App {
             worktree: runtime.worktree,
             workspace_host: runtime.workspace_host,
             pending_images,
-            pending_pastes: Vec::new(),
             render_mode: RenderMode::default(),
             scroll: ScrollState::new(),
             scroll_metrics: (0, 0),
@@ -895,18 +899,17 @@ impl App {
             pointer_shape: PointerShape::Default,
             status_hit_regions: Vec::new(),
             pending_copy: false,
-            term_progress: TerminalProgress::new(),
             native_progress: false,
-            program_status: None,
+            reports: None,
+            reduced_motion: tuika::access::prefers_reduced_motion(),
             focus_reporting: None,
             // Tests run in-memory so recall never reads or appends to the real
             // per-user history file.
             history: if cfg!(test) {
-                crate::tui::prompt_history::PromptHistory::in_memory()
+                crate::tui::prompt_history::in_memory()
             } else {
-                crate::tui::prompt_history::PromptHistory::load()
+                crate::tui::prompt_history::load()
             },
-            history_search: None,
             keymap: global_keymap(),
             turn_started_at: None,
             context_used_tokens: None,
@@ -1252,7 +1255,98 @@ impl App {
     /// Called by `run_tui`; left off for tests and non-terminal hosts.
     pub(crate) fn enable_native_progress(&mut self) {
         self.native_progress = true;
-        self.program_status = Some(ProgramStatus::stdout());
+        self.reports = Some(TerminalReports::stdout());
+    }
+
+    /// The frame animations draw: the busy counter, or a still frame when
+    /// the user asked for reduced motion (`TUIKA_REDUCED_MOTION`, or a screen
+    /// reader announced through `TUIKA_SCREEN_READER`).
+    pub(crate) fn animation_frame(&self) -> u64 {
+        if self.reduced_motion {
+            0
+        } else {
+            self.busy_frame
+        }
+    }
+
+    /// Choose how Kitty-protocol images are placed. On Kitty and Ghostty (and
+    /// inside tmux with passthrough) images become Unicode placeholder cells:
+    /// they scroll with the panel, clip to what is visible, and sit under
+    /// dialogs. A placeholder names its image in a 24-bit color, so below
+    /// truecolor images keep direct placement.
+    pub(crate) fn configure_images(&mut self, depth: tuika::term::capabilities::ColorDepth) {
+        use tuika::term::image::{ImageSupport, KittyPlacement};
+        if ImageSupport::detect() != ImageSupport::Kitty {
+            return;
+        }
+        let placement = if depth == tuika::term::capabilities::ColorDepth::TrueColor {
+            KittyPlacement::detect()
+        } else {
+            KittyPlacement::Direct
+        };
+        self.workflow.image_layer.set_kitty_placement(placement);
+    }
+
+    /// Tell a pane-restoring terminal (OSC 7577) the command that brings this
+    /// session back. A no-op unless the terminal offered a token.
+    pub(crate) fn set_resume_command(&mut self, command: terminal_reports::ResumeCommand) {
+        if let Some(reports) = self.reports.as_mut() {
+            reports.set_resume(command);
+        }
+    }
+
+    /// The user ended the session on purpose: drop the resume command.
+    pub(crate) fn clear_resume_command(&mut self) {
+        if let Some(reports) = self.reports.as_mut() {
+            reports.clear_resume();
+        }
+    }
+
+    /// The window title: the app and the folder it works in.
+    fn window_title(&self) -> String {
+        match self
+            .startup
+            .workspace_root
+            .file_name()
+            .map(|name| name.to_string_lossy())
+        {
+            Some(name) if !name.is_empty() => format!("yolop · {name}"),
+            _ => "yolop".to_string(),
+        }
+    }
+
+    /// What a running turn is doing, as the status bar words it, for the
+    /// program-status `msg=`. `None` while idle.
+    fn status_activity(&self) -> Option<String> {
+        if !self.busy {
+            return None;
+        }
+        Some(workflow_presentation::execution_summary(
+            self.workflow.phase,
+            self.turn_activity.as_deref().unwrap_or(""),
+            self.background_counts()
+                .map(|counts| counts.running)
+                .unwrap_or(0),
+        ))
+    }
+
+    /// Send whatever out-of-band report changed since the last frame: the
+    /// turn's activity and todo progress, the task tree's child records and
+    /// the title, plus any held notification.
+    fn sync_terminal_reports(&mut self) {
+        let title = self.window_title();
+        let tasks = self.session_tasks.status_tasks();
+        let activity = self.status_activity();
+        let progress = self
+            .todo_progress
+            .filter(|&(_, total)| total > 0)
+            .map(|(completed, total)| (completed.min(total) * 100 / total) as u8);
+        if let Some(reports) = self.reports.as_mut() {
+            reports.set_activity(activity.as_deref(), progress);
+            reports.set_tasks(&tasks);
+            reports.set_title(&title);
+            reports.poll();
+        }
     }
 
     pub fn should_show_resume_hint(&self) -> bool {
@@ -1303,7 +1397,7 @@ impl App {
                 Vec::new()
             },
             history_search,
-            busy_frame: self.busy_frame,
+            busy_frame: self.animation_frame(),
             presentation,
         }
     }
@@ -1333,7 +1427,7 @@ impl App {
         );
         PresentationState {
             command_prefix: !self.keymap.pending().is_empty(),
-            draft_attachments: self.pending_pastes.len() + self.pending_images.len(),
+            draft_attachments: self.composer.chips().len() + self.pending_images.len(),
             attention_unread: self.attention.items.len(),
             changes_open: self.workflow.panel == Some(workflow::WorkflowPanel::Changes),
             failure_available: self.workflow.failure.is_some(),
@@ -1487,8 +1581,8 @@ impl App {
         if self.awaiting_approval.as_ref() == Some(&pending) {
             return;
         }
-        if let Some(status) = self.program_status.as_mut() {
-            status.blocked_permission();
+        if let Some(status) = self.reports.as_mut() {
+            status.blocked_permission(&pending.action);
         }
         self.push_system(format!(
             "⏸ waiting for your approval — {} · {} (reply \"yes\" to proceed)",
@@ -1570,6 +1664,14 @@ impl App {
     }
 
     fn apply_turn_lines(&mut self, lines: Vec<ChatLine>) {
+        if let Some(progress) = lines
+            .iter()
+            .rev()
+            .filter(|line| line.author == Author::Tool)
+            .find_map(|line| transcript::parse_todo_summary(&line.text))
+        {
+            self.todo_progress = Some(progress);
+        }
         let Some(turn_index) = self.active_compact_turn else {
             self.lines.extend(lines);
             return;
@@ -1958,6 +2060,7 @@ impl App {
         if self.native_progress {
             self.workflow.image_layer.emit(&mut std::io::stdout())?;
         }
+        self.sync_terminal_reports();
 
         // 1) drain background turn events
         if let Some(rx) = self.rx.as_mut() {
@@ -2018,13 +2121,13 @@ impl App {
                         self.workflow.failure = Some("The turn ended with a failure. Inspect retained work details before continuing.".into());
                         self.push_system("Task failed. Open /recover for continuation, model, sign-in, and inspection actions.".into());
                     }
-                    if let Some(status) = self.program_status.as_mut() {
+                    if let Some(status) = self.reports.as_mut() {
                         if cancelled {
-                            status.clear();
+                            status.cancelled();
                         } else if success {
                             status.done();
                         } else {
-                            status.error();
+                            status.error(None);
                         }
                     }
                     if let Some(notice) = self.session.take_checkpoint_notice() {
@@ -2052,8 +2155,8 @@ impl App {
                 Ok(TurnEvent::Failed(err)) => {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
-                    if let Some(status) = self.program_status.as_mut() {
-                        status.error();
+                    if let Some(status) = self.reports.as_mut() {
+                        status.error(Some(&err));
                     }
                     self.push_system(format!("turn failed: {err}"));
                     self.record_attention(
@@ -2071,8 +2174,8 @@ impl App {
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
-                    if let Some(status) = self.program_status.as_mut() {
-                        status.error();
+                    if let Some(status) = self.reports.as_mut() {
+                        status.error(None);
                     }
                     self.start_next_queued_turn().await;
                 }
@@ -2235,6 +2338,9 @@ impl App {
                         continue;
                     }
                     if self.render_mode.is_fullscreen() {
+                        if self.composer_mouse(mouse) {
+                            continue;
+                        }
                         if let Some(shape) = self.update_link_pointer(mouse) {
                             let _ = pointer::write(&mut std::io::stdout(), shape);
                         }
@@ -2575,7 +2681,7 @@ impl App {
     fn input_surfaces(&self) -> routing::InputSurfaces {
         routing::InputSurfaces {
             workflow_focused: self.workflow.panel.is_some() && self.workflow.focused,
-            searching: self.history_search.is_some(),
+            searching: self.history.is_searching(),
             awaiting_sandbox_approval: self.pending_sandbox_approval.is_some(),
             // A manually opened/focused sidebar captures task navigation keys.
             // An automatically opened sidebar is passive and leaves the
@@ -2651,8 +2757,8 @@ impl App {
             self.push_system(format!(
                 "press y to approve {scope} once, a to approve {scope} for this session, n or Esc to deny"
             ));
-            if let Some(status) = self.program_status.as_mut() {
-                status.blocked_permission();
+            if let Some(status) = self.reports.as_mut() {
+                status.blocked_permission(&request.command);
             }
             self.pending_sandbox_approval = Some(PendingSandboxApproval {
                 request: Some(request),
@@ -2721,7 +2827,7 @@ impl App {
         }
         if self.pending_sandbox_approval.is_none()
             && self.busy
-            && let Some(status) = self.program_status.as_mut()
+            && let Some(status) = self.reports.as_mut()
         {
             status.working();
         }
@@ -2734,6 +2840,7 @@ impl App {
                 if key.modifiers.is_empty() && {
                     let (row, col) = self.composer.cursor();
                     self.composer
+                        .input()
                         .text()
                         .lines()
                         .nth(row)
@@ -2743,10 +2850,7 @@ impl App {
             {
                 self.open_workflow(workflow::WorkflowPanel::Files)
             }
-            KeyCode::Enter => match self
-                .composer
-                .handle_enter(key.modifiers == KeyModifiers::SHIFT)
-            {
+            KeyCode::Enter => match self.composer_enter(key.modifiers == KeyModifiers::SHIFT) {
                 InputOutcome::Submitted => return Some(Deferred::SubmitInput),
                 InputOutcome::Ignored
                 | InputOutcome::Consumed
@@ -2762,8 +2866,7 @@ impl App {
                     self.composer_edit_key(key);
                 }
             }
-            KeyCode::Up if self.try_history_prev() => {}
-            KeyCode::Down if self.try_history_next() => {}
+            KeyCode::Up | KeyCode::Down => self.composer_history_key(key),
             _ => {
                 self.composer_edit_key(normalize_printable_key(key));
             }
@@ -2783,12 +2886,43 @@ impl App {
         };
         match self.keymap.dispatch(translated) {
             Dispatch::Command(action) => Some(action),
-            Dispatch::Pending => Some(GlobalAction::Prefix),
+            // A key the keymap used itself (it never enters a mode today, so
+            // this only guards future mode layers) must not reach the draft.
+            Dispatch::Pending | Dispatch::Consumed => Some(GlobalAction::Prefix),
             Dispatch::Unmatched => None,
         }
     }
 
-    /// Feed one editing key to the composer. The tuika `TextInputState` handles
+    /// Full-screen mouse over the composer: click places the cursor, drag
+    /// selects, Shift+click extends, the wheel scrolls a tall draft. The
+    /// TextArea resolves cells against where it last drew and ignores events
+    /// outside it. Returns whether the composer took the event.
+    fn composer_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if self.setup.is_some()
+            || self.pending_ask.is_some()
+            || self.pending_sandbox_approval.is_some()
+            || self.workflow.focused
+            || self.background_panel_focused
+        {
+            return false;
+        }
+        tuika::translate_event(CrosstermEvent::Mouse(mouse))
+            .is_some_and(|event| self.composer.handle(&event) != InputOutcome::Ignored)
+    }
+
+    /// Enter in the composer: submit, or with Shift a newline (the
+    /// `SubmitOnEnter` mode decides which).
+    fn composer_enter(&mut self, shift: bool) -> InputOutcome {
+        let enter = tuika::Event::Key(tuika::event::Key {
+            code: tuika::event::KeyCode::Enter,
+            ctrl: false,
+            alt: false,
+            shift,
+        });
+        self.composer.handle(&enter)
+    }
+
+    /// Feed one editing key to the composer. The tuika `TextAreaState` handles
     /// the event itself (component-driven input) after translation from crossterm.
     fn composer_edit_key(&mut self, key: KeyEvent) {
         if let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) {
@@ -2796,62 +2930,14 @@ impl App {
         }
     }
 
-    /// Whether pressing Up should recall an older prompt rather than move the
-    /// composer cursor. Recall only kicks in when the composer is empty, or when
-    /// an unmodified recalled entry is showing and the cursor sits on the first
-    /// line — so editing a multi-line prompt (or a fresh draft) never loses text
-    /// to an accidental recall. Mirrors Codex's line-boundary gating.
-    fn history_recall_prev_allowed(&self) -> bool {
-        let text = self.input_text();
-        if text.is_empty() {
-            return true;
+    /// Route Up/Down through tuika's `InputHistory`: from the composer's
+    /// first row Up recalls an older prompt (saving the draft), and from its
+    /// last row Down walks back to newer ones and finally the draft. Anywhere
+    /// else the key moves the cursor.
+    fn composer_history_key(&mut self, key: KeyEvent) {
+        if let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) {
+            let _ = self.history.handle(&mut self.composer, &event);
         }
-        match self.history.current_entry() {
-            Some(entry) if entry == text => self.composer_cursor_row() == 0,
-            _ => false,
-        }
-    }
-
-    /// Handle Up as history recall. Returns `true` when the key was consumed
-    /// (recall began, moved, or is parked at the oldest entry), `false` to let
-    /// the textarea move the cursor normally.
-    fn try_history_prev(&mut self) -> bool {
-        if !self.history_recall_prev_allowed() {
-            return false;
-        }
-        let current = self.input_text();
-        if let Some(entry) = self.history.navigate_up(&current) {
-            self.set_input_text(entry);
-            true
-        } else {
-            // No entries at all → let the textarea handle Up. Already browsing at
-            // the oldest entry → swallow the key so it doesn't move the cursor.
-            self.history.is_browsing()
-        }
-    }
-
-    /// Handle Down as history recall. Only active while browsing an unmodified
-    /// recalled entry with the cursor on the last line; otherwise the textarea
-    /// moves the cursor.
-    fn try_history_next(&mut self) -> bool {
-        if !self.history.is_browsing() {
-            return false;
-        }
-        let current = self.input_text();
-        match self.history.current_entry() {
-            Some(entry) if entry == current => {
-                let last_row = self.composer_line_count().saturating_sub(1);
-                if self.composer_cursor_row() != last_row {
-                    return false;
-                }
-            }
-            // The user edited the recalled entry; treat Down as normal movement.
-            _ => return false,
-        }
-        if let Some(text) = self.history.navigate_down(&current) {
-            self.set_input_text(text);
-        }
-        true
     }
 
     /// Open Ctrl+R reverse-history search from the idle composer. No-op while a
@@ -2861,132 +2947,41 @@ impl App {
             || self.setup.is_some()
             || self.background_panel_focused
             || self.pending_ask.is_some()
-            || self.history.is_empty()
+            || self.history.entries().is_empty()
         {
             return;
         }
-        self.history.reset_navigation();
-        self.history_search = Some(HistorySearch {
-            query: String::new(),
-            match_index: None,
-            saved_lines: self.composer_lines(),
+        let ctrl_r = tuika::Event::Key(tuika::event::Key {
+            code: tuika::event::KeyCode::Char('r'),
+            ctrl: true,
+            alt: false,
+            shift: false,
         });
-        // An empty query lands on the newest entry, so Ctrl+R immediately
-        // previews the last prompt — like a shell.
-        self.history_search_refresh();
+        let _ = self.history.handle(&mut self.composer, &ctrl_r);
     }
 
-    /// Keyboard handling while reverse search owns the composer.
+    /// Keyboard handling while reverse search owns the composer. tuika's
+    /// search takes Ctrl+R/Ctrl+S to step, Enter to keep the match, Esc or
+    /// Ctrl+G to restore the draft; any other key keeps the match and goes on
+    /// to the composer. Ctrl+C cancels too, rather than arming exit.
     fn handle_search_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char('r') if ctrl => self.history_search_cycle(),
-            // Ctrl+C / Ctrl+G / Esc abandon the search and restore the draft.
-            KeyCode::Char('c' | 'g') if ctrl => self.history_search_cancel(),
-            KeyCode::Esc => self.history_search_cancel(),
-            KeyCode::Enter => self.history_search_accept(),
-            KeyCode::Backspace => {
-                if let Some(search) = self.history_search.as_mut() {
-                    search.query.pop();
-                }
-                self.history_search_refresh();
-            }
-            KeyCode::Char(c) if !ctrl => {
-                if let Some(search) = self.history_search.as_mut() {
-                    search.query.push(c);
-                }
-                self.history_search_refresh();
-            }
-            // Ignore anything else so stray keys don't leak into the composer.
-            _ => {}
+        let key = if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())
+        } else {
+            key
+        };
+        if let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) {
+            let _ = self.history.handle(&mut self.composer, &event);
         }
-    }
-
-    /// Recompute the match from the newest entry for the current query and
-    /// preview it in the composer. Called after every query edit.
-    fn history_search_refresh(&mut self) {
-        let Some(search) = self.history_search.as_ref() else {
-            return;
-        };
-        let Some(newest) = self.history.newest_index() else {
-            return;
-        };
-        let hit = self.history.reverse_search(&search.query, newest);
-        self.apply_search_hit(hit);
-    }
-
-    /// Advance to the next older match for the current query (repeated Ctrl+R).
-    /// Holds on the current match when nothing older matches.
-    fn history_search_cycle(&mut self) {
-        let Some(search) = self.history_search.as_ref() else {
-            return;
-        };
-        let query = search.query.clone();
-        let start = match search.match_index {
-            Some(0) => return, // already at the oldest match
-            Some(i) => i - 1,
-            None => match self.history.newest_index() {
-                Some(n) => n,
-                None => return,
-            },
-        };
-        if let Some(hit) = self.history.reverse_search(&query, start) {
-            self.apply_search_hit(Some(hit));
-        }
-    }
-
-    /// Store the resolved match and mirror it into the composer (or clear the
-    /// composer when nothing matches).
-    fn apply_search_hit(&mut self, hit: Option<(usize, String)>) {
-        let Some(search) = self.history_search.as_mut() else {
-            return;
-        };
-        match hit {
-            Some((index, entry)) => {
-                search.match_index = Some(index);
-                self.set_input_text(entry);
-            }
-            None => {
-                search.match_index = None;
-                self.clear_composer_text();
-            }
-        }
-    }
-
-    /// Accept the current match: keep it in the composer and leave search mode
-    /// so the user can edit or submit. With no match, restore the saved draft.
-    fn history_search_accept(&mut self) {
-        let Some(search) = self.history_search.take() else {
-            return;
-        };
-        match search.match_index.and_then(|i| self.history.entry_at(i)) {
-            Some(entry) => {
-                let entry = entry.to_string();
-                self.set_input_text(entry);
-            }
-            None => self.restore_saved_input(search.saved_lines),
-        }
-    }
-
-    /// Abandon the search and restore the composer to its pre-search contents.
-    fn history_search_cancel(&mut self) {
-        if let Some(search) = self.history_search.take() {
-            self.restore_saved_input(search.saved_lines);
-        }
-    }
-
-    fn restore_saved_input(&mut self, lines: Vec<String>) {
-        self.set_input_text(lines.join("\n"));
     }
 
     /// Snapshot of the active reverse search for rendering, if any.
     pub(crate) fn history_search_view(&self) -> Option<HistorySearchView> {
-        self.history_search
-            .as_ref()
-            .map(|search| HistorySearchView {
-                query: search.query.clone(),
-                matched: search.match_index.is_some(),
-            })
+        self.history.search_query().map(|query| HistorySearchView {
+            query: query.to_string(),
+            matched: !self.history.search_failed(),
+        })
     }
 
     fn suggestions(&self) -> Vec<CommandSuggestion> {
@@ -3012,24 +3007,26 @@ impl App {
         self.composer_lines().into_iter().next().unwrap_or_default()
     }
 
-    // ---- composer read/write surface (over the shared `TextInputState`) --------
+    // ---- composer read/write surface (over the shared `TextAreaState`) ---------
 
-    fn input_text(&self) -> String {
-        self.composer.text()
-    }
-
-    /// The composer's logical lines.
-    fn composer_lines(&self) -> Vec<String> {
+    /// The composer's chips as `(label, content)`, in reading order: long
+    /// pastes and attached files or diffs, which submit as their content.
+    fn attached_pastes(&self) -> Vec<(String, String)> {
         self.composer
-            .text()
-            .split('\n')
-            .map(str::to_string)
+            .chips()
+            .into_iter()
+            .map(|(_, chip)| (chip.label.clone(), chip.content.clone()))
             .collect()
     }
 
-    /// The composer cursor's logical row (line index).
-    fn composer_cursor_row(&self) -> usize {
-        self.composer.cursor().0
+    /// The composer text as drawn: each chip shown as its label.
+    fn input_text(&self) -> String {
+        self.composer.display_text()
+    }
+
+    /// The composer's logical lines, as drawn.
+    fn composer_lines(&self) -> Vec<String> {
+        self.input_text().split('\n').map(str::to_string).collect()
     }
 
     fn set_input_text(&mut self, text: String) {
@@ -3038,21 +3035,23 @@ impl App {
         self.composer.set_text(&text);
     }
 
-    /// Clear the composer text (only) to a single empty line, leaving pending
-    /// pastes intact — used by reverse-search's "no match" state.
-    fn clear_composer_text(&mut self) {
-        self.composer.clear();
-    }
-
+    /// Clear the composer, chips included, and its undo history: a submitted
+    /// prompt is not something Ctrl+Z should bring back into the next one.
     fn reset_input(&mut self) {
-        self.clear_composer_text();
-        self.pending_pastes.clear();
+        self.composer.clear();
+        self.composer.clear_history();
     }
 
     fn input_height(&self, input_width: u16) -> u16 {
-        self.composer
-            .visual_height(input_width)
-            .clamp(1, MAX_INPUT_HEIGHT)
+        use tuika::View;
+        let theme = crate::tui::fullscreen::yolop_theme();
+        let rows = tuika::components::TextArea::new(&self.composer)
+            .measure(
+                tuika::geometry::Size::new(input_width.max(1), u16::MAX),
+                &tuika::RenderCtx::new(&theme),
+            )
+            .height;
+        rows.clamp(1, MAX_INPUT_HEIGHT)
     }
 
     /// Deliver pasted text, from a bracketed paste or from Ctrl+V, to whichever
@@ -3081,6 +3080,11 @@ impl App {
             return;
         }
 
+        // A paste ends a reverse search on its match, then lands in the
+        // composer like any other paste (tuika's `InputHistory` rule).
+        if self.history.is_searching() {
+            self.history.reset();
+        }
         let event = tuika::Event::Paste(pasted.clone());
         let focus = self.input_surfaces().focus(&event);
         // The setup wizard's handler awaits, so its stage names the text and
@@ -3088,10 +3092,7 @@ impl App {
         let mut deferred_setup = None;
         let mut router = Router::new(&focus, &event);
 
-        router.target_fn(routing::HISTORY_SEARCH, |_| {
-            self.handle_search_paste(&pasted);
-            InputOutcome::Consumed
-        });
+        router.target_fn(routing::HISTORY_SEARCH, |_| InputOutcome::Consumed);
         // A prompt that reads single keystrokes has nowhere to put pasted text.
         // It still owns the event, so the surface underneath never sees it.
         router.target_fn(routing::SANDBOX_APPROVAL, |_| InputOutcome::Consumed);
@@ -3119,22 +3120,11 @@ impl App {
         }
     }
 
-    /// Insert a paste into the composer, attaching it as a placeholder when it
-    /// is large enough that inlining it would bury the prompt.
+    /// Insert a paste into the composer. A paste long enough to bury the
+    /// prompt becomes a `[Pasted N chars]` chip that submits in full.
     fn composer_paste(&mut self, pasted: &str) {
         self.esc_pending_cancel = false;
-
-        if crate::tui::input::paste_attachment::is_large_paste(pasted) {
-            let char_count = pasted.chars().count();
-            let placeholder = crate::tui::input::paste_attachment::next_large_paste_placeholder(
-                char_count,
-                &self.pending_pastes,
-            );
-            self.composer_insert_str(&placeholder);
-            self.pending_pastes.push((placeholder, pasted.to_string()));
-        } else {
-            self.composer_insert_str(pasted);
-        }
+        self.composer.paste(pasted);
     }
 
     /// Insert a string at the composer cursor (honoring embedded newlines).
@@ -3196,16 +3186,6 @@ impl App {
             return;
         }
         let _ = ask.value.handle(&tuika::Event::Paste(pasted.to_string()));
-    }
-
-    /// Insert pasted text into the reverse-history search query and re-match.
-    /// The query is one line, so line boundaries become spaces.
-    fn handle_search_paste(&mut self, pasted: &str) {
-        let Some(search) = self.history_search.as_mut() else {
-            return;
-        };
-        search.query.push_str(&pasted.replace('\n', " "));
-        self.history_search_refresh();
     }
 
     /// Keyboard handling while an extension `ui/ask` prompt is open: edit the
@@ -3341,17 +3321,22 @@ impl App {
                 .await;
             return;
         }
-        crate::tui::input::paste_attachment::prune_pending_pastes(&raw, &mut self.pending_pastes);
-        let pending_pastes = std::mem::take(&mut self.pending_pastes);
-        let expanded =
-            crate::tui::input::paste_attachment::expand_pending_pastes(&raw, &pending_pastes);
+        // Chips (long pastes, attached files and diffs) expand to their
+        // content in what is sent; the transcript shows their labels.
+        let expanded = self.composer.text();
         self.reset_input();
         let text = expanded.trim().to_string();
         let display_text = raw.trim().to_string();
         // Record what the user typed (including slash/bang commands) for
-        // shell-style Up/Down recall. Uses the pre-expansion display text so
-        // paste placeholders recall as the user saw them.
-        self.history.record(&display_text);
+        // shell-style Up/Down recall. A recalled entry has no chips, so it
+        // records the expanded text: a label alone would recall as nothing.
+        // A prompt past the cap (a large paste) is not recorded, so the
+        // append-only history file, reread at startup, stays small.
+        if text.len() <= MAX_HISTORY_ENTRY_BYTES {
+            self.history.push(&text);
+        } else {
+            self.history.reset();
+        }
         if !self.busy {
             if let Some(command) = parse_bang_shell_command(&text) {
                 if command.is_empty() {
@@ -4397,6 +4382,18 @@ impl App {
     }
 
     fn handle_ctrl_c(&mut self) {
+        // With text selected in the composer, Ctrl+C copies it (OSC 52), the
+        // way it does in an editor, instead of clearing the draft or arming exit.
+        if let Some(selected) = self.composer.selected_text() {
+            if self.native_progress
+                && let Err(error) = tuika::term::clipboard::write(&mut std::io::stdout(), &selected)
+            {
+                tracing::warn!("copying the composer selection failed: {error}");
+            }
+            self.composer.clear_selection();
+            self.disarm_ctrl_c_pending_exit();
+            return;
+        }
         if self.setup.is_none() && !self.input_text().trim().is_empty() {
             self.reset_input();
             self.disarm_ctrl_c_pending_exit();
@@ -4445,15 +4442,15 @@ impl App {
         self.busy = false;
         self.busy_frame = 0;
         self.turn_activity = None;
+        // Progress belongs to the turn that wrote the todos; the next turn
+        // reports none until it updates the list.
+        self.todo_progress = None;
         self.turn_started_at = None;
         self.stream_preview = None;
         self.rx = None;
         self.turn_cancel = None;
         self.turn_cancel_requested = false;
         self.turn_steering = None;
-        if self.native_progress {
-            self.term_progress.clear();
-        }
         self.esc_pending_cancel = false;
     }
 
@@ -4586,7 +4583,7 @@ impl App {
                 crate::session_state::task_completion::has_pending_execution(&tasks)
             });
         if crate::session_state::task_completion::ended_blocked(&events, &result, background) {
-            if let Some(status) = self.program_status.as_mut() {
+            if let Some(status) = self.reports.as_mut() {
                 status.blocked_question();
             }
             self.session
@@ -4680,7 +4677,7 @@ impl App {
     ) {
         self.workflow.phase = workflow_presentation::ExecutionPhase::Thinking;
         self.workflow.failure = None;
-        if let Some(status) = self.program_status.as_mut() {
+        if let Some(status) = self.reports.as_mut() {
             status.working();
         }
         self.rx = Some(handle.events);
@@ -4696,11 +4693,6 @@ impl App {
             self.update_compact_activity(&activity);
         }
         self.stream_preview = None;
-        if self.native_progress {
-            // Turn length is unknown, so show the terminal's busy/indeterminate
-            // indicator until the turn completes.
-            self.term_progress.indeterminate();
-        }
     }
 
     fn start_turn(&mut self, prompt: String) {
@@ -8461,7 +8453,7 @@ flowchart TD
             ],
         };
 
-        let lines = render::activity_rail_lines(&rail, None, 38);
+        let lines = render::activity_rail_lines(&rail, None, 38, 0);
         let lead = &lines[1];
         let worker = &lines[2];
         assert_eq!(lead.spans[3].style.fg, Some(ACCENT_GOLD));
@@ -9490,22 +9482,20 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn paste_during_reverse_search_fills_the_query() {
+    async fn paste_ends_reverse_search_on_its_match() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("an earlier prompt");
+        app.history.push("an earlier prompt");
         app.history_search_start();
+        assert!(app.history.is_searching());
 
         app.handle_paste("needle".to_string()).await;
 
-        assert_eq!(
-            app.history_search.as_ref().expect("search open").query,
-            "needle"
-        );
+        assert!(!app.history.is_searching());
         assert!(
-            !app.input_text().contains("needle"),
-            "the search query must not be typed into the composer: {:?}",
+            app.input_text().contains("needle"),
+            "{:?}",
             app.input_text()
         );
     }
@@ -9660,7 +9650,7 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn large_paste_attaches_placeholder_and_expands_on_submit() {
+    async fn large_paste_becomes_a_chip_and_expands_on_submit() {
         use crate::tui::input::paste_attachment::LARGE_PASTE_CHAR_THRESHOLD;
 
         let mut fixture = app_with_llmsim().await;
@@ -9672,10 +9662,10 @@ flowchart TD
         app.handle_paste(payload.clone()).await;
         let placeholder = app.input_text();
         assert!(
-            placeholder.contains("[Pasted Content"),
+            placeholder.contains("[Pasted 1,013 chars]"),
             "large paste should insert a placeholder: {placeholder:?}"
         );
-        assert_eq!(app.pending_pastes.len(), 1);
+        assert_eq!(app.attached_pastes().len(), 1);
 
         app.submit_input().await;
 
@@ -9685,7 +9675,7 @@ flowchart TD
         );
         assert!(
             app.lines.iter().any(|line| {
-                matches!(line.author, Author::User) && line.text.contains("[Pasted Content")
+                matches!(line.author, Author::User) && line.text.contains("[Pasted 1,013 chars]")
             }),
             "transcript should show the compact placeholder: {:?}",
             app.lines
@@ -9697,7 +9687,7 @@ flowchart TD
             "transcript should not inline the full pasted payload: {:?}",
             app.lines
         );
-        assert!(app.pending_pastes.is_empty());
+        assert!(app.attached_pastes().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10356,6 +10346,44 @@ flowchart TD
 
         assert!(app.should_quit, "second Ctrl-C within grace should quit");
         assert!(app.ctrl_c_exit, "second Ctrl-C should count as Ctrl-C exit");
+    }
+
+    #[test]
+    fn todo_summary_parses_back_to_progress() {
+        assert_eq!(
+            transcript::parse_todo_summary("1 of 3 todos completed  ✓ Read  › Write"),
+            Some((1, 3))
+        );
+        assert_eq!(
+            transcript::parse_todo_summary("4 of 4 todos completed"),
+            Some((4, 4))
+        );
+        assert_eq!(transcript::parse_todo_summary("✓ Write Todos"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn working_status_reports_activity_and_todo_progress() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        assert_eq!(app.status_activity(), None, "idle reports no activity");
+        app.apply_turn_lines(vec![ChatLine {
+            author: Author::Tool,
+            text: "2 of 4 todos completed".into(),
+        }]);
+        assert_eq!(app.todo_progress, Some((2, 4)));
+        app.busy = true;
+        app.workflow.phase = workflow_presentation::ExecutionPhase::Running;
+        app.turn_activity = Some("cargo test".into());
+        assert_eq!(
+            app.status_activity().as_deref(),
+            Some("Running · cargo test")
+        );
+        app.sync_terminal_reports();
+        app.finish_busy();
+        assert_eq!(
+            app.todo_progress, None,
+            "a finished turn drops its progress"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11388,8 +11416,8 @@ flowchart TD
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("first");
-        app.history.record("second");
+        app.history.push("first");
+        app.history.push("second");
 
         let up = || KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
         let down = || KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
@@ -11412,21 +11440,114 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn up_does_not_recall_over_an_unsent_draft() {
+    async fn up_recalls_over_a_draft_and_down_brings_it_back() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("old prompt");
+        app.history.push("old prompt");
 
-        // A non-empty, freshly-typed draft must not be clobbered by recall.
+        // Recall saves the draft rather than refusing to run over it.
         for ch in ['h', 'i'] {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
                 .await;
         }
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()))
             .await;
+        assert_eq!(app.input_text(), "old prompt");
+        assert!(app.history.is_browsing());
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
+            .await;
         assert_eq!(app.input_text(), "hi");
         assert!(!app.history.is_browsing());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn composer_undoes_by_word_and_ctrl_c_copies_a_selection() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        for ch in "hello world".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
+                .await;
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.input_text(), "hello ");
+
+        // Shift+Left selects; Ctrl+C copies it instead of clearing the draft.
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT))
+            .await;
+        assert!(app.composer.selection().is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.input_text(), "hello ");
+        assert!(app.composer.selection().is_none());
+        assert!(app.ctrl_c_pending_exit_at.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn window_title_names_the_workspace_and_reports_stay_off_in_tests() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let name = app
+            .startup
+            .workspace_root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(app.window_title(), format!("yolop · {name}"));
+        // Without a real terminal there is no reporter: these are no-ops.
+        app.sync_terminal_reports();
+        app.set_resume_command(terminal_reports::ResumeCommand {
+            argv: vec!["yolop".into()],
+            cwd: None,
+        });
+        app.clear_resume_command();
+        app.configure_images(tuika::term::capabilities::ColorDepth::Ansi256);
+        assert!(app.reports.is_none());
+        assert_eq!(app.animation_frame(), app.busy_frame);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fullscreen_click_places_the_composer_cursor() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.set_render_mode(RenderMode::Fullscreen);
+        app.set_input_text("hello world".into());
+        let _ = render_app_lines(app, 80, 20);
+        let (x, y) = app.composer.cursor_screen().expect("composer drawn");
+        let click = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: y,
+            modifiers: KeyModifiers::empty(),
+        };
+        // "hello world" ends at x; clicking six cells left lands after "hello".
+        assert!(app.composer_mouse(click(MouseEventKind::Down(MouseButton::Left), x - 6)));
+        assert!(app.composer_mouse(click(MouseEventKind::Up(MouseButton::Left), x - 6)));
+        assert_eq!(app.composer.cursor(), (0, 5));
+        // Outside the composer the event is left for the transcript.
+        assert!(!app.composer_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        }));
+        app.workflow.focused = true;
+        assert!(!app.composer_mouse(click(MouseEventKind::Down(MouseButton::Left), x)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_prompts_are_not_recorded_for_recall() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.handle_paste(format!("/{}", "x".repeat(MAX_HISTORY_ENTRY_BYTES)))
+            .await;
+        app.submit_input().await;
+        assert!(app.history.entries().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11492,7 +11613,7 @@ flowchart TD
         let app = &mut fixture.app;
         app.setup = None;
         app.set_render_mode(RenderMode::Fullscreen);
-        app.history.record("deploy prod");
+        app.history.push("deploy prod");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
@@ -11524,7 +11645,7 @@ flowchart TD
             .await;
         settle_file_picker(app).await;
         assert!(
-            app.pending_pastes
+            app.attached_pastes()
                 .iter()
                 .any(|(_, text)| text.contains("hi"))
         );
@@ -11543,14 +11664,14 @@ flowchart TD
         let app = &mut fixture.app;
         app.setup = None;
         for entry in ["deploy staging", "run tests", "deploy prod"] {
-            app.history.record(entry);
+            app.history.push(entry);
         }
 
-        // Ctrl+R opens search and previews the newest entry.
+        // Ctrl+R opens search over the untouched draft.
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
-        assert!(app.history_search.is_some());
-        assert_eq!(app.input_text(), "deploy prod");
+        assert!(app.history.is_searching());
+        assert_eq!(app.input_text(), "");
 
         // Typing narrows to the newest entry containing the query.
         for ch in ['t', 'e', 's', 't'] {
@@ -11565,7 +11686,7 @@ flowchart TD
         // Enter accepts the match into the composer and leaves search mode.
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
             .await;
-        assert!(app.history_search.is_none());
+        assert!(!app.history.is_searching());
         assert_eq!(app.input_text(), "run tests");
     }
 
@@ -11575,7 +11696,7 @@ flowchart TD
         let app = &mut fixture.app;
         app.setup = None;
         for entry in ["deploy staging", "run tests", "deploy prod"] {
-            app.history.record(entry);
+            app.history.push(entry);
         }
 
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
@@ -11591,10 +11712,10 @@ flowchart TD
             .await;
         assert_eq!(app.input_text(), "deploy staging");
 
-        // A query with no match clears the preview and flags it in the view.
+        // A query with no match keeps the last preview and flags it in the view.
         app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::empty()))
             .await;
-        assert_eq!(app.input_text(), "");
+        assert_eq!(app.input_text(), "deploy staging");
         assert!(!app.history_search_view().unwrap().matched);
     }
 
@@ -11603,7 +11724,7 @@ flowchart TD
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("some old prompt");
+        app.history.push("some old prompt");
 
         // Type a draft, then search, then cancel — the draft must come back.
         for ch in ['d', 'r', 'a', 'f', 't'] {
@@ -11612,10 +11733,14 @@ flowchart TD
         }
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
+        for ch in ['o', 'l', 'd'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
+                .await;
+        }
         assert_eq!(app.input_text(), "some old prompt");
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await;
-        assert!(app.history_search.is_none());
+        assert!(!app.history.is_searching());
         assert_eq!(app.input_text(), "draft");
     }
 
@@ -11626,7 +11751,7 @@ flowchart TD
         app.setup = None;
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
-        assert!(app.history_search.is_none());
+        assert!(!app.history.is_searching());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

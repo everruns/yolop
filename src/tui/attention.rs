@@ -3,6 +3,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use tuika::term::attention::{Notification, Protocol, Urgency};
 
 #[derive(Clone, Debug)]
 pub(super) enum Target {
@@ -18,13 +19,69 @@ pub(super) struct Notice {
     pub target: Target,
 }
 
+/// The notification setting the workbench cycles through. `Auto` asks tuika
+/// which protocol the terminal speaks (none inside tmux or Screen, which do
+/// not forward them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum NotifyChoice {
+    #[default]
+    Off,
+    Auto,
+    Fixed(Protocol),
+}
+
+impl NotifyChoice {
+    const CYCLE: [NotifyChoice; 5] = [
+        Self::Off,
+        Self::Auto,
+        Self::Fixed(Protocol::Osc9),
+        Self::Fixed(Protocol::Osc777),
+        Self::Fixed(Protocol::Osc99),
+    ];
+
+    pub fn next(self) -> Self {
+        let index = Self::CYCLE.iter().position(|c| *c == self).unwrap_or(0);
+        Self::CYCLE[(index + 1) % Self::CYCLE.len()]
+    }
+
+    /// The protocol to use, or `None` for off or an undetected terminal.
+    pub fn protocol(self) -> Option<Protocol> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Protocol::detect(),
+            Self::Fixed(protocol) => Some(protocol),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Off => "Off".into(),
+            Self::Auto => match Protocol::detect() {
+                Some(protocol) => format!("Auto ({})", protocol_label(protocol)),
+                None => "Auto (terminal not recognised)".into(),
+            },
+            Self::Fixed(protocol) => protocol_label(protocol).into(),
+        }
+    }
+}
+
+fn protocol_label(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Osc9 => "OSC 9",
+        Protocol::Osc777 => "OSC 777",
+        Protocol::Osc99 => "OSC 99",
+        _ => "terminal",
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Attention {
     pub items: VecDeque<Notice>,
     seen: VecDeque<String>,
     pub focus: Option<bool>,
-    /// Off, OSC 9, OSC 777. Opt-in for this process, never sends prompt content.
-    pub protocol: u8,
+    /// Desktop notifications: off, or the escape the terminal speaks. Opt-in
+    /// for this process, never sends prompt content.
+    pub protocol: NotifyChoice,
     seeded: bool,
 }
 
@@ -47,7 +104,7 @@ impl Attention {
         }
         self.items.push_front(notice);
         self.items.truncate(100);
-        self.protocol != 0 && self.focus == Some(false)
+        self.protocol != NotifyChoice::Off && self.focus == Some(false)
     }
 
     pub fn acknowledge(&mut self, key: &str) {
@@ -125,21 +182,36 @@ impl App {
             detail,
             target,
         }) {
-            self.notify_attention();
+            // These titles are yolop's own fixed wording, never prompt text.
+            self.notify_attention(Some(title));
         }
     }
 
+    /// The terminal is being handed to another program (the external editor)
+    /// or released at exit: stop focus reports and restore the user's title.
     pub(crate) fn suspend_attention_reporting(&mut self) {
         self.focus_reporting = None;
         self.attention.focus = None;
+        if let Some(reports) = self.reports.as_mut() {
+            reports.suspend();
+        }
     }
 
+    /// The terminal is back: re-enable focus reports and refresh the resume
+    /// command, which the other program may have replaced.
     pub(crate) fn resume_attention_reporting(&mut self) {
         self.set_attention_protocol();
+        if let Some(reports) = self.reports.as_mut() {
+            reports.resume();
+        }
     }
 
     pub(super) fn set_attention_protocol(&mut self) {
-        if self.attention.protocol == 0 {
+        let protocol = self.attention.protocol.protocol();
+        if let Some(reports) = self.reports.as_mut() {
+            reports.set_notify_protocol(protocol);
+        }
+        if protocol.is_none() {
             self.focus_reporting = None;
             self.attention.focus = None;
             return;
@@ -148,7 +220,10 @@ impl App {
             match tuika::term::attention::FocusReporting::enable(std::io::stdout()) {
                 Ok(guard) => self.focus_reporting = Some(guard),
                 Err(error) => {
-                    self.attention.protocol = 0;
+                    self.attention.protocol = NotifyChoice::Off;
+                    if let Some(reports) = self.reports.as_mut() {
+                        reports.set_notify_protocol(None);
+                    }
                     self.workflow.notice = format!(
                         "Could not enable focus reporting: {error}. Inbox remains available."
                     );
@@ -158,29 +233,29 @@ impl App {
         }
     }
 
-    pub(super) fn notify_attention(&self) {
-        use tuika::term::attention::{self, Protocol};
+    /// Raise a desktop notification while the terminal is unfocused. Task
+    /// names can carry prompt text, so only yolop's own fixed wording goes in
+    /// the body.
+    pub(super) fn notify_attention(&mut self, title: Option<&str>) {
         if !self.native_progress || self.attention.focus != Some(false) {
             return;
         }
-        let protocol = match self.attention.protocol {
-            1 => Protocol::Osc9,
-            2 => Protocol::Osc777,
-            _ => return,
+        let urgency = if title.is_some_and(|title| title.contains("needs")) {
+            Urgency::Critical
+        } else {
+            Urgency::Normal
         };
-        if let Err(error) = attention::write(
-            &mut std::io::stdout(),
-            "Yolop",
-            "Work needs attention. Open /attention in your session.",
-            protocol,
-        ) {
-            tracing::warn!("terminal notification failed: {error}");
+        let notification = Notification::new("Yolop")
+            .body(title.unwrap_or("Work needs attention. Open /attention in your session."))
+            .urgency(urgency);
+        if let Some(reports) = self.reports.as_mut() {
+            reports.notify(notification);
         }
     }
 
     pub(super) fn observe_attention(&mut self) {
         if self.attention.observe_tasks(&self.session_tasks) {
-            self.notify_attention();
+            self.notify_attention(None);
         }
         if self.workflow.panel == Some(workflow::WorkflowPanel::Attention) {
             self.open_workbench(workflow::WorkflowPanel::Attention);
@@ -200,9 +275,29 @@ mod tests {
         }
     }
     #[test]
+    fn notify_choice_cycles_through_every_protocol_back_to_off() {
+        let mut choice = NotifyChoice::Off;
+        let mut seen = vec![choice];
+        for _ in 0..5 {
+            choice = choice.next();
+            seen.push(choice);
+        }
+        assert_eq!(seen[1], NotifyChoice::Auto);
+        assert_eq!(seen[5], NotifyChoice::Off);
+        assert_eq!(NotifyChoice::Off.protocol(), None);
+        assert_eq!(
+            NotifyChoice::Fixed(Protocol::Osc99).protocol(),
+            Some(Protocol::Osc99)
+        );
+        let labels: Vec<_> = seen[2..5].iter().map(|c| c.label()).collect();
+        assert_eq!(labels, ["OSC 9", "OSC 777", "OSC 99"]);
+        assert!(NotifyChoice::Auto.label().starts_with("Auto"));
+    }
+
+    #[test]
     fn inbox_deduplicates_acknowledged_items_and_notifies_only_known_blurred_focus() {
         let mut state = Attention {
-            protocol: 1,
+            protocol: NotifyChoice::Fixed(Protocol::Osc9),
             ..Default::default()
         };
         assert!(!state.push(notice("a")));

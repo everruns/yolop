@@ -23,10 +23,11 @@ than a one-line convenience.
 
 ## What
 
-Yolop depends on four crates from crates.io:
+Yolop depends on four tuika crates:
 
-- `tuika`, the toolkit. Version-pinned like any other dependency, with no path
-  override.
+- `tuika`, the toolkit. Normally version-pinned from crates.io like any other
+  dependency, with no path override. See *Tracking tuika main* below for the
+  one exception.
 - `tuika-codeformatters`, the tree-sitter `Highlighter` implementation. Kept
   separate upstream so tuika core stays grammar-free.
 - `tuika-mermaid`, the `MarkdownBlockRenderer` that turns ` ```mermaid ` fences
@@ -34,6 +35,45 @@ Yolop depends on four crates from crates.io:
   diagram engine.
 - `tuika-html`, the safe block-HTML renderer. It maps supported semantic HTML
   to styled terminal text and ignores unsafe elements and attributes.
+
+## Tracking tuika main
+
+Between tuika releases the owner may point all four crates at tuika's `main`
+branch (one git source, so the binary holds one `tuika`) to adopt a release
+that is about to be cut. That state is for unreleased `main` only: `cargo
+publish` refuses a git dependency, so a yolop release first moves the four
+crates back to the published versions. Cargo.lock pins the exact revision.
+
+## Custom loop, runner parts
+
+Yolop drives its own event loop over `Terminal` rather than tuika's `Runner`,
+because its loop awaits turns, capability commands, and background work
+between frames. Runner features that have a custom-loop half are adopted
+through that half, in `tui/terminal_reports.rs`:
+
+- OSC 7501 program status through `StatusReporter`, with the OSC 9;4
+  indicator mirrored from the same value. The exit rule clears `working` and
+  `blocked` but leaves `done` and `error` for the user. A `working` record
+  carries the status bar's activity line as `msg=` and todo-list completion as
+  `progress=`; `blocked` names the action awaiting approval or the pending
+  reply, and `error` the failure. Text is folded to one control-free line,
+  since tuika drops a report whose text holds control characters.
+- The task tree as OSC 7501 child records through `TaskReporter`: unfinished
+  tasks under the ancestors that hold them.
+- The window title through `WindowTitle`, restored at exit and around the
+  external editor.
+- OSC 7577 resume commands through `program_resume::Reporter`. The token is
+  removed from the process environment first thing in `main`, so no child
+  process inherits it; a deliberate quit clears the command.
+- Desktop notifications through `attention::Notifier`, rate limited, with
+  `Protocol::detect` behind the inbox's Auto setting.
+
+Runner-only features wait for a runner migration or a custom-loop half
+upstream: following the OS color scheme and in-app OSC 5522 clipboard reads
+both need tuika's own input decoder in place of crossterm's, and
+screen-reader mode needs the `AccessFrame` and `Narrator` wiring. The
+blocking `clipboard_read::read` is not safe mid-session, because its reader
+thread keeps consuming stdin when a terminal never answers.
 
 ## Screen modes
 
@@ -69,7 +109,11 @@ tuika owns *presentation*; yolop owns *acquisition and meaning*. Concretely:
 | Key bindings | the keymap engine (chords, sequences, gated layers, dispatch) | the binding table and what each command *means* |
 | Input routing | `Router` stages, and the `FocusRegistry` ownership they read | which modal state owns input, and in what order |
 | Links | OSC 8 encoding and the `LinkPolicy` sanitizer | which schemes are allowed, and the transcript's link runs |
-| Progress | the OSC 9;4 encoder | when a turn is running |
+| Program status | `StatusReporter`, `TaskReporter`, the OSC 9;4 mirror, `WindowTitle`, OSC 7577 `Reporter`, `Notifier` | the lifecycle values, the task tree, the title text, the resume argv, and notification consent and wording |
+| Composer | `TextAreaState` (selection, undo, word motions, mouse) and text chips | when Enter submits, what a chip is labelled, and where a draft is saved |
+| Prompt history | `InputHistory` recall and reverse search | the JSONL `HistoryStore` and when search may start |
+| Status badges | `BadgeState` glyphs and styles | the mapping from task states to badges |
+| Colors and images | color-depth downsampling, Kitty placeholder placement | the palette and when images show |
 | Live data | reading shared state at render time | producing it and requesting redraws |
 
 Yolop's keymap adoption is the clearest case of the split: tuika resolves a
@@ -108,11 +152,12 @@ it receives, or a modifier-click opens the browser twice. See
 
 ## Constraints
 
-- **No path dependency, no git dependency, no fork.** If a change is needed in
-  the toolkit, it lands and releases upstream first, then the version is bumped
-  here. A git or path dependency is not a shortcut but a dead end: `cargo
-  publish` refuses a dependency without a version requirement, so it would make
-  yolop unreleasable for as long as it stayed.
+- **No path dependency, no fork, and no git dependency in a release.** If a
+  change is needed in the toolkit, it lands and releases upstream first, then
+  the version is bumped here. A git or path dependency is not a shortcut but a
+  dead end for releases: `cargo publish` refuses a dependency without a version
+  requirement, so it makes yolop unreleasable for as long as it stays. The only
+  exception is *Tracking tuika main* above, on unreleased `main`.
 - **A yolop-only feature does not belong upstream.** If a proposed tuika change
   only makes sense for yolop, the right shape is a new boundary (a trait, a state
   type, a callback) that yolop fills in.
@@ -138,7 +183,7 @@ here; a composition regression surfaces in yolop's tests.
 
 ## Non-goals
 
-- No vendoring or git dependency on tuika.
+- No vendoring, and no git dependency on tuika in a release.
 - No yolop-specific fork of the toolkit.
 - No duplication of tuika's own design rationale in this bundle: the toolkit's
   specs live in its repository.
