@@ -102,19 +102,19 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # `everruns-*` versions move together; bump the whole family at once.
-everruns-contracts = { version = "=0.53.1", default-features = false, features = ["definition"] }
-everruns-core = { version = "=0.53.1", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
-everruns-drivers = { version = "=0.53.1", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
-everruns-capabilities = { version = "=0.53.1", features = ["hosted-integration-catalog"] }
+everruns-contracts = { version = "=0.54.0", default-features = false, features = ["definition"] }
+everruns-core = { version = "=0.54.0", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
+everruns-drivers = { version = "=0.54.0", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
+everruns-capabilities = { version = "=0.54.0", features = ["hosted-integration-catalog"] }
 # Registered Engine hosting owns SQLite execution; legacy local stores are import-only.
 # TypeSafe supplies the Muse actionable-promise classifier.
-everruns = { version = "=0.53.1", default-features = false, features = ["local", "typesafe", "mcp-stdio"] }
+everruns = { version = "=0.54.0", default-features = false, features = ["local", "typesafe", "mcp-stdio"] }
 # LLMSim is a user-facing offline provider, so it remains a production dependency.
-everruns-llmsim = { version = "=0.53.1", features = ["host"] }
+everruns-llmsim = { version = "=0.54.0", features = ["host"] }
 # Language servers, structural search and repository maps. Shared with the
 # hosted coding harness; `local` works on this machine's disk.
-everruns-coding = { version = "=0.53.1", features = ["local"] }
-everruns-integrations = { version = "=0.53.1", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona", "e2b"] }
+everruns-coding = { version = "=0.54.0", features = ["local"] }
+everruns-integrations = { version = "=0.54.0", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona", "e2b"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
 futures = "0.3"
 html-escape = "0.3"
@@ -177,18 +177,3 @@ debug = false
 inherits = "dev"
 debug = true
 
-# Tracks everruns main ahead of its next release. Every everruns crate in the
-# graph is patched to the same commit so their types stay one family; drop this
-# block and bump the `=0.x` pins above once main is published.
-[patch.crates-io]
-everruns = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-ard = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-capabilities = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-cli-contract = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-coding = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-contracts = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-core = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-drivers = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-integrations = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-integrations-experimental = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
-everruns-llmsim = { git = "https://github.com/everruns/everruns", rev = "85f48181869628f4a90463a5e63a2619e74770f4" }
