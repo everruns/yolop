@@ -53,7 +53,9 @@ without equating historical failure with current process state. A target lease
 check precedes handoff; failure preserves the current session. Handoff resumes
 the target's saved workspace instead of carrying the current run's cwd override.
 
-Composer text, paste payloads, and images form session-private `draft.json`,
+Long pastes, attached files and diffs are tuika text chips in the composer:
+drawn as a label, edited as one character, and submitted as their content.
+Composer text, chips, and images form session-private `draft.json`,
 atomically replaced with owner-only permissions and a 32 MiB bound. Normal exit
 and switching save it; an empty draft removes it. External editing tears down
 and re-enters the existing terminal lifecycle around the same App, never submits
@@ -112,7 +114,9 @@ The host inbox is bounded and deduplicated from canonical task transitions and
 foreground lifecycle events. Acknowledgement does not forget event identity.
 Unread counts stay visible in composer guidance. Desktop alerts are opt-in per
 process and generic, only new events with known lost focus notify. Tuika owns the
-OSC encoders and focus-mode guard. Yolop owns consent, deduplication and privacy.
+OSC encoders, protocol detection, rate limiting and focus-mode guard. Yolop owns
+consent, deduplication and privacy: a notification carries yolop's fixed wording
+for the event, never prompt or task text.
 Focus reporting is suspended for terminal teardown and external editor handoff.
 
 Session pin, rename and archive state lives in private atomic `ui.json` files,

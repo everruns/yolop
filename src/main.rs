@@ -973,6 +973,10 @@ fn pick_provider(cli: &Cli, settings: &SettingsStore) -> Result<(ProviderChoice,
 }
 
 fn main() -> Result<()> {
+    // Before anything else, while the process is single-threaded: take the
+    // terminal's OSC 7577 resume token out of the environment so no child
+    // process inherits it.
+    tui::terminal_reports::take_resume_token();
     // First: the crash reporter below, and the CLI registry that builds the
     // command line, both resolve global paths, so the directory overrides have
     // to be known before either runs.
@@ -2186,6 +2190,11 @@ async fn run_tui(
         App::new(runtime, pending_images)
     };
     app.enable_native_progress();
+    app.configure_images(tuika::term::capabilities::ColorDepth::from_env());
+    app.set_resume_command(tui::terminal_reports::ResumeCommand {
+        argv: continuation_argv(std::env::args_os(), &app.session_id().to_string()),
+        cwd: std::env::current_dir().ok(),
+    });
     if fullscreen {
         app.set_render_mode(tui::RenderMode::Fullscreen);
     }
@@ -2196,6 +2205,11 @@ async fn run_tui(
         }
         app.edit_prompt().await;
     };
+    if result.is_ok() {
+        // The user ended the session on purpose: a pane-restoring terminal
+        // must not bring it back.
+        app.clear_resume_command();
+    }
     let open_session = app.open_session();
     let show_resume_hint = app.should_show_resume_hint();
     let session_id = app.session_id().to_string();
@@ -2278,7 +2292,11 @@ async fn run_terminal_session(app: &mut App, fullscreen: bool) -> Result<()> {
     // YOLOP_HYPERLINK_MAILTO, mailto) URLs in rendered output become clickable.
     // OSC 8 hyperlinks via HyperlinkBackend — see `hyperlink_policy` (auto-on
     // for Ghostty and other known OSC 8 terminals; override with YOLOP_HYPERLINKS).
-    let backend = HyperlinkBackend::with_policy(stdout, hyperlink_policy());
+    // Truecolor themes are downsampled to what the terminal can show (256 or
+    // 16 colors), so yolop's palette stays legible on the Linux console and
+    // `TERM=xterm-256color` hosts without truecolor.
+    let backend = HyperlinkBackend::with_policy(stdout, hyperlink_policy())
+        .with_color_depth(tuika::term::capabilities::ColorDepth::from_env());
     let mut terminal = Terminal::with_options(
         backend,
         TerminalOptions {
@@ -2411,6 +2429,20 @@ fn continuation_command(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     session_id: &str,
 ) -> String {
+    continuation_argv(args, session_id)
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The argv that continues this session: the same flags, minus one-shot ones,
+/// plus `--session <id>`. Unquoted, for OSC 7577 resume reports; the printed
+/// hint quotes it with [`continuation_command`].
+fn continuation_argv(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    session_id: &str,
+) -> Vec<String> {
     let mut args = args.into_iter();
     let _executable = args.next();
     let mut preserved = Vec::new();
@@ -2445,7 +2477,7 @@ fn continuation_command(
         {
             continue;
         }
-        preserved.push(shell_quote(&value));
+        preserved.push(value.into_owned());
     }
 
     if compact_work_available {
@@ -2456,8 +2488,9 @@ fn continuation_command(
         });
     }
     preserved.push("--session".to_string());
-    preserved.push(shell_quote(session_id));
-    format!("yolop {}", preserved.join(" "))
+    preserved.push(session_id.to_string());
+    preserved.insert(0, "yolop".to_string());
+    preserved
 }
 
 fn shell_quote(value: &str) -> String {

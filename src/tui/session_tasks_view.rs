@@ -3,6 +3,8 @@ use everruns_core::session_task::TASK_KIND_ASSIGNMENT;
 use everruns_core::{SessionStore, SessionTask, SessionTaskRegistry, TokenUsage};
 use everruns_core::{SessionTaskState, TASK_KIND_MONITOR, TASK_KIND_SUBAGENT};
 use std::collections::HashSet;
+use tuika::components::BadgeState;
+use tuika::term::program_status::{BlockKind, Report, StatusTask};
 
 const MAX_TREE_SESSIONS: usize = 256;
 const MAX_TREE_ROWS: usize = 2_048;
@@ -36,6 +38,53 @@ impl TaskTree {
 
     pub(crate) fn selected(&self, selected: usize) -> Option<&SessionTask> {
         self.rows.get(selected).map(|row| &row.task)
+    }
+
+    /// The live part of the tree as OSC 7501 child records: every unfinished
+    /// task, under the ancestors that hold it. A finished task leaves the tree,
+    /// which clears its record; the top-level status reports the outcome.
+    pub(crate) fn status_tasks(&self) -> Vec<StatusTask> {
+        let mut keep = vec![false; self.rows.len()];
+        for (index, row) in self.rows.iter().enumerate().rev() {
+            if !row.task.state.is_terminal() {
+                keep[index] = true;
+            }
+            if keep[index]
+                && let Some(parent) = row.parent
+            {
+                keep[parent] = true;
+            }
+        }
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); self.rows.len()];
+        let mut roots = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if !keep[index] {
+                continue;
+            }
+            match row.parent {
+                Some(parent) => children[parent].push(index),
+                None => roots.push(index),
+            }
+        }
+        fn build(tree: &TaskTree, children: &[Vec<usize>], index: usize) -> StatusTask {
+            let row = &tree.rows[index];
+            let state: tuika::term::program_status::State = ActivityStatus::from(row.task.state)
+                .badge(ActivityTaskKind::of(&row.task))
+                .into();
+            let mut report = Report::new(state).title(&row.task.display_name);
+            if row.task.input_request.is_some() {
+                report = report.kind(BlockKind::Question);
+            }
+            StatusTask::new(&row.task.id, report).children(
+                children[index]
+                    .iter()
+                    .map(|&child| build(tree, children, child)),
+            )
+        }
+        roots
+            .into_iter()
+            .map(|index| build(self, &children, index))
+            .collect()
     }
 
     /// Sub-agents or coordination threads: delegated work the rail opens for.
@@ -132,20 +181,28 @@ pub(crate) enum ActivityStatus {
 }
 
 impl ActivityStatus {
-    pub(crate) fn icon(self, kind: ActivityTaskKind) -> &'static str {
+    /// The tuika status badge for this row: the same five states OSC 7501
+    /// reports, so the rail reads the way a status-aware terminal shows tabs.
+    /// A monitor that has not finished is at rest (it waits on its trigger),
+    /// and a cancelled task is at rest rather than failed.
+    pub(crate) fn badge(self, kind: ActivityTaskKind) -> BadgeState {
         if kind == ActivityTaskKind::Monitor
             && !matches!(self, Self::Succeeded | Self::Failed | Self::Canceled)
         {
-            return "◷";
+            return BadgeState::Idle;
         }
         match self {
-            Self::Queued => "○",
-            Self::Running => "●",
-            Self::AwaitingInput => "?",
-            Self::Succeeded => "✓",
-            Self::Failed => "✕",
-            Self::Canceled => "–",
+            Self::Queued | Self::Canceled => BadgeState::Idle,
+            Self::Running => BadgeState::Working,
+            Self::AwaitingInput => BadgeState::Blocked,
+            Self::Succeeded => BadgeState::Done,
+            Self::Failed => BadgeState::Error,
         }
+    }
+
+    /// The badge glyph at animation `frame` (only a running task moves).
+    pub(crate) fn icon(self, kind: ActivityTaskKind, frame: u64) -> &'static str {
+        self.badge(kind).glyph(frame)
     }
 
     pub(crate) fn label(self, kind: ActivityTaskKind) -> &'static str {
@@ -188,16 +245,22 @@ impl From<SessionTaskState> for ActivityStatus {
     }
 }
 
+impl ActivityTaskKind {
+    fn of(task: &SessionTask) -> Self {
+        if task.kind == TASK_KIND_ASSIGNMENT {
+            Self::Thread
+        } else if task.kind == TASK_KIND_SUBAGENT {
+            Self::Agent
+        } else if task.kind == TASK_KIND_MONITOR {
+            Self::Monitor
+        } else {
+            Self::Background
+        }
+    }
+}
+
 fn activity_task_row(task_index: usize, row: &TaskTreeRow) -> ActivityTaskRow {
-    let kind = if row.task.kind == TASK_KIND_ASSIGNMENT {
-        ActivityTaskKind::Thread
-    } else if row.task.kind == TASK_KIND_SUBAGENT {
-        ActivityTaskKind::Agent
-    } else if row.task.kind == TASK_KIND_MONITOR {
-        ActivityTaskKind::Monitor
-    } else {
-        ActivityTaskKind::Background
-    };
+    let kind = ActivityTaskKind::of(&row.task);
     ActivityTaskRow {
         task_index,
         depth: row.depth,
@@ -366,7 +429,7 @@ pub(crate) fn render_activity_rail(tree: &TaskTree, selected: Option<usize>) -> 
                     "  "
                 });
                 out.push_str(&"  ".repeat(row.depth));
-                out.push_str(row.status.icon(row.kind));
+                out.push_str(row.status.icon(row.kind, 0));
                 out.push(' ');
                 out.push_str(&row.name);
                 out.push_str(" — ");
@@ -697,6 +760,16 @@ mod tests {
         task
     }
 
+    impl TaskTreeRow {
+        fn input_request_for_test(&mut self) {
+            self.task.input_request = Some(everruns_core::TaskInputRequest {
+                id: "q".into(),
+                prompt: "Continue?".into(),
+                expected: None,
+            });
+        }
+    }
+
     fn tree(tasks: Vec<SessionTask>) -> TaskTree {
         TaskTree {
             rows: tasks
@@ -712,6 +785,49 @@ mod tests {
                 .collect(),
             errors: Vec::new(),
         }
+    }
+
+    #[test]
+    fn status_tasks_report_live_work_under_its_ancestors() {
+        let mut tree = tree(vec![
+            task("lead", SessionTaskState::Succeeded, "Lead"),
+            task("worker", SessionTaskState::Running, "Worker"),
+            task("old", SessionTaskState::Failed, "Old"),
+            task("ask", SessionTaskState::AwaitingInput, "Ask"),
+        ]);
+        tree.rows[1].parent = Some(0);
+        tree.rows[1].depth = 1;
+        tree.rows[3].input_request_for_test();
+        let reports = tuika::term::program_status::task_reports(None, &tree.status_tasks());
+        let ids: Vec<_> = reports
+            .iter()
+            .map(|report| report.record_id().unwrap().to_string())
+            .collect();
+        // The finished parent stays to hold its running child; the finished
+        // root with nothing live leaves the tree.
+        assert_eq!(ids, ["lead", "lead/worker", "ask"]);
+        assert_eq!(reports[1].record_title(), Some("Worker"));
+        assert_eq!(
+            reports[2].state(),
+            tuika::term::program_status::State::Blocked
+        );
+        assert_eq!(
+            reports[2].block_kind(),
+            Some(tuika::term::program_status::BlockKind::Question)
+        );
+    }
+
+    #[test]
+    fn badges_follow_the_osc_7501_states() {
+        use ActivityStatus::*;
+        let kind = ActivityTaskKind::Background;
+        assert_eq!(Running.badge(kind), BadgeState::Working);
+        assert_eq!(AwaitingInput.badge(kind), BadgeState::Blocked);
+        assert_eq!(Succeeded.badge(kind), BadgeState::Done);
+        assert_eq!(Failed.badge(kind), BadgeState::Error);
+        assert_eq!(Canceled.badge(kind), BadgeState::Idle);
+        assert_eq!(Running.badge(ActivityTaskKind::Monitor), BadgeState::Idle);
+        assert_eq!(Failed.icon(kind, 3), "×");
     }
 
     #[test]
@@ -806,11 +922,11 @@ mod tests {
 
         let rendered = render_activity_rail(&tree, Some(0));
         assert!(rendered.contains("AGENTS 2"));
-        assert!(rendered.contains("> ● Flight Lead — running"));
+        assert!(rendered.contains("> ⠋ Flight Lead — running"));
         assert!(rendered.contains("✓ Orbit Clock — done"));
         assert!(rendered.contains("BACKGROUND 2"));
-        assert!(rendered.contains("● cargo test — running"));
-        assert!(rendered.contains("◷ CI monitor — waiting"));
+        assert!(rendered.contains("⠋ cargo test — running"));
+        assert!(rendered.contains("· CI monitor — waiting"));
     }
 
     #[test]
@@ -973,9 +1089,9 @@ mod tests {
         assert_eq!((rail.threads.total, rail.threads.active), (2, 2));
         let rendered = render_activity_rail(&tree, None);
         assert!(rendered.contains("THREADS 2"), "{rendered}");
-        assert!(rendered.contains("? Docs pass — needs you"), "{rendered}");
+        assert!(rendered.contains("! Docs pass — needs you"), "{rendered}");
         assert!(
-            rendered.contains("● Parser fuzzing — working · 1/2 steps"),
+            rendered.contains("⠋ Parser fuzzing — working · 1/2 steps"),
             "{rendered}"
         );
         assert!(!rendered.contains("Parser tests"), "{rendered}");

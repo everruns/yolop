@@ -242,7 +242,7 @@ impl App {
         )];
         let session = self.session.clone();
         let mut draft = self
-            .pending_pastes
+            .attached_pastes()
             .iter()
             .map(|(label, text)| Row {
                 label: format!(

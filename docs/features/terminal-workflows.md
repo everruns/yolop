@@ -125,11 +125,13 @@ display modes and return to the conversation instead of offering failure recover
 Resolved foreground questions and approvals clear their
 waiting items automatically.
 
-Desktop alerts start **Off**. In the inbox, **n** cycles Off, OSC 9 and OSC 777
-for this process. They require terminal and OS support and notify only for a
-new event after the terminal reports that focus is elsewhere. Unknown focus
-suppresses alerts. Notifications contain a generic message, never prompts,
-commands or results. The visible inbox remains available on every terminal.
+Desktop alerts start **Off**. In the inbox, **n** cycles Off, Auto, OSC 9,
+OSC 777 and OSC 99 for this process. Auto picks the escape your terminal
+understands (none inside tmux or Screen, which do not forward them). Alerts
+require terminal and OS support and notify only for a new event after the
+terminal reports that focus is elsewhere, at most one every two seconds.
+Unknown focus suppresses alerts. Notifications say what happened, such as
+"Turn completed", never prompts, commands or results. The visible inbox remains available on every terminal.
 
 `/permissions` explains the effective sandbox, network policy and write roots.
 Select a session grant and press **Delete** to revoke it for future requests.

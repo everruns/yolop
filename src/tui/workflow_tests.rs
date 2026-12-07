@@ -358,7 +358,7 @@ async fn workflow_changes_refresh_attach_diff_and_preserve_composer_focus() {
         "Ctrl+X P focus"
     );
     assert!(test.app.input_text().starts_with("Review this"));
-    assert!(test.app.pending_pastes[0].1.contains("+after"));
+    assert!(test.app.attached_pastes()[0].1.contains("+after"));
     test.app.set_input_text(String::new());
     for ch in "Explain the token validation change".chars() {
         test.app.handle_key(key(KeyCode::Char(ch))).await;
@@ -467,9 +467,9 @@ async fn workflow_attachment_tray_reads_ranges_removes_payload_and_previews_imag
             .detail
             .contains("two\nthree")
     );
-    assert!(!test.app.pending_pastes[0].1.contains("one\n"));
+    assert!(!test.app.attached_pastes()[0].1.contains("one\n"));
     test.app.handle_key(key(KeyCode::Delete)).await;
-    assert!(test.app.pending_pastes.is_empty());
+    assert!(test.app.attached_pastes().is_empty());
     assert_eq!(test.app.input_text().trim(), "Explain");
     let mut image = Vec::new();
     image::DynamicImage::new_rgba8(1, 1)
@@ -506,7 +506,7 @@ async fn workflow_palette_collects_arguments_without_overwriting_a_draft() {
     test.app.pump_ui_commands_for_test().await;
     settle(&mut test.app).await;
     assert!(test.app.input_text().starts_with("Explain this change"));
-    assert!(test.app.pending_pastes[0].1.ends_with("two"));
+    assert!(test.app.attached_pastes()[0].1.ends_with("two"));
     assert!(!test.app.input_text().contains("/attach"));
 }
 
@@ -731,7 +731,7 @@ async fn file_picker_finds_across_directories_previews_ranges_and_attaches_the_a
     assert!(test.app.input_text().starts_with("Review "));
     assert!(
         test.app
-            .pending_pastes
+            .attached_pastes()
             .iter()
             .any(|(_, text)| text.contains("two\nthree"))
     );
@@ -795,8 +795,8 @@ async fn workbench_commands_render_meaningful_empty_states_and_context_from_the_
     test.app.start_turn("Inspect workspace instructions".into());
     test.app.pump_turn_until_idle_for_test().await;
     test.app
-        .pending_pastes
-        .push(("[Draft evidence #1]".into(), "Unsent evidence".into()));
+        .composer
+        .insert_chip("[Draft evidence #1]", "Unsent evidence");
     test.app.dispatch_command_for_test("context").await;
     settle(&mut test.app).await;
     let view = test.app.workflow_presentation().unwrap();
@@ -909,20 +909,16 @@ async fn workflow_approval_shows_scope_and_never_treats_modified_keys_or_paste_a
 #[tokio::test]
 async fn workflow_draft_round_trip_preserves_payloads_and_empty_drafts_clear_saved_state() {
     let mut test = app_with_llmsim().await;
+    test.app.set_input_text("draft ".into());
     test.app
-        .set_input_text("draft [Pasted Content 1500 chars]".into());
-    test.app.pending_pastes = vec![(
-        "[Pasted Content 1500 chars]".into(),
-        "retained payload".into(),
-    )];
+        .composer
+        .insert_chip("[Pasted 1,500 chars]", "retained payload");
     test.app.save_draft().unwrap();
     test.app.reset_input();
-    test.app.pending_pastes.clear();
     test.app.restore_draft();
-    assert!(test.app.input_text().contains("draft"));
-    assert_eq!(test.app.pending_pastes[0].1, "retained payload");
+    assert_eq!(test.app.input_text(), "draft [Pasted 1,500 chars]");
+    assert_eq!(test.app.attached_pastes()[0].1, "retained payload");
     test.app.reset_input();
-    test.app.pending_pastes.clear();
     test.app.save_draft().unwrap();
     test.app.restore_draft();
     assert!(test.app.input_text().is_empty());
@@ -1808,7 +1804,7 @@ async fn workbench_side_question_retry_copy_and_attach_preserve_the_main_draft()
     assert!(test.app.input_text().starts_with("Keep the draft"));
     assert!(
         test.app
-            .pending_pastes
+            .attached_pastes()
             .iter()
             .any(|(_, text)| text.contains("Question: What is known?"))
     );

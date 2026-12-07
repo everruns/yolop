@@ -9,8 +9,8 @@
 //! [`tuika::paint`]:
 //!
 //! - **separators** are [`tuika::components::Rule`]s (blue message rule, gold status rule);
-//! - **the composer** is a [`tuika::components::TextInput`] over full-screen's own model of
-//!   record ([`App::composer`], a tuika `TextInputState` that handles its own
+//! - **the composer** is a [`tuika::components::TextArea`] over full-screen's own model of
+//!   record ([`App::composer`], a tuika `TextAreaState` that handles its own
 //!   key events) — no ratatui-textarea widget;
 //! - **the preview row** (reverse-search / suggestions / streaming preview) and
 //!   **the status** are [`tuika::components::Text`] views built from the same pure line
@@ -25,7 +25,7 @@
 use tuika::term::terminal::Frame;
 use tuika::ui::{Color, Line, Modifier, Position, Rect, Span, Style};
 
-use tuika::components::{Rule, Scroll, Text, TextInput, TextInputState};
+use tuika::components::{Rule, Scroll, Text, TextArea, TextAreaState};
 use tuika::probe::RectProbe;
 use tuika::term::clipboard;
 use tuika::term::hyperlink::{self, BufferLink};
@@ -212,7 +212,7 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     let transcript_probe = RectProbe::new();
     let input_probe = RectProbe::new();
 
-    // The composer is a real tuika TextInput reading full-screen's own composer
+    // The composer is a real tuika TextArea reading full-screen's own composer
     // model of record (`app.composer`) — no per-frame mirror from a
     // ratatui-textarea. `App` routes editing keys straight into it.
     let main = view! {
@@ -230,6 +230,8 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     // styled lines' own colors show through.
     let theme = yolop_theme();
     tuika::paint(f.buffer_mut(), main_area, &theme, main.as_ref(), &[]);
+    // The tree borrows the composer; release it before the app is updated.
+    drop(main);
     app.set_status_hit_regions(
         Rect {
             y: main_area.bottom().saturating_sub(status_rows),
@@ -334,8 +336,10 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     super::workflow_render::draw(f, area, app);
     if app.setup.is_none() && !app.background_panel_focused && !app.workflow.focused {
         let input_rect = input_probe.rect();
-        if input_rect.width > 0 && input_rect.height > 0 {
-            let (x, y) = app.composer.cursor_screen(input_rect);
+        if input_rect.width > 0
+            && input_rect.height > 0
+            && let Some((x, y)) = app.composer.cursor_screen()
+        {
             f.set_cursor_position((x, y));
         }
     }
@@ -386,9 +390,9 @@ fn status_rule() -> Element {
     element(Rule::new().style(Style::default().fg(ACCENT_GOLD)))
 }
 
-/// The composer row: the blue `> ` prompt then the [`TextInput`], the latter
+/// The composer row: the blue `> ` prompt then the [`TextArea`], the latter
 /// probed so the host can place the terminal cursor in it.
-fn composer_row(composer: &TextInputState, probe: &RectProbe) -> Element {
+fn composer_row<'a>(composer: &'a TextAreaState, probe: &RectProbe) -> tuika::ScopedElement<'a> {
     let prompt = Line::from(Span::styled(
         "> ",
         Style::default()
@@ -398,7 +402,7 @@ fn composer_row(composer: &TextInputState, probe: &RectProbe) -> Element {
     view! {
         row {
             fixed(2) { node(Text::new(vec![prompt])) }
-            grow(1) { node(probe.wrap(element(TextInput::new(composer)))) }
+            grow(1) { node(probe.wrap(element(TextArea::new(composer)))) }
         }
     }
 }

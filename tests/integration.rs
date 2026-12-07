@@ -4801,7 +4801,9 @@ fn tui_attention_alerts_are_opt_in_generic_focus_aware_and_restore_reporting() {
     assert!(!tui.output_text().contains("\x1b[?1004h"));
     tui.write_input(b"/attention\r");
     assert!(tui.wait_for_output("Needs attention", Duration::from_secs(5)));
-    tui.write_input(b"n");
+    // The cycle is Off, Auto, OSC 9, OSC 777, OSC 99. Auto depends on the
+    // terminal, so step past it to OSC 9.
+    tui.write_input(b"nn");
     assert!(tui.wait_for_output("\x1b[?1004h", Duration::from_secs(5)));
     tui.write_input(b"\x1b");
     let screen = tui.wait_for_screen(Duration::from_secs(5), |lines| {
@@ -4823,16 +4825,17 @@ fn tui_attention_alerts_are_opt_in_generic_focus_aware_and_restore_reporting() {
         .split("\x1b\\")
         .next()
         .unwrap();
-    assert!(notification.contains("Work needs attention"));
+    // yolop's own fixed wording, never the prompt.
+    assert!(notification.contains("Turn completed"), "{notification}");
     assert!(!notification.contains("private-attention-probe"));
     tui.write_input(b"\x1b[I/attention\r");
     let screen = tui.wait_for_screen(Duration::from_secs(5), |lines| {
         lines.iter().any(|line| line.contains("Needs attention"))
     });
     assert!(screen.iter().any(|line| line.contains("Needs attention")));
-    tui.write_input(b"nn");
+    tui.write_input(b"nnn");
     assert!(tui.wait_for_output("\x1b[?1004l", Duration::from_secs(5)));
-    tui.write_input(b"n");
+    tui.write_input(b"nn");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while tui.output_text().matches("\x1b[?1004h").count() < 2
         && std::time::Instant::now() < deadline
