@@ -18,7 +18,10 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub struct YolopHosting {
-    pub mcp_readiness: Option<Arc<super::mcp_compat::McpCompat>>,
+    /// `--mcp-readiness-ms`: upstream bounds cold MCP discovery
+    /// (`HostServices::mcp_readiness_budget`); yolop only reports readiness
+    /// when it is on.
+    pub mcp_readiness: bool,
     pub native: SqliteHosting,
     pub build: AgentBuild,
     pub root: SessionId,
@@ -152,15 +155,11 @@ impl SessionHosting for YolopHosting {
         environment: &everruns::Environment,
         backends: HostBackends,
     ) -> Result<HostBackends> {
-        let backends = self.enrich(
+        Ok(self.enrich(
             self.native
                 .prepare_activation(engine, session, environment, backends)
                 .await?,
-        );
-        Ok(match &self.mcp_readiness {
-            Some(readiness) => readiness.decorate(backends),
-            None => backends,
-        })
+        ))
     }
     async fn import_legacy(&self, session: SessionId, image: LegacySessionImage) -> Result<bool> {
         self.native.import_legacy(session, image).await

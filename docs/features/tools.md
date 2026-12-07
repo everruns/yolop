@@ -63,7 +63,7 @@ cost rollups. See [Parallel sub-agents](subagents/subagents.md).
 
 ## Session coordination
 
-A coordinator profile (`ref = "coordination"`) starts threads with
+A coordinator (`--coordinator`, or a profile with `ref = "threads"` and `ref = "coordinator"`) starts threads with
 `start_thread`, each running as its own Yolop process, and follows their
 checklists, decisions and results. `yolop sessions send` messages any session.
 Presence and delivery are local and restart-safe. See

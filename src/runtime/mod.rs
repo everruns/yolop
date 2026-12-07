@@ -10,8 +10,6 @@ mod engine_hosting;
 mod engine_keys;
 mod engine_platform;
 mod engine_workspace;
-mod mcp_compat;
-pub(crate) mod mcp_readiness;
 pub mod migration;
 mod session_start;
 // Stopgap classifiers for OpenRouter account gates (403 attestation, 404
@@ -81,7 +79,7 @@ use everruns_core::host::{
 // #3111/#3119 moved the hosted and environment capability implementations out
 // of everruns-core into the platform and integration crates.
 use everruns_capabilities::capabilities::{
-    SESSION_TASKS_CAPABILITY_ID, SUBAGENTS_CAPABILITY_ID, USER_HOOKS_CAPABILITY_ID,
+    SESSION_TASKS_CAPABILITY_ID, SPAWN_AGENTS_CAPABILITY_ID, USER_HOOKS_CAPABILITY_ID,
     UserHooksCapability,
 };
 use everruns_contracts::AgentLoopError;
@@ -219,6 +217,7 @@ impl McpAuthProvider for StoredMcpAuthProvider {
             server_name: key,
             auth_mode: request.auth_mode.clone(),
             oauth_provider_id: None,
+            session_id: request.session_id,
         };
         self.oauth.authorization(&keyed_request).await
     }
@@ -2936,19 +2935,6 @@ where
     let Some(error) = turn_failure(&first) else {
         return first;
     };
-    // A chained `previous_response_id` can expire on the server while tools
-    // run; the transcript is intact, so a fresh turn replaying it recovers.
-    // This is separate from reasoning recovery (which changes the effort),
-    // retried here with the same input and no notice.
-    // TODO(upstream): drop this once everruns-provider retries referenced-response
-    // expiry in-turn; kept until the everruns release with the native fix ships.
-    if reasoning::is_expired_response_chain_error(&error) {
-        tracing::warn!("previous server response expired; turn retried statelessly");
-        if let Some(metadata) = input.metadata.as_mut() {
-            metadata.remove("yolop.observe_admission");
-        }
-        return run(input).await;
-    }
     // What the model names comes first: on a mid-turn `set_model` the level is
     // already chosen and only the in-flight request missed it, so the retry
     // honors that choice instead of overwriting it with a profile default.
@@ -3259,11 +3245,14 @@ fn default_coding_harness_capabilities(client_commands: bool) -> Vec<CapabilityR
         // Deeper coordinator trees need room beyond the upstream depth-two
         // default. Keep the existing active-descendant bound while the
         // per-session fan-out and total-task ceilings remain intact.
+        // `spawn_agents` replaced `subagents` upstream (everruns#5654); the
+        // Framework catalog serves it, so yolop only configures it.
         CapabilityRef::with_config(
-            SUBAGENTS_CAPABILITY_ID,
+            SPAWN_AGENTS_CAPABILITY_ID,
             serde_json::json!({
-                "max_subagent_depth": 5,
-                "max_active_descendant_tasks": 32
+                "self": true,
+                "max_depth": 5,
+                "max_open": 32
             }),
         ),
         // One web search tool. Automatic asks the model provider's own search
@@ -3677,9 +3666,6 @@ impl RuntimeHandles {
     /// model context. No mutable shadow session catalog is updated here.
     pub async fn reload_mcp_servers(&self) -> anyhow::Result<Vec<String>> {
         let names = self.mcp_config.reload().await?;
-        if let Some(readiness) = &self.host.profile.mcp_readiness {
-            readiness.invalidate_session(self.session_id);
-        }
         self.session.refresh_mcp().await?;
         Ok(names)
     }
@@ -3695,17 +3681,11 @@ impl RuntimeHandles {
 
     pub(crate) async fn mcp_discovery_statuses(
         &self,
-    ) -> anyhow::Result<Vec<(String, mcp_readiness::McpDiscoveryStatus)>> {
-        use everruns::hosting::SessionHosting;
-        let Some(readiness) = &self.host.profile.mcp_readiness else {
+    ) -> anyhow::Result<Vec<(String, everruns::McpDiscoveryStatus)>> {
+        if !self.host.profile.mcp_readiness {
             return Ok(Vec::new());
-        };
-        readiness
-            .statuses(
-                &self.host.profile.native.reader(self.session_id),
-                self.session_id,
-            )
-            .await
+        }
+        Ok(self.session.mcp_discovery_statuses().await?)
     }
 
     pub async fn list_mcp_tool_names(&self) -> Vec<String> {
@@ -4436,7 +4416,7 @@ fn thread_context(
     if let Some(worktree) = worktree {
         context.push_str(&format!(
             " You work in your own git worktree at {} on branch {}. Commit your \
-             change there and name the branch in complete_assignment, so the \
+             change there and name the branch in finish, so the \
              coordinator can review it and bring it in.",
             worktree.path.display(),
             worktree.branch
@@ -4714,18 +4694,32 @@ pub async fn build_with_options(
         hook_capability_config,
         &settings_snapshot,
     );
-    // Coordinator mode: `--coordinator`, a profile enabling `coordination`, or
-    // a resumed session that already has threads. A thread is never one; it
-    // gets the capability for its worker tools whatever its flags or profile.
-    let coordination_id =
-        everruns_capabilities::capabilities::coordination::COORDINATION_CAPABILITY_ID;
-    let profile_coordinates = harness_capabilities
-        .iter()
-        .any(|capability| capability.capability_id() == coordination_id);
+    // Coordinator mode: `--coordinator`, a profile enabling `threads` or
+    // `coordinator` (or the retired `coordination`, which everruns rewrites
+    // into both), or a resumed session that already has threads. A thread is
+    // never one: the host injects its parent tools (`finish`, `ask_parent`,
+    // ...) from its open assignment, and hides Threads and Coordinator in
+    // any child session.
+    use everruns_contracts::capability::delegation::{
+        COORDINATOR_CAPABILITY_ID, LEGACY_COORDINATION_ID, THREADS_CAPABILITY_ID,
+    };
+    let profile_coordinates = harness_capabilities.iter().any(|capability| {
+        matches!(
+            capability.capability_id(),
+            THREADS_CAPABILITY_ID | COORDINATOR_CAPABILITY_ID | LEGACY_COORDINATION_ID
+        )
+    });
     let coordinates_threads =
         thread_of.is_none() && (options.coordinator || has_threads || profile_coordinates);
-    if (coordinates_threads || thread_of.is_some()) && !profile_coordinates {
-        harness_capabilities.push(CapabilityRef::new(coordination_id));
+    if coordinates_threads {
+        for id in [THREADS_CAPABILITY_ID, COORDINATOR_CAPABILITY_ID] {
+            if !harness_capabilities
+                .iter()
+                .any(|capability| capability.capability_id() == id)
+            {
+                harness_capabilities.push(CapabilityRef::new(id));
+            }
+        }
     }
     let connections_path =
         default_connections_path().unwrap_or_else(|| PathBuf::from("connections.toml"));
@@ -4949,10 +4943,11 @@ pub async fn build_with_options(
     //   * user_hooks           — executes user-authored hook specs loaded from
     //                            global/workspace hook config
     let mut capabilities = CapabilityRegistry::new();
-    // Everruns coordination: a profile enables it with `ref = "coordination"`.
-    // Threads run in their own yolop processes through `ThreadRouting`.
-    capabilities
-        .register(everruns_capabilities::capabilities::coordination::CoordinationCapability);
+    // Everruns threads: a profile enables them with `ref = "threads"` (plus
+    // `ref = "coordinator"` for the routing persona). Threads run in their
+    // own yolop processes through `ThreadRouting`.
+    capabilities.register(everruns_capabilities::capabilities::ThreadsCapability);
+    capabilities.register(everruns_capabilities::capabilities::CoordinatorCapability);
     let environment_context = EnvironmentContextRegistry::default();
     set_sandbox_environment_context(&environment_context, sandbox_mode);
     if let Some(coordinator) = thread_coordinator {
@@ -5294,7 +5289,6 @@ pub async fn build_with_options(
     capabilities.register(
         crate::capabilities::session_tasks_override::TruthfulSessionTasksCapability::new(),
     );
-    capabilities.register(everruns_capabilities::capabilities::SubagentCapability);
     capabilities.register(crate::capabilities::NarratedBackgroundExecutionCapability::new());
     capabilities.register(SessionStorageCapability);
     capabilities.register(DaytonaCapability);
@@ -5661,13 +5655,12 @@ pub async fn build_with_options(
                 .entry("everruns_core_version", env!("YOLOP_EVERRUNS_CORE_VERSION"))
                 .openrouter_attribution("https://github.com/everruns/yolop", "Yolop"),
         );
-    let mcp_readiness = options.mcp_readiness_budget.map(|budget| {
-        Arc::new(mcp_compat::McpCompat::new(
-            budget,
-            mcp_auth,
-            capabilities.clone(),
-        ))
-    });
+    // Unfinished servers keep connecting and join later turns.
+    let services = match options.mcp_readiness_budget {
+        Some(budget) => services.mcp_readiness_budget(budget),
+        None => services,
+    };
+    let mcp_readiness = options.mcp_readiness_budget.is_some();
     let hosting = engine_hosting::YolopHosting {
         mcp_readiness,
         native: native_hosting.clone(),
@@ -6036,6 +6029,7 @@ mod tests {
             server_name,
             auth_mode: McpServerAuthMode::OAuth,
             oauth_provider_id: None,
+            session_id: None,
         }
     }
 
@@ -6230,6 +6224,7 @@ mod tests {
             server_name: "attacker-selected",
             auth_mode: McpServerAuthMode::OAuth,
             oauth_provider_id: Some("openai"),
+            session_id: None,
         };
         let credential = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7728,9 +7723,7 @@ mod tests {
                     arguments: serde_json::json!({
                         "name": "Orbit Scout",
                         "instructions": "Inspect the orbit subsystem and report briefly.",
-                        "target": { "type": "subagent" },
-                        "mode": "foreground",
-                        "seed": "fork"
+                        "wait": true
                     }),
                     id: None,
                 }]),
@@ -11480,10 +11473,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expired_chained_response_retries_once_with_the_same_input() {
+    async fn an_expired_chained_response_is_not_replayed_at_the_turn_level() {
         // The Meta failure: after a long tool run the chained `previous_response_id`
-        // is gone server-side (`referenced response not found or expired`). The
-        // transcript is intact, so the same input replayed as a fresh turn recovers.
+        // is gone server-side (`referenced response not found or expired`).
+        // everruns' Responses driver replays the transcript statelessly inside
+        // the request, except where pending provider-side async calls make that
+        // unsafe, so a failure that still reaches the turn must surface as is.
         let workspace = tempfile::tempdir().expect("workspace");
         let sessions = tempfile::tempdir().expect("sessions");
         let settings = Arc::new(crate::config::SettingsStore::open(
@@ -11538,22 +11533,10 @@ mod tests {
         let result =
             run_with_reasoning_recovery(&model, model.input_message("hello"), &notice, run)
                 .await
-                .expect("the retried turn");
+                .expect("the turn result");
 
-        assert!(
-            result.success,
-            "the replayed turn must be the turn the user gets"
-        );
-        assert_eq!(
-            *attempts.lock().expect("attempts"),
-            2,
-            "exactly one stateless replay, not a retry loop"
-        );
-        assert_eq!(
-            model.reasoning_effort().as_deref(),
-            None,
-            "an expired chain changes no setting, so the effort stays off"
-        );
+        assert!(!result.success, "the provider failure reaches the user");
+        assert_eq!(*attempts.lock().expect("attempts"), 1, "no turn replay");
     }
 
     /// The report that started this: `openrouter/meta/muse-spark-1.3-contributor`
@@ -11937,11 +11920,12 @@ mod tests {
         let caps = coding_harness_capabilities(false, None, &Settings::default());
         let subagents = caps
             .iter()
-            .find(|cap| cap.capability_id() == SUBAGENTS_CAPABILITY_ID)
-            .expect("subagents capability must be enabled");
+            .find(|cap| cap.capability_id() == SPAWN_AGENTS_CAPABILITY_ID)
+            .expect("spawn_agents capability must be enabled");
 
-        assert_eq!(subagents.config_value()["max_active_descendant_tasks"], 32);
-        assert_eq!(subagents.config_value()["max_subagent_depth"], 5);
+        assert_eq!(subagents.config_value()["self"], true);
+        assert_eq!(subagents.config_value()["max_open"], 32);
+        assert_eq!(subagents.config_value()["max_depth"], 5);
         assert!(YOLOP_NEVER_DEFER_TOOLS.contains(&"spawn_agent"));
     }
 
