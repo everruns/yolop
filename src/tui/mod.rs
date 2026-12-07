@@ -4442,6 +4442,9 @@ impl App {
         self.busy = false;
         self.busy_frame = 0;
         self.turn_activity = None;
+        // Progress belongs to the turn that wrote the todos; the next turn
+        // reports none until it updates the list.
+        self.todo_progress = None;
         self.turn_started_at = None;
         self.stream_preview = None;
         self.rx = None;
@@ -10376,6 +10379,11 @@ flowchart TD
             Some("Running · cargo test")
         );
         app.sync_terminal_reports();
+        app.finish_busy();
+        assert_eq!(
+            app.todo_progress, None,
+            "a finished turn drops its progress"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
