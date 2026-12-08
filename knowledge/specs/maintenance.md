@@ -246,7 +246,6 @@ Published upstream support is not by itself a reason to delete host policy:
   per call and returns every raw validator error, including argument-derived
   paths and values. It does not preserve the host privacy and resource bounds.
   Retain the pre-execution guard until those contracts are available upstream.
-  `tool_reveal` supplies host how-to prompt gating using upstream disclosure.
 
 Further worktree, config and MCP simplification must preserve the host's trust,
 path, scoped-configuration and approval contracts. Compare those contracts with
