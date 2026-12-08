@@ -1,5 +1,14 @@
 # Knowledge Log
 
+## 2026-12-08, Sessions saved before the SQLite authority are not imported
+
+- [Engine execution](specs/engine-execution.md): the saved-session cutover
+  (JSONL source reader, compaction-attempt import, `sessions migration-check`)
+  is removed. A JSONL-only session refuses to open and is skipped by search,
+  history and ACP. [Session coordination](specs/session-coordination.md) no
+  longer imports the `everruns-local` database, and
+  [checkpointing](specs/checkpointing.md) drops the import-only files.
+
 ## 2026-12-07, Adopting tuika 0.15
 
 - [Tuika](specs/tuika.md): yolop may track tuika's `main` between releases on

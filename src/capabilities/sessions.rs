@@ -30,7 +30,7 @@ const SESSIONS_CONTROL_RESOURCE: &str = "sessions";
 pub(crate) const SESSIONS_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: SESSIONS_CONTROL_RESOURCE,
     cli_subcommand: SESSIONS_COMMAND,
-    read_only_operations: &["search", "list", "live", "migration_check"],
+    read_only_operations: &["search", "list", "live"],
     summary: "search local Yolop sessions and message one",
 };
 const DEFAULT_LIMIT: usize = 10;
@@ -45,6 +45,7 @@ pub(crate) struct SessionsCapability {
     /// `None` when sent from a shell rather than from inside a session.
     sender: Option<SessionId>,
     store: CoordinationStore,
+    read: RecordReader,
 }
 
 impl SessionsCapability {
@@ -58,6 +59,7 @@ impl SessionsCapability {
             current_session_id,
             sender: Some(current_session_id),
             store,
+            read: visit_saved_records,
         }
     }
 
@@ -68,7 +70,16 @@ impl SessionsCapability {
             current_session_id: SessionId::new(),
             sender: None,
             store,
+            read: visit_saved_records,
         }
+    }
+
+    /// Read sessions through `read` instead of the SQLite authority, so tests
+    /// can seed sessions as JSONL fixtures.
+    #[cfg(test)]
+    fn with_record_reader(mut self, read: RecordReader) -> Self {
+        self.read = read;
+        self
     }
 
     fn send(&self, session: &str, message: &str) -> ToolExecutionResult {
@@ -146,9 +157,6 @@ pub(crate) enum SessionsAction {
         limit: Option<u64>,
     },
     Live,
-    MigrationCheck {
-        session: String,
-    },
     Send {
         session: String,
         message: String,
@@ -181,28 +189,6 @@ impl ControlCapability for SessionsCapability {
                 };
             }
             SessionsAction::Send { session, message } => return self.send(&session, &message),
-            SessionsAction::MigrationCheck { session } => {
-                let target = match session.parse::<SessionId>() {
-                    Ok(target) => target,
-                    Err(_) => return ToolExecutionResult::tool_error("not a session id"),
-                };
-                let directory =
-                    crate::runtime::session_log::session_dir_path(&self.sessions_dir, target);
-                return match tokio::task::spawn_blocking(move || {
-                    crate::runtime::migration::LegacySessionSource::read(&directory, target)
-                        .map(|source| source.summary())
-                })
-                .await
-                {
-                    Ok(Ok(summary)) => ToolExecutionResult::success(summary),
-                    Ok(Err(error)) => ToolExecutionResult::tool_error(format!(
-                        "migration source check failed: {error:#}"
-                    )),
-                    Err(error) => ToolExecutionResult::tool_error(format!(
-                        "migration source check task failed: {error}"
-                    )),
-                };
-            }
         };
         let arguments = json!({
             "query": query,
@@ -211,8 +197,9 @@ impl ControlCapability for SessionsCapability {
         });
         let sessions_dir = self.sessions_dir.clone();
         let current_session_id = self.current_session_id;
+        let read = self.read;
         match tokio::task::spawn_blocking(move || {
-            search_sessions(&sessions_dir, current_session_id, &arguments)
+            search_sessions_with(&sessions_dir, current_session_id, &arguments, read)
         })
         .await
         {
@@ -237,15 +224,6 @@ struct SessionsCommandLine {
 
 #[derive(clap::Subcommand)]
 enum SessionsCommand {
-    /// Check a saved session's history, branches and compaction before migration.
-    /// Requires the session to be closed. Does not transfer ownership.
-    #[command(
-        after_help = "Examples:\n  Check a closed session before migration:\n    yolop sessions migration-check session_0193..."
-    )]
-    MigrationCheck {
-        /// The saved session id.
-        session: String,
-    },
     /// Search user-visible messages and recorded failures in prior sessions.
     #[command(
         after_help = "Examples:\n  Find the session that hit a specific error:\n    yolop sessions search --query QUASAR-9182"
@@ -299,10 +277,6 @@ impl SessionsCommandLine {
         use clap::FromArgMatches;
         let cli = Self::from_arg_matches(matches)?;
         match cli.command {
-            SessionsCommand::MigrationCheck { session } => Ok(json!({
-                "operation":"migration_check",
-                "session":session,
-            })),
             SessionsCommand::Search {
                 query,
                 positional_query,
@@ -388,10 +362,36 @@ struct SessionMatch {
     recap: Option<String>,
 }
 
+/// Reads one saved session's events as JSON values; `None` when the session
+/// has no SQLite authority (new, or saved before it).
+type RecordReader = fn(&Path, SessionId, &mut dyn FnMut(Value)) -> anyhow::Result<Option<PathBuf>>;
+
+fn visit_saved_records(
+    directory: &Path,
+    session: SessionId,
+    visit: &mut dyn FnMut(Value),
+) -> anyhow::Result<Option<PathBuf>> {
+    crate::runtime::saved_sessions::visit_records(directory, session, visit)
+}
+
 pub(crate) fn search_sessions(
     sessions_dir: &Path,
     current_session_id: SessionId,
     arguments: &Value,
+) -> Result<Value, String> {
+    search_sessions_with(
+        sessions_dir,
+        current_session_id,
+        arguments,
+        visit_saved_records,
+    )
+}
+
+fn search_sessions_with(
+    sessions_dir: &Path,
+    current_session_id: SessionId,
+    arguments: &Value,
+    read: RecordReader,
 ) -> Result<Value, String> {
     let query = arguments
         .get("query")
@@ -504,6 +504,7 @@ pub(crate) fn search_sessions(
             } else {
                 query_lower.as_deref()
             },
+            read,
         )?;
         if !scan.valid {
             ignored_session_shells += 1;
@@ -610,6 +611,7 @@ fn scan_session(
     directory: &Path,
     session: SessionId,
     query_lower: Option<&str>,
+    read: RecordReader,
 ) -> Result<(SessionScan, Option<PathBuf>), String> {
     let mut latest = None;
     let mut matched_message = None;
@@ -620,7 +622,7 @@ fn scan_session(
     let mut tool_names = BTreeSet::new();
     let mut failed_tool_names = BTreeSet::new();
     let mut has_discoverable_content = false;
-    let path = crate::runtime::saved_sessions::visit_records(directory, session, |event| {
+    let path = read(directory, session, &mut |event: Value| {
         event_count += 1;
         let event_type = event.get("type").and_then(Value::as_str);
         let data = event.get("data");
@@ -762,6 +764,53 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    /// Seeded `events.jsonl` fixture lines, standing in for an authority.
+    fn read_fixture(
+        directory: &Path,
+        _session: SessionId,
+        visit: &mut dyn FnMut(Value),
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let path = directory.join("events.jsonl");
+        match std::fs::read_to_string(&path) {
+            Ok(body) => {
+                body.lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .for_each(visit);
+                Ok(Some(path))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn search_fixtures(
+        root: &Path,
+        current: SessionId,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        search_sessions_with(root, current, arguments, read_fixture)
+    }
+
+    #[test]
+    fn production_search_skips_sessions_saved_before_the_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = SessionId::new();
+        write_session(
+            dir.path(),
+            &SessionId::new().to_string(),
+            &[message_event(
+                "input.message",
+                "user",
+                "legacy marker orbit-5521",
+                "2026-01-01T00:00:00Z",
+            )],
+        );
+        let found = search_sessions(dir.path(), current, &json!({"query":"orbit-5521"})).unwrap();
+        assert_eq!(found["count"], 0, "{found}");
+        let fixture = search_fixtures(dir.path(), current, &json!({"query":"orbit-5521"})).unwrap();
+        assert_eq!(fixture["count"], 1, "the fixture reader sees it: {fixture}");
+    }
+
     fn write_session(root: &Path, id: &str, lines: &[Value]) {
         let dir = root.join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -800,7 +849,7 @@ mod tests {
         );
 
         let result =
-            search_sessions(dir.path(), current, &json!({"query":"distinctive PHRASE"})).unwrap();
+            search_fixtures(dir.path(), current, &json!({"query":"distinctive PHRASE"})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["role"], "user");
         assert_eq!(result["sessions"][0]["timestamp"], "2026-01-01T00:00:00Z");
@@ -822,11 +871,11 @@ mod tests {
         );
 
         let quoted =
-            search_sessions(dir.path(), current, &json!({"query":"\"QUASAR-9182\""})).unwrap();
+            search_fixtures(dir.path(), current, &json!({"query":"\"QUASAR-9182\""})).unwrap();
         assert_eq!(quoted["count"], 1);
 
         let unmatched =
-            search_sessions(dir.path(), current, &json!({"query":"\"QUASAR-9182"})).unwrap();
+            search_fixtures(dir.path(), current, &json!({"query":"\"QUASAR-9182"})).unwrap();
         assert_eq!(unmatched["count"], 0);
     }
 
@@ -842,7 +891,7 @@ mod tests {
                     "reason":"verification remains", "continuations_used":5}
             })],
         );
-        let result = search_sessions(
+        let result = search_fixtures(
             dir.path(),
             SessionId::new(),
             &json!({"query":"budget_exhausted"}),
@@ -870,7 +919,7 @@ mod tests {
                 "data":{"action":"review_failed", "reason":"invalid completion review"}
             })],
         );
-        let result = search_sessions(
+        let result = search_fixtures(
             dir.path(),
             SessionId::new(),
             &json!({"query":"review_failed"}),
@@ -896,7 +945,7 @@ mod tests {
             })],
         );
 
-        let result = search_sessions(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
+        let result = search_fixtures(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["role"], "diagnostic");
         assert_eq!(result["sessions"][0]["failed"], true);
@@ -924,10 +973,10 @@ mod tests {
             )],
         );
 
-        let excluded = search_sessions(dir.path(), current, &json!({"query":"reference"})).unwrap();
+        let excluded = search_fixtures(dir.path(), current, &json!({"query":"reference"})).unwrap();
         assert_eq!(excluded["count"], 0);
 
-        let included = search_sessions(
+        let included = search_fixtures(
             dir.path(),
             current,
             &json!({"query":"reference", "include_current":true}),
@@ -956,7 +1005,7 @@ mod tests {
             ],
         );
 
-        let result = search_sessions(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
+        let result = search_fixtures(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["failed"], true);
         assert_eq!(result["sessions"][0]["failure_source"], "tool");
@@ -988,7 +1037,7 @@ mod tests {
             ],
         );
 
-        let result = search_sessions(dir.path(), current, &json!({})).unwrap();
+        let result = search_fixtures(dir.path(), current, &json!({})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["snippet"], "latest");
     }
@@ -1009,7 +1058,8 @@ mod tests {
                 )],
             );
         }
-        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store());
+        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store())
+            .with_record_reader(read_fixture);
         let response = ControlResponse::from_tool_result(
             capability
                 .execute_control(&json!({"operation": "search", "query": "needle", "limit": 2}))
@@ -1046,7 +1096,8 @@ mod tests {
             std::fs::write(session.join("events.jsonl"), body).unwrap();
         }
 
-        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store());
+        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store())
+            .with_record_reader(read_fixture);
         let response = ControlResponse::from_tool_result(
             capability
                 .execute_control(
@@ -1094,7 +1145,8 @@ mod tests {
             )],
         );
         let capability =
-            SessionsCapability::new(dir.path().to_path_buf(), SessionId::new(), memory_store());
+            SessionsCapability::new(dir.path().to_path_buf(), SessionId::new(), memory_store())
+                .with_record_reader(read_fixture);
         assert_eq!(capability.control_route().cli_subcommand, "sessions");
         let matches = capability
             .cli_command()
@@ -1176,44 +1228,6 @@ mod tests {
 
     fn memory_store() -> CoordinationStore {
         CoordinationStore::ephemeral().unwrap()
-    }
-
-    #[tokio::test]
-    async fn migration_check_uses_the_real_lease_and_reports_no_ownership_transfer() {
-        use crate::runtime::session_log::{JsonlEventEmitter, session_dir_path};
-        use everruns_core::{Event, EventContext, InputMessageData, RuntimeMessage};
-        let dir = tempfile::tempdir().unwrap();
-        let target = SessionId::new();
-        let session_dir = session_dir_path(dir.path(), target);
-        std::fs::create_dir(&session_dir).unwrap();
-        let log = session_dir.join("events.jsonl");
-        let mut event = Event::new(
-            target,
-            EventContext::default(),
-            InputMessageData::new(RuntimeMessage::user("private migration evidence")),
-        );
-        event.sequence = Some(1);
-        let bytes = format!("{}\n", serde_json::to_string(&event).unwrap());
-        std::fs::write(&log, &bytes).unwrap();
-        let capability = SessionsCapability::detached(dir.path().to_path_buf(), memory_store());
-        let matches = capability
-            .cli_command()
-            .try_get_matches_from(["sessions", "migration-check", &target.to_string()])
-            .unwrap();
-        let request = capability.control_request_from_cli(&matches).unwrap();
-        let response =
-            ControlResponse::from_tool_result(capability.execute_control(&request.action).await);
-        assert!(response.ok);
-        let value = response.value.unwrap();
-        assert_eq!(value["event_count"], 1);
-        assert_eq!(value["cutover_performed"], false);
-        assert_eq!(value["source_valid"], true);
-        assert!(!value.to_string().contains("private migration evidence"));
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), bytes);
-        let _running = JsonlEventEmitter::open(&log, 2).unwrap();
-        let busy =
-            ControlResponse::from_tool_result(capability.execute_control(&request.action).await);
-        assert!(!busy.ok, "preflight must refuse a running legacy session");
     }
 
     #[tokio::test]

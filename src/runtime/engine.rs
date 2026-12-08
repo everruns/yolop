@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_runtime_resume_continues_without_waiting_on_historical_inputs() {
+    async fn session_saved_before_the_authority_refuses_to_open() {
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let id = SessionId::new();
@@ -1459,71 +1459,36 @@ mod tests {
             everruns_core::InputMessageData::new(RuntimeMessage::user("saved legacy ask")),
         )
         .into_event(everruns_contracts::typed_id::EventId::new(), 1);
-        std::fs::write(
-            directory.join("events.jsonl"),
-            format!("{}\n", serde_json::to_string(&original).unwrap()),
-        )
-        .unwrap();
+        let journal = format!("{}\n", serde_json::to_string(&original).unwrap());
+        std::fs::write(directory.join("events.jsonl"), &journal).unwrap();
         let settings = Arc::new(SettingsStore::open(data.path().join("settings.toml")));
-        let built = build_with_options(
+        let error = match build_with_options(
             workspace.path().into(),
             ProviderChoice::Sim,
             Some(id),
             data.path().into(),
             settings,
-            BuildOptions {
-                llmsim_override: Some(everruns_llmsim::LlmSimConfig::fixed("reply")),
-                ..Default::default()
-            },
+            BuildOptions::default(),
         )
         .await
-        .unwrap();
-        let result = built
-            .handles
-            .run_checkpointed_turn(built.model.input_message("next"))
-            .await
-            .unwrap();
-        assert!(result.success);
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a JSONL-only session must not open"),
+        };
         assert!(
-            !built
-                .handles
-                .host
-                .has_owed_work(result.turn_id.parse().unwrap())
-                .await
-                .unwrap()
+            error.to_string().contains("older Yolop"),
+            "unexpected error: {error:#}"
         );
-        let history = built.handles.host.events().await.unwrap();
-        assert!(
-            history
-                .iter()
-                .any(|event| event.id == original.id && event.sequence == original.sequence)
-        );
-        let asks: Vec<_> = messages_from_events(&history)
-            .into_iter()
-            .filter(|message| message.role == everruns_core::RuntimeMessageRole::User)
-            .map(|message| message.text().unwrap_or_default().to_string())
-            .collect();
-        assert_eq!(asks, ["saved legacy ask", "next"]);
-        let undo = built
-            .handles
-            .checkpoints
-            .prepare_undo(RestoreMode::Conversation)
-            .unwrap();
-        built
-            .handles
-            .checkpoints
-            .confirm(&undo.token)
-            .await
-            .unwrap();
-        let history = built.handles.host.events().await.unwrap();
-        assert!(history.iter().any(|event| event.id == original.id));
+        // The old journal is left untouched and nothing is added beside it.
         assert_eq!(
-            messages_from_events(&history)
-                .iter()
-                .filter(|message| message.role == everruns_core::RuntimeMessageRole::User)
-                .count(),
-            1
+            std::fs::read_to_string(directory.join("events.jsonl")).unwrap(),
+            journal
         );
+        let entries: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["events.jsonl"]);
     }
 
     #[tokio::test]

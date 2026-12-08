@@ -1,7 +1,7 @@
 ---
 type: Architecture Specification
 title: Engine-owned execution
-description: Defines native Engine execution, retained-session import, and local authority ownership.
+description: Defines native Engine execution and local authority ownership.
 ---
 
 # Engine-owned execution
@@ -107,39 +107,14 @@ Only turnless canonical input events announce admissions to frontends. Internal
 inputs already attached to a turn, including completion-check continuations,
 remain part of that execution and must not enqueue another admission waiter.
 
-## Saved-session cutover
+## Sessions saved before the authority
 
-Yolop decodes its old format under the same exclusive session file lease used
-by execution. The [source reader](../../src/runtime/migration.rs) preserves event
-and message identities, sequence gaps, checkpoint branches, redo and compatible
-compaction replacements. Malformed, duplicate, out-of-order or unlinked foreign
-records refuse import. No tolerant replay or source repair can silently discard
-history during ownership transfer.
-
-Legacy budget diagnostics can appear after a checkpoint closes while retaining
-the completed turn identity. Import selects these diagnostics with their owning
-turn, including across rewind and redo branches. It never extends conversation
-ranges over unrelated events or repairs a partially retained conversation turn.
-
-Older subagent events can share the root JSONL and sequence allocator. Retained
-task links or successful subagent tool results establish their parentage. Import
-separates registered child histories. Every imported journal retains its exact
-source bytes in private `legacy-events.jsonl` before cutover. Child imports are
-retryable; the root moves after its children. Original compaction-attempt and
-workspace files remain local product metadata.
-
-Source-only legacy backend descriptors let the Framework read old tasks,
-schedules and storage during import. They are constructed only for a legacy
-source, never during fresh or native-session startup, and never execute a
-legacy turn. Coordination retains its separate product database. Native
-cutover records its boundary and ownership atomically. Repeating the same
-import replays that decision. Live legacy workers or conflicting state refuse
-cutover. Once imported, every new input uses the native authority.
-
-`yolop sessions migration-check <session-id>` is a read-only file preflight. It
-reports counts and a fingerprint without content or ownership transfer. Runtime
-import additionally reads retained task links, including interrupted children
-whose final tool result was never written.
+Yolop no longer imports sessions saved before the SQLite authority
+(`events.jsonl` with no `engine.sqlite`). Resuming one fails with a message
+naming the older format and leaves its files untouched; search, history and
+ACP listings skip it. Yolop is pre-1.0, so the import path (source reader,
+compaction-attempt import, coordination database import and
+`sessions migration-check`) was removed rather than carried.
 
 Conversation rewind uses authority-owned history selection and compaction
 lineage. Yolop owns Git snapshots, preview validation and the durable restore
