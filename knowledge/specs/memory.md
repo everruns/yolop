@@ -1,177 +1,69 @@
 ---
 type: Product Specification
-title: `memory`, global, durable user memory
-description: Defines the `memory`, global, durable user memory contract for Yolop.
+title: Durable memory on everruns agent_memory
+description: Defines how Yolop's durable memory runs on everruns agent_memory, its two stores, the one-time import and the approval gate.
 ---
 
-# `memory`, global, durable user memory
+# Durable memory on everruns `agent_memory`
 
 Status: implemented.
 
 ## Why
 
-Yolop needs to remember durable, cross-session facts about the user, "prefer
-terse answers", "my name is Mike", "always run `cargo fmt` before committing",
-so the model honors them without being reminded each session.
+Yolop needs durable facts that outlive a session, "prefer terse answers",
+"always run `cargo fmt` before committing", so the model honors them without
+being reminded. Yolop used to own this with its own `memory` capability and a
+structured `MEMORY.md`. Everruns now ships memory v2 (`agent_memory`): folders
+of typed entry files with `remember`, `recall`, `forget`, `resolve` and
+`accept`, and a memory card. Yolop prefers reuse over a parallel
+implementation, so it runs on the upstream capability and keeps only what is
+host-specific.
 
-The first cut lived inside the original personalization capability as a single
-flat `MEMORY.md` bullet list, injected **in full every turn** under a byte
-budget. That has two problems: the whole file competes for prompt space no
-matter how little of it is relevant, and a flat bullet list has no structure to
-search, timestamp, or address individual notes.
+## Stores
 
-`memory` is its own capability. It owns structured, durable memory and the
-tools to manage it. Hook self-configuration lives in the `hooks` capability
-(see [`hooks.md`](./hooks.md)). Requests addressed to yolop itself are framed
-by the `yolop` capability (see [`yolop.md`](./yolop.md)).
+Every session mounts two directories into its filesystem with
+`AgentBuilder::memory`:
 
-## What
+| Mount | Directory | Holds |
+|---|---|---|
+| `/memory/user` | `memory/` beside `settings.toml` (`~/.config/yolop/memory/` on Linux) | personal, cross-project memory |
+| `/memory/agent` | `<repository>/.yolop/memory/` | memory about this repository |
 
-`MEMORY.md` lives in the central config dir beside `settings.toml`
-(`~/.config/yolop/MEMORY.md` on Linux) and is never committed to a repo,
-distinct from `AGENTS.md`, which is per-project guidance.
+The repository store resolves through the main checkout for linked worktrees,
+so every session worktree of one repository shares it. Both directories are
+created owner-only. Other upstream stores (`org`, `team`, `parent`, named)
+are not mounted, so the capability skips them.
 
-It is **structured**: each memory is a `## ` section with
+The file format, tools, ranking and card are upstream's; see the everruns
+`agent_memory` capability. The card is a conversation context update, not
+system prompt text, so the cached prompt prefix does not change when memory
+does.
 
-- a **title**: a short description of the memory; doubles as the search key
-  and the disclosed label,
-- a generated **id** (`m-1a2b3c`) plus **created**/**updated** timestamps,
-  carried in an HTML comment, and
-- a **body**: the memory text itself.
+## One-time import
 
-```markdown
-## Prefer terse answers
-<!-- id: m-1a2b3c · created: 2026-06-13T03:54:00Z · updated: 2026-06-13T03:54:00Z -->
+The earlier files are imported on the first start after the upgrade:
+`MEMORY.md` into the user store and `<repository>/.yolop/memories.json` into the
+agent store. Each `## ` memory becomes one `note` entry whose subject is the
+old title and whose statement is the old body, dated by the old timestamps. A
+flat legacy file still imports as one "Imported notes" entry. Existing entry
+files are never overwritten, so a retried import is harmless. The old file is
+then renamed to `*.imported` and left for the user.
 
-The user prefers terse, factual answers without preamble.
-```
+## Approval
 
-The file is the durable store; an in-memory `Vec<Memory>`, kept newest-first by
-`updated`, is the source of truth at runtime. Writes are atomic (temp file +
-`fsync` + `rename`, `0o600` on Unix) so readers and crashes never see a
-half-written file. A legacy flat-bullet file is imported wholesale as a single
-"Imported notes" memory on first open, so an upgrade never loses notes.
-
-## Progressive disclosure
-
-Only memory **titles** are injected into the system prompt each turn (the most
-recent `disclosed_titles`, newest first), with the id and date. Bodies are
-**not** injected. The block tells the model how many memories exist in total and
-to use `recall` to read full text or find the rest. This keeps prompt cost flat
-no matter how much the user has stored, the opposite of injecting the whole
-file.
-
-The block itself is disclosed in two tiers, per
-[system prompt composition](system-prompt.md). Titles are the disclosure and
-always ride. The framing paragraph, what memory is for, which tool does what,
-where the file lives, is how-to for three deferred tools whose descriptions
-already carry it, so it waits until `tool_search` reveals one of them. Empty
-memory with nothing revealed contributes no block at all; `remember`'s
-description is enough for the model to find it.
-
-## Tools
-
-- `remember(title, memory, id?)`, store a memory. The timestamp is set
-  automatically. Passing an existing `id`, or reusing an existing title
-  (case-insensitive), updates in place instead of duplicating.
-- `recall(query?, id?, limit?)`, read memory. An `id` fetches one memory's
-  full text; a `query` searches; with neither, the most recent memories are
-  returned. Results are **capped** at `limit` (default `recall_limit`), and when
-  more match, the response says so, the model is told to narrow the query
-  rather than try to read everything. There is deliberately no "dump the whole
-  file" tool.
-- `forget(id)`, delete one memory by id (preferred) or exact title.
-
-`remember` and `forget` require hard user approval before changing either
-scope. The approval is isolated from shell approval, so approving memory for a
-session does not authorize sandboxed or full-access commands. Non-interactive
-hosts cannot service the prompt and fail closed. `recall` remains read-only and
-does not prompt.
-
-### Search ranking
-
-Query tokens are matched case-insensitively. A token in a memory's **title**
-scores 3; in its **body**, 1; summed across tokens. Ties break toward the most
-recently updated memory, so search "prefers latest". An empty query falls back
-to most-recent order.
-
-## Configuration
-
-Tuning flows through the **generic capability-config system**, not a bespoke
-settings key: the capability publishes a `config_schema()` and reads its values
-from the per-agent `AgentCapabilityConfig.config` (consumed via
-`tools_with_config` / `system_prompt_contribution_with_config`). This is the
-same mechanism `agent_instructions` and `user_hooks` use, so a generic settings
-editor can drive it without hard-coding `memory`.
-
-| Key                | Default | Meaning                                                  |
-|--------------------|---------|----------------------------------------------------------|
-| `disclosed_titles` | 15      | Memory titles injected into the prompt each turn.        |
-| `recall_limit`     | 5       | Default number of memories `recall` returns.             |
-| `soft_cap`         | 200     | Warn (never delete) once more than this many exist.      |
-| `report_only_inspection` | false | Local heuristic reports for visible titles, approved writes and selected recalls. |
-
-Missing or null config falls back to defaults; `validate_config` rejects wrong
-types on the write path, while the per-turn read paths fall back to defaults and
-log on bad input rather than dropping the capability.
-
-`soft_cap` is a **soft** limit: once memory grows past it, `remember`/`recall`
-nudge the model to `forget` stale memories or promote stable guidance to a
-skill. Yolop never silently drops a user's memory. Setting it to `0` disables
-the warning.
-
-## Opt-in local inspection
-
-The memory capability's `report_only_inspection` config is off by default.
-With it enabled, successful `remember` results and selected `recall` results
-carry local heuristic reports. Findings never authorize writes or deletion:
-the existing dedicated memory approval gate still runs before mutations.
-Inspection never deletes, quarantines, sends content to an external scanner,
-or persists reports beside the user's notes.
-
-Automatic disclosure inspects only the titles already selected by
-`disclosed_titles`. Its summary contains title-derived finding counts and a
-limitation notice, never body-derived counts, body hashes, excerpts, or findings
-from hidden notes. Loading a store therefore does not disclose all its contents
-through inspection. Recall inspects only the notes returned by the existing
-scope, ID, query and limit rules; a missing note has no report.
-
-Reports bind the canonical memory section (the same representation used to
-save each note), update timestamp, note ID, selected scope, observed store
-identity, and shared inspection ruleset. A digest identifies the physical store
-without adding its path to the report. This is observed provenance, not publisher
-authentication or an approval token. Reports are computed from the exact saved
-or returned note snapshot; there is no name-only review cache. Reopening the same
-store preserves the binding for unchanged notes, while content, version, scope,
-ID or store changes invalidate it.
-
-The adapter in [memory/inspection.rs](../../src/capabilities/memory/inspection.rs)
-uses Everruns' shared artifact inspector. It does not vendor another ruleset.
-The whole Everruns family must use the same published version containing
-that inspector (0.50.1 or later). No sibling path or git dependency or
-duplicated scanner belongs in the committed manifest or lockfile, as required
-by [Maintenance](maintenance.md).
-
-Inspection is heuristic. False positives and missed attacks are expected, and
-empty findings do not establish prompt-injection safety. Hosted Everruns memory
-mounts, automatic body inspection, and persisted human review decisions are not
-part of this Yolop integration.
+Upstream memory writes without asking. Yolop keeps its earlier rule: every
+memory mutation asks the person first, through the `yolop_memory_approval`
+guardrail. It gates the mutating memory tools and any other tool call that
+names a path under `/memory` (file writes, edits, moves, deletes), since the
+stores are ordinary files in the session filesystem. Reads and `recall` do not
+prompt. The approval uses the sandbox gate's isolated memory scope, so
+approving memory never authorizes commands. Hosts without a prompt surface
+fail closed. Sessions retained before the gate existed get it added when they
+resume.
 
 ## Non-goals
 
-- Not a secret store, tokens stay in `settings.toml`.
-- Not project memory, repo-scoped guidance stays in `AGENTS.md`.
-- No automatic retention/rotation; `MEMORY.md` is a plain file the user owns.
-
-## Scopes
-
-Memory tools expose a `scope` argument with two values:
-
-- `global` (the default) preserves existing behavior and stores personal memory beside Yolop settings.
-- `repository` stores project-specific memory in `.yolop/memories.json` under the canonical repository root.
-
-The default remains `global` when `scope` is omitted, preserving existing callers and persisted global memory. Recall and deletion operate only within the selected scope, so equal titles or ids in different scopes remain isolated.
-
-For linked Git worktrees, repository memory resolves through the main checkout discovered from Git's common directory. It therefore follows the canonical repository rather than Yolop's transient session worktree.
-
-Prompt disclosure labels global and repository sections separately. Memory bodies remain excluded from automatic disclosure in both scopes; agents use `recall` with the matching scope to retrieve them.
+- Not a secret store: tokens stay in `settings.toml`.
+- Not project guidance: repository rules stay in `AGENTS.md`.
+- No yolop-side inspection or tuning knobs; the earlier `disclosed_titles`,
+  `recall_limit`, `soft_cap` and `report_only_inspection` settings are gone.

@@ -1,5 +1,14 @@
 # Knowledge Log
 
+## 2026-12-08, Memory runs on everruns agent_memory
+
+- [Memory](specs/memory.md): yolop's own `memory` capability is replaced by
+  everruns `agent_memory` over two mounted stores (`/memory/user` in the config
+  dir, `/memory/agent` in the repository). Earlier `MEMORY.md` and
+  `memories.json` import once. Yolop keeps an approval gate on every memory
+  mutation. [System prompt](specs/system-prompt.md) no longer cites memory as
+  the reveal-gated example, and `tool_reveal` is removed.
+
 ## 2026-12-08, Sessions saved before the SQLite authority are not imported
 
 - [Engine execution](specs/engine-execution.md): the saved-session cutover

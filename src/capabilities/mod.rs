@@ -39,7 +39,6 @@ pub(crate) mod skill_registry;
 pub mod skills;
 pub(crate) mod tool_approval;
 pub(crate) mod tool_argument_validation;
-pub(crate) mod tool_reveal;
 pub(crate) mod worktree_cmd;
 pub(crate) mod yolop;
 

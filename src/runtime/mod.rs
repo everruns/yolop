@@ -24,7 +24,10 @@ pub(crate) mod speed;
 pub(crate) mod turn_scope;
 
 use crate::capabilities::mcp::McpCapability as YolopMcpCapability;
-use crate::capabilities::memory::{GlobalMemoryCapability, MEMORY_CAPABILITY_ID, MemoryStore};
+use crate::capabilities::memory::{
+    AGENT_MEMORY_CAPABILITY_ID, AgentMemoryCapability, LEGACY_MEMORY_CAPABILITY_ID,
+    MEMORY_APPROVAL_CAPABILITY_ID, MemoryApprovalCapability,
+};
 use crate::capabilities::yolop::{YOLOP_CAPABILITY_ID, YolopCapability};
 use crate::capabilities::{
     AGENT_COMMANDS_CAPABILITY_ID, AST_GREP_CAPABILITY_ID, ATTRIBUTION_CAPABILITY_ID,
@@ -3274,7 +3277,8 @@ fn default_coding_harness_capabilities(client_commands: bool) -> Vec<CapabilityR
         CapabilityRef::new(CONFIG_CAPABILITY_ID),
         CapabilityRef::new(CONNECTORS_CAPABILITY_ID),
         CapabilityRef::new(crate::extensions::manage::EXTENSIONS_CAPABILITY_ID),
-        CapabilityRef::new(MEMORY_CAPABILITY_ID),
+        CapabilityRef::new(AGENT_MEMORY_CAPABILITY_ID),
+        CapabilityRef::new(MEMORY_APPROVAL_CAPABILITY_ID),
         CapabilityRef::new(HOOKS_CAPABILITY_ID),
         CapabilityRef::new(crate::capabilities::mcp::MCP_CAPABILITY_ID),
         CapabilityRef::new(YOLOP_CAPABILITY_ID),
@@ -5323,21 +5327,11 @@ pub async fn build_with_options(
         connection_catalog,
         connections.clone(),
     ));
-    // `memory` — global, durable, structured user memory. Its MEMORY.md lives
-    // beside settings.toml in the yolop config dir, so a tempdir settings path
-    // in tests isolates memory automatically. Only titles are disclosed each
-    // turn; bodies are recalled on demand. Tuning (disclosed_titles,
-    // recall_limit, soft_cap) flows through the generic capability-config
-    // system — see its `config_schema()` and the `CapabilityRef` for
-    // MEMORY_CAPABILITY_ID below.
-    capabilities.register(GlobalMemoryCapability {
-        memory: Arc::new(MemoryStore::beside_settings(&settings)),
-        repository_memory: Arc::new(MemoryStore::open(
-            crate::exec::worktree::main_repo_for_worktree(&effective_root)
-                .unwrap_or_else(|| effective_root.to_path_buf())
-                .join(".yolop/memories.json"),
-        )),
-        approval_gate: sandbox_approval_gate.clone(),
+    // Durable memory is everruns' `agent_memory` over two mounted stores
+    // (see `capabilities::memory`); yolop adds only the approval gate.
+    capabilities.register(AgentMemoryCapability);
+    capabilities.register(MemoryApprovalCapability {
+        gate: sandbox_approval_gate.clone(),
     });
     // `yolop` is registered at session setup with the routes actually present,
     // so there is exactly one prompt block (framing plus administration).
@@ -5777,7 +5771,7 @@ pub async fn build_with_options(
     let retained_caps: Option<Vec<CapabilityRef>> = retained
         .as_ref()
         .map(|behavior| behavior.capabilities.clone());
-    let native_capabilities: Vec<CapabilityRef> = retained_caps
+    let mut native_capabilities: Vec<CapabilityRef> = retained_caps
         .unwrap_or(harness_capabilities)
         .into_iter()
         .map(|cap| {
@@ -5791,10 +5785,37 @@ pub async fn build_with_options(
             )
         })
         .collect();
+    // Sessions retained before the approval gate existed still get it: a
+    // memory store must never be writable without asking.
+    if native_capabilities.iter().any(|cap| {
+        cap.id() == AGENT_MEMORY_CAPABILITY_ID || cap.id() == LEGACY_MEMORY_CAPABILITY_ID
+    }) && !native_capabilities
+        .iter()
+        .any(|cap| cap.id() == MEMORY_APPROVAL_CAPABILITY_ID)
+    {
+        native_capabilities.push(CapabilityRef::with_config(
+            MEMORY_APPROVAL_CAPABILITY_ID,
+            serde_json::json!({}),
+        ));
+    }
     for capability in &native_capabilities {
         native_harness = native_harness.capability(capability.clone());
     }
-    let native_agent = native_agent.build()?;
+    let (user_memory, repository_memory) = crate::capabilities::memory::prepare_stores(
+        settings.path(),
+        &crate::exec::worktree::main_repo_for_worktree(&effective_root)
+            .unwrap_or_else(|| effective_root.to_path_buf()),
+    )?;
+    let native_agent = native_agent
+        .memory(everruns::memory::MemoryDirectory::directory(
+            "user",
+            user_memory,
+        ))
+        .memory(everruns::memory::MemoryDirectory::directory(
+            "agent",
+            repository_memory,
+        ))
+        .build()?;
     engine.register_agent_with_environment(
         engine_build.clone(),
         native_agent,
@@ -6378,6 +6399,85 @@ mod tests {
             "missing Codex login should recommend setup"
         );
         assert_eq!(built.model.provider_name(), "codex");
+    }
+
+    async fn remember_through_runtime(approve: bool) -> (tempfile::TempDir, bool) {
+        use everruns_llmsim::{LlmSimConfig, SimToolCall, SimTurn};
+        let workspace = tempfile::tempdir().expect("workspace");
+        let sessions = tempfile::tempdir().expect("sessions");
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let mut built = build_with_options(
+            workspace.path().to_path_buf(),
+            ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            settings,
+            BuildOptions {
+                client_ui: ClientUiContext::Tui,
+                llmsim_override: Some(LlmSimConfig::scripted(vec![
+                    SimTurn::ToolCalls(vec![SimToolCall {
+                        name: "remember".into(),
+                        arguments: serde_json::json!({
+                            "store": "user",
+                            "kind": "preference",
+                            "subject": "answers",
+                            "statement": "Prefer terse answers."
+                        }),
+                        id: None,
+                    }]),
+                    SimTurn::Assistant("Saved.".into()),
+                    SimTurn::Assistant(
+                        r#"{"state":"achieved","reason":"Saved the preference."}"#.into(),
+                    ),
+                ])),
+                ..BuildOptions::default()
+            },
+        )
+        .await
+        .expect("build runtime");
+        let mut approvals = std::mem::replace(
+            &mut built.sandbox_approval_rx,
+            crate::sandbox_approval::denied_receiver(),
+        );
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answerer = tokio::spawn({
+            let asked = asked.clone();
+            async move {
+                while let Some((_, reply)) = approvals.recv().await {
+                    asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = reply.send(if approve {
+                        crate::sandbox_approval::ApprovalDecision::ApproveOnce
+                    } else {
+                        crate::sandbox_approval::ApprovalDecision::Deny
+                    });
+                }
+            }
+        });
+        built
+            .handles
+            .run_checkpointed_turn(built.model.input_message("remember I like terse answers"))
+            .await
+            .expect("turn");
+        answerer.abort();
+        assert!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            "remember must ask first"
+        );
+        (sessions, approve)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approved_remember_writes_the_user_memory_store() {
+        let (sessions, _) = remember_through_runtime(true).await;
+        let entry = sessions.path().join("memory/preferences/answers.md");
+        let text = std::fs::read_to_string(&entry).expect("entry written to the user store");
+        assert!(text.contains("Prefer terse answers."), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn denied_remember_writes_nothing() {
+        let (sessions, _) = remember_through_runtime(false).await;
+        assert!(!sessions.path().join("memory/preferences").exists());
     }
 
     /// Hosts keep `handles` and destructure the rest of [`BuiltRuntime`]. The

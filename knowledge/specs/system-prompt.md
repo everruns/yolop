@@ -75,20 +75,19 @@ capability block therefore splits in two:
   Contributed only once `tool_search` has revealed one of the capability's
   tools, because until the schema loads the model cannot act on it anyway.
 
-The revealed set comes from the engine. Context assembly reads `tool_search`
+The revealed set comes from the engine: context assembly reads `tool_search`
 results back from the transcript into `SystemPromptContext::tool_disclosure`,
-and `capabilities::tool_reveal::any_revealed` checks it, treating an entry that
-ends in `__` as a whole MCP server. The transcript survives a resume and is what
-the model was actually shown, so the gate cannot drift from it.
+so a gate built on it survives a resume and cannot drift from what the model
+was shown.
 
 A gated block keeps its discovery text byte-identical and adds the how-to as a
 separate paragraph after a blank line. The engine records a system prompt change
 as a note when only new paragraphs appear and keeps the cached prompt prefix; a
 rewritten paragraph makes it resend the whole prompt.
 
-`memory` is gated: titles disclose every turn in `<memory>`, the how-to (with
-both memory file paths) follows in `<memory_usage>` once a memory tool is
-revealed, and empty memory with no reveal contributes nothing.
+No yolop block is gated today. Memory, the former example, now runs on
+everruns' `agent_memory`, whose memory card is a conversation context update,
+never system prompt text (see [memory](memory.md)).
 
 ### The host's rendering is a fact the model cannot infer
 
