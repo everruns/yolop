@@ -1,7 +1,7 @@
 ---
 type: Architecture Specification
 title: Engine-owned execution
-description: Defines native Engine execution, retained-session import, and local authority ownership.
+description: Defines native Engine execution and local authority ownership.
 ---
 
 # Engine-owned execution
