@@ -10125,33 +10125,34 @@ flowchart TD
     async fn resumed_session_renders_replayed_history_in_inline_viewport() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let sessions = tempfile::tempdir().expect("sessions tempdir");
-        let session_id = SessionId::from_seed(321987);
-        let session_dir =
-            crate::runtime::session_log::session_dir_path(sessions.path(), session_id);
-        std::fs::create_dir_all(&session_dir).expect("session dir");
-        let log_path = crate::runtime::session_log::session_log_path(&session_dir);
-        let events = [
-            RuntimeEvent::new(
-                session_id,
-                EventContext::empty(),
-                InputMessageData::new(RuntimeMessage::user("previous question")),
-            ),
-            RuntimeEvent::new(
-                session_id,
-                EventContext::empty(),
-                OutputMessageCompletedData::new(RuntimeMessage::assistant("previous answer")),
-            ),
-        ];
-        let jsonl = events
-            .iter()
-            .map(|event| serde_json::to_string(event).expect("serialize event"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&log_path, format!("{jsonl}\n")).expect("session log");
-
         let settings = std::sync::Arc::new(crate::config::SettingsStore::open(
             sessions.path().join("settings.toml"),
         ));
+        // Record one turn in a real session, then resume it.
+        let first = crate::runtime::build_with_options(
+            workspace.path().to_path_buf(),
+            crate::runtime::ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            settings.clone(),
+            crate::runtime::BuildOptions {
+                llmsim_override: Some(everruns_llmsim::LlmSimConfig::fixed("previous answer")),
+                ..crate::runtime::BuildOptions::default()
+            },
+        )
+        .await
+        .expect("build first runtime");
+        let session_id = first.handles.session_id;
+        assert!(
+            first
+                .handles
+                .run_checkpointed_turn(first.model.input_message("previous question"))
+                .await
+                .expect("first turn")
+                .success
+        );
+        drop(first);
+
         let runtime = crate::runtime::build_with_options(
             workspace.path().to_path_buf(),
             crate::runtime::ProviderChoice::Sim,

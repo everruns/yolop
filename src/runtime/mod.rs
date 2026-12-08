@@ -2,7 +2,6 @@
 // providers and reopenable workspace. SqliteHosting owns canonical execution.
 
 pub mod background_wake;
-mod compaction_checkpoint;
 pub mod credit_exhaustion;
 pub(crate) mod discovered_profiles;
 pub(crate) mod engine;
@@ -10,7 +9,7 @@ mod engine_hosting;
 mod engine_keys;
 mod engine_platform;
 mod engine_workspace;
-pub mod migration;
+pub(crate) mod jsonl;
 mod session_start;
 // Stopgap classifiers for OpenRouter account gates (403 attestation, 404
 // data-policy / guardrail). Replace with the upstream structured error once
@@ -20,7 +19,6 @@ pub(crate) mod reasoning;
 pub(crate) mod saved_sessions;
 pub mod session;
 pub(crate) mod session_labels;
-mod session_layout;
 pub mod session_log;
 pub(crate) mod speed;
 pub(crate) mod turn_scope;
@@ -122,7 +120,7 @@ use crate::exec::workspace_host::WorkspaceHost;
 use crate::exec::worktree::{WorktreeManager, detect_repo_root, restore_worktree_from_metadata};
 use crate::runtime::session_log::{
     JsonlEventEmitter, SessionKind, SessionWorkspaceMetadata, latest_session_title,
-    read_session_workspace_metadata, replay, session_dir_path, session_log_path,
+    read_session_workspace_metadata, session_dir_path, session_log_path,
     update_session_workspace_title,
 };
 use std::collections::HashSet;
@@ -4512,13 +4510,8 @@ pub async fn build_with_options(
     let session_dir = session_dir_path(&sessions_dir, session_id);
     // Own the source before copying any history or coordination state.
     let mut startup_lease = Some(session_log::lock_session(&session_dir)?);
-    session_layout::migrate_background(&session_dir)?;
-    let coordination_store = CoordinationStore::open_for_host(
-        &sessions_dir,
-        session_id,
-        startup_lease.as_ref().expect("startup session lease"),
-    )
-    .context("initialize session coordination store")?;
+    let coordination_store =
+        CoordinationStore::open(&sessions_dir).context("initialize session coordination store")?;
     let log_path = session_log_path(&session_dir);
     let legacy_source_path = saved_sessions::legacy_journal(&session_dir, session_id);
 
@@ -4770,23 +4763,12 @@ pub async fn build_with_options(
         engine_build.agent,
         engine_build.build_id
     );
-    let mut migration_source = if retained_binding.is_none() && legacy_source_path.exists() {
-        Some(
-            migration::LegacySessionSource::read_for_runtime(
-                &session_dir,
-                session_id,
-                &sessions_dir,
-                startup_lease.take().expect("startup session lease"),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    let session_lease = match migration_source.as_mut() {
-        Some(source) => source.take_lease(),
-        None => startup_lease.take().expect("startup session lease"),
-    };
+    // Sessions saved before the SQLite authority are no longer imported.
+    anyhow::ensure!(
+        retained_binding.is_some() || !legacy_source_path.exists(),
+        "session {session_id} was saved by an older Yolop and can no longer be opened; start a new session"
+    );
+    let session_lease = startup_lease.take().expect("startup session lease");
 
     // Native history is authoritative even if a crash left JSONL stale.
     let native_resume = retained_binding.is_some();
@@ -4798,7 +4780,7 @@ pub async fn build_with_options(
             events,
         }
     } else {
-        replay(&legacy_source_path, session_id)?
+        session_log::ReplayedSession::default()
     };
     let next_sequence = replayed.max_sequence.map(|m| m + 1).unwrap_or(1);
 
@@ -5824,31 +5806,15 @@ pub async fn build_with_options(
         "yolop_build": { "instructions": instructions, "model": selection.clone(), "capabilities": native_capabilities },
     });
     if retained_binding.is_none() {
-        if let Some(source) = &migration_source {
-            let backends = source
-                .import_backends(
-                    &effective_root,
-                    provider_store.clone(),
-                    event_bus_typed.clone(),
-                    checkpoints.clone(),
-                    host_session,
-                    connection_resolver.clone(),
-                )
-                .await?;
-            source
-                .cut_over(&engine, &engine_build, backends, creation_metadata)
-                .await?;
-        } else {
+        engine
+            .create_registered_with_metadata(session_id, &engine_build, creation_metadata)
+            .await?;
+        for capability in &session_extension_capabilities {
             engine
-                .create_registered_with_metadata(session_id, &engine_build, creation_metadata)
+                .resume(session_id)
+                .await?
+                .activate_capability(capability.clone())
                 .await?;
-            for capability in &session_extension_capabilities {
-                engine
-                    .resume(session_id)
-                    .await?
-                    .activate_capability(capability.clone())
-                    .await?;
-            }
         }
     }
     let session = engine.resume(session_id).await?;

@@ -127,15 +127,9 @@ and an inbox like any session); each child session carries a backlink to its
 coordinator. A sender only creates files in the target's folder and delivery
 claims are atomic renames, so coordinators never contend on a shared
 database lock and never scan each other's state. Sending to a session that
-was never onboarded is rejected instead of conjuring a session shell. A
-legacy `everruns-local` database (and the interim `coordination/` files) are
-imported once into this layout. This first import requires all older source
-hosts to stop; exclusive source leases prevent copying an inbox while an old
-host can still write it. An owned source refuses import without publishing the
-completion marker. Use the updated binary for every host after handoff.
-The original database remains at its existing
-path for legacy session cutover and to preserve SQLite WAL ownership for older
-open handles. New hosts use only the per-session coordination files. On Unix, directories and records
+was never onboarded is rejected instead of conjuring a session shell. Older
+coordination state (`everruns-local` database, interim `coordination/`
+files) is no longer imported. New hosts use only the per-session coordination files. On Unix, directories and records
 are owner-only from first publication, including a child's initial inbox before
 its workspace metadata exists. Publishers sync records before acknowledging
 durable transport writes; on Unix they also sync directory entries.

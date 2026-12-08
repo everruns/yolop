@@ -94,9 +94,7 @@ The native authority and per-session product metadata are separate:
   engine.sqlite                # canonical events, branches, tasks and schedules
   host-events.jsonl            # private product budget diagnostics
   restore-intent.json          # present only during a confirmed restore
-  legacy-events.jsonl          # retained mixed source when importing children
   timeline.jsonl               # append-only checkpoint/head/restore records
-  compaction-checkpoints.jsonl # retained legacy model-context import source
   workspace.json               # existing session/worktree metadata
 ```
 

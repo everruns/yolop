@@ -329,31 +329,37 @@ pub struct ReplayedSession {
     pub max_sequence: Option<i32>,
 }
 
-/// Read a session log into memory. Missing files return an empty replay.
-/// Malformed lines and events for a different session are skipped with
-/// a tracing warning; a half-written tail line shouldn't take down the
-/// next session.
+/// Read a saved session's events from its SQLite authority. A session with
+/// no authority database (new, or saved by a Yolop that predates it) replays
+/// as empty: older JSONL-only sessions are no longer imported.
 pub fn replay(path: &Path, expected: SessionId) -> Result<ReplayedSession> {
-    if path.file_name().is_some_and(|name| name == "events.jsonl") {
-        let mut events = Vec::new();
-        if super::saved_sessions::visit_native(
-            path.parent().unwrap_or_else(|| Path::new(".")),
-            expected,
-            |event| {
-                events.push(event);
-                Ok(())
-            },
-        )
-        .map_err(|error| AgentLoopError::store(error.to_string()))?
-        .is_some()
-        {
-            return Ok(ReplayedSession {
-                max_sequence: events.iter().filter_map(|event| event.sequence).max(),
-                messages: messages_from_events(&events),
-                events,
-            });
-        }
+    let mut events = Vec::new();
+    let directory = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    if super::saved_sessions::visit_native(directory, expected, |event| {
+        events.push(event);
+        Ok(())
+    })
+    .map_err(|error| AgentLoopError::store(error.to_string()))?
+    .is_none()
+    {
+        return Ok(ReplayedSession::default());
     }
+    Ok(ReplayedSession {
+        max_sequence: events.iter().filter_map(|event| event.sequence).max(),
+        messages: messages_from_events(&events),
+        events,
+    })
+}
+
+/// Read the host's own JSONL event file (the writable emitter's log) back
+/// into memory. Missing files return an empty replay. Malformed lines and
+/// events for a different session are skipped with a tracing warning; a
+/// half-written tail line shouldn't take down the next session.
+pub(crate) fn replay_log_file(path: &Path, expected: SessionId) -> Result<ReplayedSession> {
     if !path.exists() {
         return Ok(ReplayedSession::default());
     }
@@ -577,8 +583,7 @@ impl JsonlEventEmitter {
     }
 
     pub(crate) async fn load_host_diagnostics(&self, session: SessionId) -> anyhow::Result<()> {
-        let records: Vec<Event> =
-            super::migration::read_records(&self.path, &mut sha2::Sha256::default())?;
+        let records: Vec<Event> = super::jsonl::read_records(&self.path)?;
         anyhow::ensure!(
             records.iter().all(|event| event.session_id == session
                 && event.sequence.is_none()
@@ -1492,7 +1497,8 @@ mod tests {
             .await
             .expect("emit title update");
 
-        let replayed = replay(&session_log_path(&session_dir), session_id).expect("replay");
+        let replayed =
+            replay_log_file(&session_log_path(&session_dir), session_id).expect("replay");
         assert_eq!(
             latest_session_title(&replayed.events).as_deref(),
             Some("Automatic session titles")
@@ -1797,7 +1803,7 @@ mod tests {
             .expect("emit after tail repair");
         drop(emitter);
 
-        let replayed = replay(&path, session_id).expect("replay repaired log");
+        let replayed = replay_log_file(&path, session_id).expect("replay repaired log");
         assert_eq!(replayed.events.len(), 1);
         assert_eq!(replayed.events[0].sequence, Some(8));
         assert_eq!(replayed.messages[0].text(), Some("after crash"));
@@ -1849,7 +1855,7 @@ mod tests {
             "session log must persist the encrypted payload for provider continuation: {on_disk}"
         );
 
-        let replayed = replay(&path, session_id).expect("replay");
+        let replayed = replay_log_file(&path, session_id).expect("replay");
         let replayed_message = replayed.messages.first().expect("message replayed");
         let part = replayed_message
             .reasoning_parts()
@@ -1894,7 +1900,7 @@ mod tests {
             "text_preview narration should round-trip on disk: {on_disk}"
         );
 
-        let replayed = replay(&path, session_id).expect("replay");
+        let replayed = replay_log_file(&path, session_id).expect("replay");
         assert_eq!(replayed.events.len(), 1);
         match &replayed.events[0].data {
             EventData::ReasonCompleted(data) => {
@@ -1942,7 +1948,7 @@ mod tests {
             on_disk.contains("\"reason.item\""),
             "reason.item should be persisted: {on_disk}"
         );
-        let replayed = replay(&path, session_id).expect("replay");
+        let replayed = replay_log_file(&path, session_id).expect("replay");
         assert_eq!(replayed.events.len(), 1);
         match &replayed.events[0].data {
             EventData::ReasonItem(data) => {
@@ -2092,7 +2098,7 @@ mod tests {
         let path = dir.path().join("nonexistent.jsonl");
         let session_id = SessionId::from_seed(70001);
 
-        let out = replay(&path, session_id).expect("replay missing file");
+        let out = replay_log_file(&path, session_id).expect("replay missing file");
         assert!(out.events.is_empty());
         assert!(out.messages.is_empty());
         assert!(out.max_sequence.is_none());
@@ -2105,7 +2111,7 @@ mod tests {
         std::fs::write(&path, b"").expect("write empty file");
         let session_id = SessionId::from_seed(70002);
 
-        let out = replay(&path, session_id).expect("replay empty file");
+        let out = replay_log_file(&path, session_id).expect("replay empty file");
         assert!(out.events.is_empty());
         assert!(out.messages.is_empty());
         assert!(out.max_sequence.is_none());
@@ -2122,7 +2128,7 @@ mod tests {
         let content = format!("{first}\n\n   \n{second}\n");
         std::fs::write(&path, content).expect("write");
 
-        let out = replay(&path, session_id).expect("replay");
+        let out = replay_log_file(&path, session_id).expect("replay");
         assert_eq!(
             out.events.len(),
             2,
@@ -2144,7 +2150,7 @@ mod tests {
         let content = format!("{good_a}\n{{not valid json\n{good_b}\n");
         std::fs::write(&path, content).expect("write");
 
-        let out = replay(&path, session_id).expect("replay");
+        let out = replay_log_file(&path, session_id).expect("replay");
         assert_eq!(out.events.len(), 2, "two good lines must survive");
     }
 
@@ -2160,7 +2166,7 @@ mod tests {
         let content = format!("{theirs}\n{mine}\n{theirs}\n");
         std::fs::write(&path, content).expect("write");
 
-        let out = replay(&path, expected).expect("replay");
+        let out = replay_log_file(&path, expected).expect("replay");
         assert_eq!(
             out.events.len(),
             1,
@@ -2183,7 +2189,7 @@ mod tests {
         let content = format!("{good}\n{partial}");
         std::fs::write(&path, content).expect("write");
 
-        let out = replay(&path, session_id).expect("replay");
+        let out = replay_log_file(&path, session_id).expect("replay");
         assert_eq!(
             out.events.len(),
             1,
@@ -2213,7 +2219,7 @@ mod tests {
         bytes.push(b'\n');
         std::fs::write(&path, &bytes).expect("write");
 
-        let out = replay(&path, session_id).expect("replay must not panic");
+        let out = replay_log_file(&path, session_id).expect("replay must not panic");
         assert_eq!(
             out.events.len(),
             1,
@@ -2253,7 +2259,7 @@ mod tests {
         );
         std::fs::write(&path, content).expect("write");
 
-        let out = replay(&path, session_id).expect("replay");
+        let out = replay_log_file(&path, session_id).expect("replay");
         assert_eq!(out.events.len(), 3);
         assert_eq!(out.max_sequence, Some(12));
     }
@@ -2265,7 +2271,7 @@ mod tests {
         std::fs::write(&path, "\n\n   \n\t\n").expect("write");
         let session_id = SessionId::from_seed(70010);
 
-        let out = replay(&path, session_id).expect("replay");
+        let out = replay_log_file(&path, session_id).expect("replay");
         assert!(out.events.is_empty());
         assert!(out.max_sequence.is_none());
     }
