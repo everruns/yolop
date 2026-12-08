@@ -45,6 +45,7 @@ pub(crate) struct SessionsCapability {
     /// `None` when sent from a shell rather than from inside a session.
     sender: Option<SessionId>,
     store: CoordinationStore,
+    read: RecordReader,
 }
 
 impl SessionsCapability {
@@ -58,6 +59,7 @@ impl SessionsCapability {
             current_session_id,
             sender: Some(current_session_id),
             store,
+            read: visit_saved_records,
         }
     }
 
@@ -68,7 +70,16 @@ impl SessionsCapability {
             current_session_id: SessionId::new(),
             sender: None,
             store,
+            read: visit_saved_records,
         }
+    }
+
+    /// Read sessions through `read` instead of the SQLite authority, so tests
+    /// can seed sessions as JSONL fixtures.
+    #[cfg(test)]
+    fn with_record_reader(mut self, read: RecordReader) -> Self {
+        self.read = read;
+        self
     }
 
     fn send(&self, session: &str, message: &str) -> ToolExecutionResult {
@@ -186,8 +197,9 @@ impl ControlCapability for SessionsCapability {
         });
         let sessions_dir = self.sessions_dir.clone();
         let current_session_id = self.current_session_id;
+        let read = self.read;
         match tokio::task::spawn_blocking(move || {
-            search_sessions(&sessions_dir, current_session_id, &arguments)
+            search_sessions_with(&sessions_dir, current_session_id, &arguments, read)
         })
         .await
         {
@@ -350,10 +362,36 @@ struct SessionMatch {
     recap: Option<String>,
 }
 
+/// Reads one saved session's events as JSON values; `None` when the session
+/// has no SQLite authority (new, or saved before it).
+type RecordReader = fn(&Path, SessionId, &mut dyn FnMut(Value)) -> anyhow::Result<Option<PathBuf>>;
+
+fn visit_saved_records(
+    directory: &Path,
+    session: SessionId,
+    visit: &mut dyn FnMut(Value),
+) -> anyhow::Result<Option<PathBuf>> {
+    crate::runtime::saved_sessions::visit_records(directory, session, visit)
+}
+
 pub(crate) fn search_sessions(
     sessions_dir: &Path,
     current_session_id: SessionId,
     arguments: &Value,
+) -> Result<Value, String> {
+    search_sessions_with(
+        sessions_dir,
+        current_session_id,
+        arguments,
+        visit_saved_records,
+    )
+}
+
+fn search_sessions_with(
+    sessions_dir: &Path,
+    current_session_id: SessionId,
+    arguments: &Value,
+    read: RecordReader,
 ) -> Result<Value, String> {
     let query = arguments
         .get("query")
@@ -466,6 +504,7 @@ pub(crate) fn search_sessions(
             } else {
                 query_lower.as_deref()
             },
+            read,
         )?;
         if !scan.valid {
             ignored_session_shells += 1;
@@ -572,6 +611,7 @@ fn scan_session(
     directory: &Path,
     session: SessionId,
     query_lower: Option<&str>,
+    read: RecordReader,
 ) -> Result<(SessionScan, Option<PathBuf>), String> {
     let mut latest = None;
     let mut matched_message = None;
@@ -582,13 +622,7 @@ fn scan_session(
     let mut tool_names = BTreeSet::new();
     let mut failed_tool_names = BTreeSet::new();
     let mut has_discoverable_content = false;
-    // Tests seed sessions as plain JSONL fixtures instead of building a
-    // SQLite authority per case; production only reads the authority.
-    #[cfg(not(test))]
-    let visit_records = crate::runtime::saved_sessions::visit_records;
-    #[cfg(test)]
-    let visit_records = tests::visit_fixture_records;
-    let path = visit_records(directory, session, |event: Value| {
+    let path = read(directory, session, &mut |event: Value| {
         event_count += 1;
         let event_type = event.get("type").and_then(Value::as_str);
         let data = event.get("data");
@@ -730,25 +764,51 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
-    /// `events.jsonl` fixture lines when present, else the native authority.
-    pub(super) fn visit_fixture_records(
+    /// Seeded `events.jsonl` fixture lines, standing in for an authority.
+    fn read_fixture(
         directory: &Path,
-        session: SessionId,
-        mut visit: impl FnMut(Value),
+        _session: SessionId,
+        visit: &mut dyn FnMut(Value),
     ) -> anyhow::Result<Option<PathBuf>> {
         let path = directory.join("events.jsonl");
         match std::fs::read_to_string(&path) {
             Ok(body) => {
                 body.lines()
                     .filter_map(|line| serde_json::from_str(line).ok())
-                    .for_each(&mut visit);
+                    .for_each(visit);
                 Ok(Some(path))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                crate::runtime::saved_sessions::visit_records(directory, session, visit)
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn search_fixtures(
+        root: &Path,
+        current: SessionId,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        search_sessions_with(root, current, arguments, read_fixture)
+    }
+
+    #[test]
+    fn production_search_skips_sessions_saved_before_the_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = SessionId::new();
+        write_session(
+            dir.path(),
+            &SessionId::new().to_string(),
+            &[message_event(
+                "input.message",
+                "user",
+                "legacy marker orbit-5521",
+                "2026-01-01T00:00:00Z",
+            )],
+        );
+        let found = search_sessions(dir.path(), current, &json!({"query":"orbit-5521"})).unwrap();
+        assert_eq!(found["count"], 0, "{found}");
+        let fixture = search_fixtures(dir.path(), current, &json!({"query":"orbit-5521"})).unwrap();
+        assert_eq!(fixture["count"], 1, "the fixture reader sees it: {fixture}");
     }
 
     fn write_session(root: &Path, id: &str, lines: &[Value]) {
@@ -789,7 +849,7 @@ mod tests {
         );
 
         let result =
-            search_sessions(dir.path(), current, &json!({"query":"distinctive PHRASE"})).unwrap();
+            search_fixtures(dir.path(), current, &json!({"query":"distinctive PHRASE"})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["role"], "user");
         assert_eq!(result["sessions"][0]["timestamp"], "2026-01-01T00:00:00Z");
@@ -811,11 +871,11 @@ mod tests {
         );
 
         let quoted =
-            search_sessions(dir.path(), current, &json!({"query":"\"QUASAR-9182\""})).unwrap();
+            search_fixtures(dir.path(), current, &json!({"query":"\"QUASAR-9182\""})).unwrap();
         assert_eq!(quoted["count"], 1);
 
         let unmatched =
-            search_sessions(dir.path(), current, &json!({"query":"\"QUASAR-9182"})).unwrap();
+            search_fixtures(dir.path(), current, &json!({"query":"\"QUASAR-9182"})).unwrap();
         assert_eq!(unmatched["count"], 0);
     }
 
@@ -831,7 +891,7 @@ mod tests {
                     "reason":"verification remains", "continuations_used":5}
             })],
         );
-        let result = search_sessions(
+        let result = search_fixtures(
             dir.path(),
             SessionId::new(),
             &json!({"query":"budget_exhausted"}),
@@ -859,7 +919,7 @@ mod tests {
                 "data":{"action":"review_failed", "reason":"invalid completion review"}
             })],
         );
-        let result = search_sessions(
+        let result = search_fixtures(
             dir.path(),
             SessionId::new(),
             &json!({"query":"review_failed"}),
@@ -885,7 +945,7 @@ mod tests {
             })],
         );
 
-        let result = search_sessions(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
+        let result = search_fixtures(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["role"], "diagnostic");
         assert_eq!(result["sessions"][0]["failed"], true);
@@ -913,10 +973,10 @@ mod tests {
             )],
         );
 
-        let excluded = search_sessions(dir.path(), current, &json!({"query":"reference"})).unwrap();
+        let excluded = search_fixtures(dir.path(), current, &json!({"query":"reference"})).unwrap();
         assert_eq!(excluded["count"], 0);
 
-        let included = search_sessions(
+        let included = search_fixtures(
             dir.path(),
             current,
             &json!({"query":"reference", "include_current":true}),
@@ -945,7 +1005,7 @@ mod tests {
             ],
         );
 
-        let result = search_sessions(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
+        let result = search_fixtures(dir.path(), current, &json!({"query":"ref-817"})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["failed"], true);
         assert_eq!(result["sessions"][0]["failure_source"], "tool");
@@ -977,7 +1037,7 @@ mod tests {
             ],
         );
 
-        let result = search_sessions(dir.path(), current, &json!({})).unwrap();
+        let result = search_fixtures(dir.path(), current, &json!({})).unwrap();
         assert_eq!(result["count"], 1);
         assert_eq!(result["sessions"][0]["snippet"], "latest");
     }
@@ -998,7 +1058,8 @@ mod tests {
                 )],
             );
         }
-        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store());
+        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store())
+            .with_record_reader(read_fixture);
         let response = ControlResponse::from_tool_result(
             capability
                 .execute_control(&json!({"operation": "search", "query": "needle", "limit": 2}))
@@ -1035,7 +1096,8 @@ mod tests {
             std::fs::write(session.join("events.jsonl"), body).unwrap();
         }
 
-        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store());
+        let capability = SessionsCapability::new(dir.path().to_path_buf(), current, memory_store())
+            .with_record_reader(read_fixture);
         let response = ControlResponse::from_tool_result(
             capability
                 .execute_control(
@@ -1083,7 +1145,8 @@ mod tests {
             )],
         );
         let capability =
-            SessionsCapability::new(dir.path().to_path_buf(), SessionId::new(), memory_store());
+            SessionsCapability::new(dir.path().to_path_buf(), SessionId::new(), memory_store())
+                .with_record_reader(read_fixture);
         assert_eq!(capability.control_route().cli_subcommand, "sessions");
         let matches = capability
             .cli_command()

@@ -4510,10 +4510,16 @@ pub async fn build_with_options(
     let session_dir = session_dir_path(&sessions_dir, session_id);
     // Own the source before copying any history or coordination state.
     let mut startup_lease = Some(session_log::lock_session(&session_dir)?);
+    // Sessions saved before the SQLite authority are no longer imported.
+    // Refuse before any setup writes into the old session's folder.
+    anyhow::ensure!(
+        !saved_sessions::legacy_journal(&session_dir, session_id).exists()
+            || saved_sessions::exists(&session_dir, session_id).await,
+        "session {session_id} was saved by an older Yolop and can no longer be opened; start a new session"
+    );
     let coordination_store =
         CoordinationStore::open(&sessions_dir).context("initialize session coordination store")?;
     let log_path = session_log_path(&session_dir);
-    let legacy_source_path = saved_sessions::legacy_journal(&session_dir, session_id);
 
     let saved_metadata = read_session_workspace_metadata(&session_dir)?;
     let repo_root = detect_repo_root(&canonical_root);
@@ -4763,11 +4769,6 @@ pub async fn build_with_options(
         engine_build.agent,
         engine_build.build_id
     );
-    // Sessions saved before the SQLite authority are no longer imported.
-    anyhow::ensure!(
-        retained_binding.is_some() || !legacy_source_path.exists(),
-        "session {session_id} was saved by an older Yolop and can no longer be opened; start a new session"
-    );
     let session_lease = startup_lease.take().expect("startup session lease");
 
     // Native history is authoritative even if a crash left JSONL stale.
@@ -4785,7 +4786,7 @@ pub async fn build_with_options(
     let next_sequence = replayed.max_sequence.map(|m| m + 1).unwrap_or(1);
 
     // The emitter observes native events and persists only host diagnostics.
-    // JSONL is read only when importing a legacy session.
+    // Session history comes from SQLite; legacy JSONL is never imported.
     let materializer = Arc::new(session_log::SessionMaterializer::new(
         session_dir.clone(),
         initial_workspace,

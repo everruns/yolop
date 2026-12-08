@@ -140,9 +140,9 @@ redo.
 Model-context compaction is a separate projection over the lossless authority
 journal. A successful replacement records provider/model, source sequence,
 format and opaque context in native hosting. History selection chooses the
-compatible replacement and raw suffix together. Legacy replacements in
-`compaction-checkpoints.jsonl` are imported with their retained branch lineage.
-The source file and canonical raw events remain available.
+compatible replacement and raw suffix together. Canonical raw events remain
+available. Legacy replacements in `compaction-checkpoints.jsonl` are no longer
+imported.
 
 Proactive replacement is triggered by either context-window pressure or prompt
 cost pressure. Cost pressure combines bounded cumulative uncached input with

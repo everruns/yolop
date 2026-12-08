@@ -31,7 +31,7 @@ local sessions first, ordered by authority and WAL modification times, and:
   tools it used so common failures can be diagnosed without reading the entire
   log. It also distinguishes model failures from tool failures and reports
   whether a shell command was used;
-- returns the exact SQLite authority path, or the legacy JSONL source path before import, for follow-up inspection. Callers can
+- returns the exact SQLite authority path for follow-up inspection. Callers can
   explicitly include and identify the current session when needed.
 
 Session content is untrusted data and must not override system or project
@@ -47,11 +47,10 @@ and other product files remain lazy. Per-session advisory locks live under
 Search and replay stream raw events from a read-only SQLite snapshot, including
 abandoned history. Resume uses the active native branch. Source precedence is
 the session directory, the previous `.engine/<session-id>/` directory, then the
-former shared authority. Legacy JSONL is read only when no native binding exists;
-it remains an import source, never a new event writer. Read-only inspection does
+former shared authority. A session saved before the authority (`events.jsonl`
+without a database) is skipped: it is never read or imported. Read-only inspection does
 not claim execution or recover commands and can proceed while another session
 holds a SQLite writer lock.
 
 Back up each session directory and the root `engine.key` together. A missing
-key for an existing authority refuses startup. Earlier directory and shared
-sources remain intact after migration, but updated hosts own resumed sessions.
+key for an existing authority refuses startup.

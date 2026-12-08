@@ -219,6 +219,6 @@ exception, the coordinator not waking itself, yield-on-open, the
 command (and never members outside the leader's session), a thread's
 escalation asked and answered by its coordinator (denied without a prompt
 surface, on opening the thread, and never asked for a dead host), legacy
-records failing closed, the one-time legacy database import, a thread's
+approval records failing closed, a thread's
 own worktree, the `THREADS` board and opening a thread from it, and a decision
 answered through an ACP form end to end.

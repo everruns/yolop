@@ -1479,11 +1479,16 @@ mod tests {
             error.to_string().contains("older Yolop"),
             "unexpected error: {error:#}"
         );
-        // The old journal is left untouched for the user.
+        // The old journal is left untouched and nothing is added beside it.
         assert_eq!(
             std::fs::read_to_string(directory.join("events.jsonl")).unwrap(),
             journal
         );
+        let entries: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["events.jsonl"]);
     }
 
     #[tokio::test]
