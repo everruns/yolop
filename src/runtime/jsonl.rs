@@ -106,4 +106,26 @@ mod tests {
         std::fs::write(&path, "{\"a\":1}\nnot json\n").unwrap();
         assert!(read_records::<serde_json::Value>(&path).is_err());
     }
+
+    #[test]
+    fn non_regular_or_linked_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_records::<serde_json::Value>(dir.path()).is_err());
+        let path = dir.path().join("records.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(&path, dir.path().join("second.jsonl")).unwrap();
+            assert!(read_records::<serde_json::Value>(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_line_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.jsonl");
+        let line = format!("\"{}\"\n", "x".repeat(MAX_RECORD_BYTES + 1));
+        std::fs::write(&path, line).unwrap();
+        assert!(read_records::<serde_json::Value>(&path).is_err());
+    }
 }

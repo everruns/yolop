@@ -1191,6 +1191,63 @@ mod tests {
         ToolCompletedData,
     };
 
+    #[tokio::test]
+    async fn replay_reads_the_native_authority_and_skips_jsonl_only_sessions() {
+        use everruns::Engine;
+        use everruns::hosting::{AgentBuild, SqliteHosting};
+        let root = tempfile::tempdir().unwrap();
+
+        // A JSONL-only session (saved before the authority) replays as empty.
+        let legacy = SessionId::new();
+        let legacy_dir = session_dir_path(root.path(), legacy);
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let event = Event::new(
+            legacy,
+            EventContext::default(),
+            InputMessageData::new(RuntimeMessage::user("old")),
+        );
+        std::fs::write(
+            legacy_dir.join("events.jsonl"),
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+        let replayed = replay(&session_log_path(&legacy_dir), legacy).unwrap();
+        assert!(replayed.events.is_empty() && replayed.max_sequence.is_none());
+
+        // A native session replays from SQLite.
+        let id = SessionId::new();
+        let hosting = SqliteHosting::open(root.path().join("engine.sqlite")).unwrap();
+        let build = AgentBuild::new("yolop", format!("v1:{id}"));
+        let agent = everruns::Agent::builder()
+            .instructions("replay")
+            .model(everruns::Model::simulated("native answer"))
+            .build()
+            .unwrap();
+        let engine = Engine::builder()
+            .hosting(hosting)
+            .register(build.clone(), agent)
+            .build();
+        engine.create_registered(id, &build).await.unwrap();
+        engine
+            .resume(id)
+            .await
+            .unwrap()
+            .run("native ask")
+            .await
+            .unwrap();
+        let dir = session_dir_path(root.path(), id);
+        let replayed = replay(&session_log_path(&dir), id).unwrap();
+        assert!(replayed.max_sequence.is_some());
+        assert!(
+            replayed
+                .messages
+                .iter()
+                .any(|message| message.text() == Some("native ask")),
+            "{:?}",
+            replayed.messages
+        );
+    }
+
     #[test]
     fn session_lease_release_does_not_wait_for_an_inherited_descriptor() {
         let session = tempfile::tempdir().unwrap();
