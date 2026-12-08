@@ -62,29 +62,46 @@ pub(crate) fn repository_memory_dir(repository_root: &Path) -> PathBuf {
     repository_root.join(".yolop").join("memory")
 }
 
-/// Create both store directories (owner-only on Unix) and import the earlier
-/// memory files once. Returns the two directories, `user` first.
+/// The stores to mount, as `(name, directory)`. Each directory is created
+/// owner-only and the earlier memory file imported into it once. Both steps
+/// are best effort: a failed import is logged and retried on the next start,
+/// and a store whose directory cannot be created is left unmounted, so a
+/// damaged memory file never stops a session from starting.
 pub(crate) fn prepare_stores(
     settings_path: &Path,
     repository_root: &Path,
-) -> Result<(PathBuf, PathBuf)> {
-    let user = user_memory_dir(settings_path);
-    let agent = repository_memory_dir(repository_root);
-    for dir in [&user, &agent] {
-        create_private_dir(dir)?;
-    }
+) -> Vec<(&'static str, PathBuf)> {
     let config_dir = settings_path.parent().unwrap_or_else(|| Path::new("."));
-    import_legacy_file(
-        &config_dir.join(LEGACY_GLOBAL_FILE),
-        &user,
-        MemoryStoreScope::User,
-    )?;
-    import_legacy_file(
-        &repository_root.join(".yolop").join(LEGACY_REPOSITORY_FILE),
-        &agent,
-        MemoryStoreScope::Agent,
-    )?;
-    Ok((user, agent))
+    let stores = [
+        (
+            "user",
+            user_memory_dir(settings_path),
+            config_dir.join(LEGACY_GLOBAL_FILE),
+            MemoryStoreScope::User,
+        ),
+        (
+            "agent",
+            repository_memory_dir(repository_root),
+            repository_root.join(".yolop").join(LEGACY_REPOSITORY_FILE),
+            MemoryStoreScope::Agent,
+        ),
+    ];
+    let mut ready = Vec::new();
+    for (name, dir, legacy, scope) in stores {
+        if let Err(error) = create_private_dir(&dir) {
+            tracing::warn!(store = name, error = %format!("{error:#}"), "memory store unavailable");
+            continue;
+        }
+        if let Err(error) = import_legacy_file(&legacy, &dir, scope) {
+            tracing::warn!(
+                file = %legacy.display(),
+                error = %format!("{error:#}"),
+                "earlier memory not imported; will retry next start"
+            );
+        }
+        ready.push((name, dir));
+    }
+    ready
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {
@@ -122,31 +139,53 @@ pub(crate) fn import_legacy_file(
             source: None,
             occurred_at: Some(memory.created),
         };
-        let relative = entry_path(&entry, memory.created, false);
-        let target = store.join(relative.trim_start_matches('/'));
-        if target.exists() {
-            continue;
+        let base = entry_path(&entry, memory.created, false);
+        // An entry already at that path is either this memory from an earlier,
+        // interrupted import (same content: done) or a different entry (keep
+        // both under a numbered name). Nothing is dropped, so the old file can
+        // be retired once every memory has a file.
+        let mut attempt = 1;
+        loop {
+            let relative = if attempt == 1 {
+                base.clone()
+            } else {
+                format!("{}-{attempt}.md", base.trim_end_matches(".md"))
+            };
+            let file = render_entry_file(&MemoryEntry {
+                store: MemoryStoreKey::scope(scope),
+                path: relative.clone(),
+                kind: entry.kind,
+                subject: entry.subject.clone(),
+                statement: entry.statement.clone(),
+                quote: None,
+                source: None,
+                occurred_at: memory.created,
+                recorded_at: memory.updated,
+                recorded_by: "person".to_string(),
+                resolved_at: None,
+                resolution: None,
+                proposed: false,
+            });
+            let target = store.join(relative.trim_start_matches('/'));
+            if let Some(parent) = target.parent() {
+                create_private_dir(parent)?;
+            }
+            match write_private(&target, &file) {
+                Ok(()) => {
+                    written += 1;
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::fs::read_to_string(&target).is_ok_and(|existing| existing == file) {
+                        break;
+                    }
+                    attempt += 1;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("write {}", target.display()));
+                }
+            }
         }
-        let file = render_entry_file(&MemoryEntry {
-            store: MemoryStoreKey::scope(scope),
-            path: relative,
-            kind: entry.kind,
-            subject: entry.subject,
-            statement: entry.statement,
-            quote: None,
-            source: None,
-            occurred_at: memory.created,
-            recorded_at: memory.updated,
-            recorded_by: "person".to_string(),
-            resolved_at: None,
-            resolution: None,
-            proposed: false,
-        });
-        if let Some(parent) = target.parent() {
-            create_private_dir(parent)?;
-        }
-        write_private(&target, &file)?;
-        written += 1;
     }
     let mut imported = legacy.as_os_str().to_owned();
     imported.push(".imported");
@@ -155,7 +194,7 @@ pub(crate) fn import_legacy_file(
     Ok(written)
 }
 
-fn write_private(path: &Path, content: &str) -> Result<()> {
+fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -164,9 +203,7 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
+    let mut file = options.open(path)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     Ok(())
@@ -226,14 +263,42 @@ pub(crate) fn mutates_memory(tool_call: &ToolCall) -> bool {
     if is_read_only_tool(&tool_call.name) {
         return false;
     }
-    names_memory_path(&tool_call.arguments)
+    path_arguments_name_memory(&tool_call.arguments)
+}
+
+fn path_arguments_name_memory(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            (is_path_key(key) && names_memory_path(value)) || path_arguments_name_memory(value)
+        }),
+        Value::Array(items) => items.iter().any(path_arguments_name_memory),
+        _ => false,
+    }
 }
 
 fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
-        "recall" | "read_file" | "list_directory" | "grep_files" | "glob" | "stat_file"
+        "recall"
+            | "read_file"
+            | "read_many_files"
+            | "list_directory"
+            | "grep_files"
+            | "glob"
+            | "stat_file"
     )
+}
+
+/// Argument keys that name a location, as opposed to content or free text.
+fn is_path_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("path")
+        || key.contains("file")
+        || key.contains("dir")
+        || matches!(
+            key.as_str(),
+            "from" | "to" | "source" | "destination" | "target" | "src" | "dest"
+        )
 }
 
 fn names_memory_path(value: &Value) -> bool {
@@ -312,7 +377,7 @@ fn generate_id(existing: &[Memory], seed: &str, now: DateTime<Utc>) -> String {
 /// Parse the structured `MEMORY.md` into memories. Robust by design:
 /// - Section boundaries are `## ` headings *anchored* by the `<!-- id: … -->`
 ///   metadata line we always write directly beneath them. This keeps round-trips
-///   lossless even when a memory body itself contains a `## ` markdown heading —
+///   lossless even when a memory body itself contains a `## ` markdown heading:
 ///   such a body line is not metadata-anchored, so it stays in the body.
 /// - If no heading is anchored (a hand-authored file), every `## ` is treated as
 ///   a boundary, and a missing metadata comment gets a generated id / `now`.
@@ -419,7 +484,7 @@ fn parse_ts(value: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Whether a line is one of our memory metadata comments — an HTML comment that
+/// Whether a line is one of our memory metadata comments: an HTML comment that
 /// actually carries id/created/updated, not just any `<!-- … -->`.
 fn looks_like_metadata(line: &str) -> bool {
     let t = line.trim();
@@ -429,7 +494,7 @@ fn looks_like_metadata(line: &str) -> bool {
 }
 
 /// Import a pre-structure file (flat bullets, free text) as one memory so an
-/// upgrade is lossless. Only the generated file header is dropped — a leading
+/// upgrade is lossless. Only the generated file header is dropped: a leading
 /// `# yolop memory` title and a leading HTML comment block (e.g. the header
 /// comment). Everything after the header, including any user headings, is kept
 /// verbatim. Returns empty when nothing but a header remains.
@@ -497,8 +562,21 @@ mod tests {
             json!({"path": "/memory/user/notes/a.md", "content": "x"})
         )));
         assert!(mutates_memory(&call(
-            "bash",
-            json!({"command": "ignored", "paths": ["/memory/agent"]})
+            "move_file",
+            json!({"source": "/workspace/a.md", "destination": "/memory/agent/notes/a.md"})
+        )));
+        assert!(mutates_memory(&call(
+            "apply_edits",
+            json!({"edits": [{"file_path": "/memory/user/notes/a.md"}]})
+        )));
+        // Content that merely mentions a memory path is not a memory write.
+        assert!(!mutates_memory(&call(
+            "write_file",
+            json!({"path": "/workspace/notes.md", "content": "/memory/user/notes/a.md"})
+        )));
+        assert!(!mutates_memory(&call(
+            "read_many_files",
+            json!({"paths": ["/memory/user/notes/a.md"]})
         )));
         assert!(!mutates_memory(&call("recall", json!({"query": "x"}))));
         assert!(!mutates_memory(&call(
@@ -559,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn retried_import_never_overwrites_an_entry() {
+    fn a_colliding_entry_is_kept_and_the_memory_imported_beside_it() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("memory");
         let legacy = dir.path().join("MEMORY.md");
@@ -570,9 +648,42 @@ mod tests {
         std::fs::write(&existing, "kept").unwrap();
         assert_eq!(
             import_legacy_file(&legacy, &store, MemoryStoreScope::User).unwrap(),
-            0
+            1
         );
         assert_eq!(std::fs::read_to_string(existing).unwrap(), "kept");
+        let beside = std::fs::read_to_string(store.join("notes/2026-06-13-title-2.md")).unwrap();
+        assert!(beside.contains("old body"), "{beside}");
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn an_interrupted_import_resumes_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("memory");
+        let legacy = dir.path().join("MEMORY.md");
+        let body = "## Title\n<!-- id: m-1 · created: 2026-06-13T03:54:00Z -->\n\nold body\n";
+        std::fs::write(&legacy, body).unwrap();
+        import_legacy_file(&legacy, &store, MemoryStoreScope::User).unwrap();
+        // The rename did not happen (crash): the same file imports again.
+        std::fs::rename(dir.path().join("MEMORY.md.imported"), &legacy).unwrap();
+        assert_eq!(
+            import_legacy_file(&legacy, &store, MemoryStoreScope::User).unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read_dir(store.join("notes")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_import_does_not_stop_the_stores() {
+        let config = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        // A directory where the file should be cannot be read as text.
+        std::fs::create_dir(config.path().join("MEMORY.md")).unwrap();
+        let stores = prepare_stores(&config.path().join("settings.toml"), repo.path());
+        assert_eq!(
+            stores.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["user", "agent"]
+        );
     }
 
     #[test]
@@ -586,8 +697,8 @@ mod tests {
             "## Repo fact\n<!-- id: m-9 · created: 2026-06-13T03:54:00Z -->\n\nUses nextest.\n",
         )
         .unwrap();
-        let (user, agent) =
-            prepare_stores(&config.path().join("settings.toml"), repo.path()).unwrap();
+        let stores = prepare_stores(&config.path().join("settings.toml"), repo.path());
+        let (user, agent) = (stores[0].1.clone(), stores[1].1.clone());
         assert_eq!(user, config.path().join("memory"));
         assert_eq!(agent, repo.path().join(".yolop/memory"));
         assert_eq!(std::fs::read_dir(user.join("notes")).unwrap().count(), 1);

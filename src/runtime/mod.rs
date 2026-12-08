@@ -5785,13 +5785,21 @@ pub async fn build_with_options(
             )
         })
         .collect();
+    // Sessions retained before memory v2 carry yolop's old `memory` id; name
+    // the capability they now run explicitly rather than rely on an alias.
+    for cap in &mut native_capabilities {
+        if cap.id() == LEGACY_MEMORY_CAPABILITY_ID {
+            *cap = CapabilityRef::with_config(AGENT_MEMORY_CAPABILITY_ID, serde_json::json!({}));
+        }
+    }
     // Sessions retained before the approval gate existed still get it: a
     // memory store must never be writable without asking.
-    if native_capabilities.iter().any(|cap| {
-        cap.id() == AGENT_MEMORY_CAPABILITY_ID || cap.id() == LEGACY_MEMORY_CAPABILITY_ID
-    }) && !native_capabilities
+    if native_capabilities
         .iter()
-        .any(|cap| cap.id() == MEMORY_APPROVAL_CAPABILITY_ID)
+        .any(|cap| cap.id() == AGENT_MEMORY_CAPABILITY_ID)
+        && !native_capabilities
+            .iter()
+            .any(|cap| cap.id() == MEMORY_APPROVAL_CAPABILITY_ID)
     {
         native_capabilities.push(CapabilityRef::with_config(
             MEMORY_APPROVAL_CAPABILITY_ID,
@@ -5801,21 +5809,17 @@ pub async fn build_with_options(
     for capability in &native_capabilities {
         native_harness = native_harness.capability(capability.clone());
     }
-    let (user_memory, repository_memory) = crate::capabilities::memory::prepare_stores(
+    let mut native_agent = native_agent;
+    for (name, directory) in crate::capabilities::memory::prepare_stores(
         settings.path(),
         &crate::exec::worktree::main_repo_for_worktree(&effective_root)
             .unwrap_or_else(|| effective_root.to_path_buf()),
-    )?;
-    let native_agent = native_agent
-        .memory(everruns::memory::MemoryDirectory::directory(
-            "user",
-            user_memory,
-        ))
-        .memory(everruns::memory::MemoryDirectory::directory(
-            "agent",
-            repository_memory,
-        ))
-        .build()?;
+    ) {
+        native_agent = native_agent.memory(everruns::memory::MemoryDirectory::directory(
+            name, directory,
+        ));
+    }
+    let native_agent = native_agent.build()?;
     engine.register_agent_with_environment(
         engine_build.clone(),
         native_agent,
