@@ -35,6 +35,10 @@ impl App {
             .sessions_dir()
             .to_path_buf();
         self.workflow.cancel_load();
+        // A debounced search still armed would call `load_sessions`, which
+        // aborts this write before it runs; the reload after the write
+        // replaces it anyway.
+        self.workflow.search_due = None;
         self.workflow.pending = Some(tokio::task::spawn_blocking(move || {
             let mut labels = crate::runtime::session_labels::read(&root, id)?;
             let message = match edit {
