@@ -1532,7 +1532,13 @@ impl App {
     }
 
     fn workflow_query_changed(&mut self) {
-        if self.workflow.panel == Some(WorkflowPanel::Sessions) {
+        // While a command input is open the query holds its argument (a new
+        // session name, a task message), not a search, so it must not arm the
+        // debounced session reload: that reload aborts whatever write is
+        // pending when it fires.
+        if self.workflow.panel == Some(WorkflowPanel::Sessions)
+            && self.workflow.command_input.is_none()
+        {
             self.workflow.cancel_load();
             self.workflow.search_due = Some(Instant::now() + Duration::from_millis(200));
         }
@@ -1869,6 +1875,41 @@ mod preview_lifetime_tests {
                 .unwrap()
                 .iter()
                 .any(|line| line.text.contains("keep this completed task"))
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_a_session_is_not_aborted_by_the_search_debounce() {
+        let mut test = super::super::tests::app_with_llmsim().await;
+        test.app.setup = None;
+        test.app.dispatch_command_for_test("sessions").await;
+        let id = test.app.session_id();
+        test.app.workflow.editing_session = Some(id);
+        test.app.workflow.command_input = Some("rename-session".into());
+        test.app.workflow_paste("Renamed session");
+        assert!(test.app.workflow.search_due.is_none());
+
+        // A debounce armed before the rename (a search typed earlier) must not
+        // fire into the label write either.
+        test.app.workflow.search_due = Some(Instant::now());
+        test.app
+            .update_session_labels(Some("Renamed session".into()));
+        assert!(test.app.workflow.search_due.is_none());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while test.app.workflow.pending.is_some() {
+            assert!(Instant::now() < deadline, "label write did not finish");
+            test.app.poll_workflow();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            crate::runtime::session_labels::read(
+                test.app.session.handles().checkpoints.sessions_dir(),
+                id
+            )
+            .unwrap()
+            .title
+            .as_deref(),
+            Some("Renamed session")
         );
     }
 
