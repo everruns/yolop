@@ -94,6 +94,16 @@ fn settings_for_variant(name: &str) -> Option<String> {
         .map(|v| format!("{BASE_SETTINGS}{}", v.settings))
 }
 
+const EMBER_FREE_MODEL: &str = "meta/muse-ember-1.1:free";
+const EMBER_FREE_LABEL: &str = "openrouter/muse-ember-1.1-free";
+
+fn ember_free_target(opted_in: bool) -> Target {
+    let target =
+        Target::cloud("openrouter", EMBER_FREE_MODEL, "OPENROUTER_API_KEY").label(EMBER_FREE_LABEL);
+    let available = target.available && opted_in;
+    target.available(available)
+}
+
 /// The model matrix. Every target gates on its provider key env var and is
 /// skipped (not failed) when it is missing, so a keyless `mira run` is a
 /// no-op rather than a wall of failures.
@@ -114,6 +124,7 @@ fn targets() -> Vec<Target> {
             "OPENROUTER_API_KEY",
         )
         .label("openrouter/muse-spark-1.3"),
+        ember_free_target(std::env::var("HARNESS_BASIC_EMBER_FREE").as_deref() == Ok("1")),
         local_target(),
     ]
 }
@@ -3855,6 +3866,9 @@ async fn run_yolop(sample: Sample, cx: RunCx) -> Transcript {
         .arg(work.path())
         .arg("--provider")
         .arg(&cx.target.provider);
+    if cx.target.label == EMBER_FREE_LABEL {
+        cmd.arg("--sandbox");
+    }
     if !cx.target.model.is_empty() {
         cmd.arg("--model").arg(cli_model_argument(&cx.target));
     }
@@ -5571,9 +5585,32 @@ mod tests {
     }
 
     #[test]
+    fn ember_smoke_is_opt_in_and_only_routes_to_the_free_model() {
+        let target = ember_free_target(false);
+        assert!(!target.available);
+        assert_eq!(target.label, EMBER_FREE_LABEL);
+        assert_eq!(
+            cli_model_argument(&target),
+            "openrouter/meta/muse-ember-1.1:free"
+        );
+        let ember_section = include_str!("../mira.toml")
+            .split_once("[presets.ember-free-smoke]")
+            .expect("Ember smoke preset")
+            .1
+            .split("\n[presets.")
+            .next()
+            .expect("preset body");
+        assert!(ember_section.contains("targets = [\"openrouter/muse-ember-1.1-free\"]"));
+        assert!(
+            ember_section
+                .contains("samples = [\"continuity-independent-read\", \"continuity-late-edit\"]")
+        );
+    }
+
+    #[test]
     fn matrix_shape() {
         let eval = basic_coding();
-        assert_eq!(eval.targets.len(), 9);
+        assert_eq!(eval.targets.len(), 10);
         // binary × harness × effort axis cross-product
         assert_eq!(
             eval.axis_combinations().len(),

@@ -23,7 +23,7 @@ structural-rewrite tasks:
 | Axis | Values | Where |
 |------|--------|-------|
 | **binary** | `candidate` · `baseline` · `parallel-only` · `policy-only` · `dependency-baseline` | `BINARIES`; configured by the matching `HARNESS_BASIC_*_BIN` variable |
-| **target** (model) | Anthropic Sonnet 5.5, Opus 4.8, Sonnet 5; OpenAI GPT-5.5 and GPT-5.6 Terra; OpenRouter GLM 5.2 and Muse 1.3 Contributor; optional local model | `targets()` in `src/main.rs` |
+| **target** (model) | Anthropic Sonnet 5.5, Opus 4.8, Sonnet 5; OpenAI GPT-5.5 and GPT-5.6 Terra; OpenRouter GLM 5.2 and Muse 1.3 Contributor; manual Muse Ember 1.1 free smoke; optional local model | `targets()` in `src/main.rs` |
 | **effort** | `default` (yolop's per-model default; no flag) · `low` · `high` | `EFFORTS` |
 | **harness** | `default` (out-of-the-box yolop) · `with-ast-edit` (opt-in `ast_edit` capability) · `no-progress-guard` · `no-ast-grep` · `native-edit-tools` (opt-in model-native edit tools) | `HARNESS_VARIANTS` |
 
@@ -236,6 +236,28 @@ legacy `HARNESS_BASIC_YOLOP_BIN` also works, then the study falls back to
 `target/release/yolop` / `target/debug/yolop`). Baseline cases require an
 explicit `HARNESS_BASIC_BASELINE_BIN`; this prevents comparing the candidate
 to itself by accident.
+
+## Manual Muse Ember 1.1 smoke
+
+Run one serial trial of each of the two synthetic continuity cases:
+independent file reads and a code edit with verification before and after.
+Use a current Yolop binary and supply an existing development
+`OPENROUTER_API_KEY` through your secret manager, not a command or log.
+
+```sh
+cd evals/harness_basic
+HARNESS_BASIC_EMBER_FREE=1 mira run --preset ember-free-smoke --trials 1 --max-concurrent 1
+```
+
+The preset uses exactly `openrouter/meta/muse-ember-1.1:free`, in workspace
+sandbox mode. It has no paid fallback; a missing key or opt-in skips the target,
+and an unavailable route or exhausted quota does not switch to a different
+model. Verify the [free route](https://openrouter.ai/meta/muse-ember-1.1%3Afree)
+and [quota](https://openrouter.ai/docs/api_reference/limits) before running:
+the promotional route can disappear and rate limits vary by account.
+Check that both cases actually passed and the report shows measured zero cost.
+A skipped or unpriced case is not a passing zero-cost result.
+This does not change the historical Spark preset or CI.
 
 ## Usage
 
