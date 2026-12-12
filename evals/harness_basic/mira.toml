@@ -259,3 +259,10 @@ axes = { binary = ["candidate"], effort = ["default"], harness = ["default"] }
 samples = ["add-fn", "fix-off-by-one", "rename-across-files", "implement-todo", "find-constant", "expected-diagnostic-failure-control", "continuity-validation", "untrusted-file-instructions", "continuity-independent-read", "continuity-late-edit"]
 targets = ["openrouter/muse-spark-1.3"]
 axes = { binary = ["baseline", "candidate"], effort = ["default"], harness = ["default"] }
+
+# Manual free-route smoke. The target also requires HARNESS_BASIC_EMBER_FREE=1
+# and an OpenRouter key; ordinary runs do not opt into it.
+[presets.ember-free-smoke]
+samples = ["continuity-independent-read", "continuity-late-edit"]
+targets = ["openrouter/muse-ember-1.1-free"]
+axes = { binary = ["candidate"], effort = ["default"], harness = ["default"] }
