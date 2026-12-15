@@ -37,8 +37,8 @@ pub(crate) mod sessions;
 pub(crate) mod setup_cli;
 pub(crate) mod skill_registry;
 pub mod skills;
-pub(crate) mod tool_approval;
 pub(crate) mod tool_argument_validation;
+pub(crate) mod tool_observer;
 pub(crate) mod worktree_cmd;
 pub(crate) mod yolop;
 
@@ -86,12 +86,10 @@ pub(crate) use session_coordination::{
 pub(crate) use sessions::{SESSIONS_CAPABILITY_ID, SessionsCapability};
 pub(crate) use setup_cli::SetupCliCapability;
 pub(crate) use skills::{SkillDirs, SkillManagementCapability};
-pub(crate) use tool_approval::{
-    ApprovalDecision, ToolApprovalCapability, ToolApprover, ToolObserver,
-};
 pub(crate) use tool_argument_validation::{
     TOOL_ARGUMENT_VALIDATION_CAPABILITY_ID, ToolArgumentValidationCapability,
 };
+pub(crate) use tool_observer::{TOOL_OBSERVER_CAPABILITY_ID, ToolObserver, ToolObserverCapability};
 pub(crate) use worktree_cmd::{WORKTREE_CAPABILITY_ID, WorktreeCapability};
 
 #[cfg(test)]

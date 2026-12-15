@@ -4139,13 +4139,8 @@ pub struct BuildOptions {
     /// client-configured server wins on a name collision. Empty for hosts that
     /// do not carry per-session MCP config (the TUI, `--print`).
     pub client_mcp_servers: ScopedMcpServers,
-    /// Host that can interactively approve tool calls (ACP
-    /// `session/request_permission`). When set, the tool-approval gate is
-    /// registered and enforces the current approval level; hosts without an
-    /// interactive prompt (the TUI, `--print`) leave it `None`.
-    pub tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
-    /// Sees each tool call before the approval gate (registered only with
-    /// `tool_approver`).
+    /// Sees each tool call before it runs (ACP v2 snapshots edited files).
+    /// Never blocks: yolop has no hard tool gate, approval is soft only.
     pub tool_observer: Option<crate::capabilities::ToolObserver>,
     /// Instructions an ACP v2 client supplies for the session.
     pub client_system_prompt: Option<ClientSystemPrompt>,
@@ -4200,7 +4195,6 @@ impl Default for BuildOptions {
             client_ui: ClientUiContext::None,
             acp_allow_hosted_provider_fallback: true,
             client_mcp_servers: ScopedMcpServers::new(),
-            tool_approver: None,
             tool_observer: None,
             client_system_prompt: None,
             additional_directories: Vec::new(),
@@ -5325,15 +5319,10 @@ pub async fn build_with_options(
     let (soft_approval, pending_approval) =
         crate::capabilities::soft_approval_capability(settings.clone(), settings.clone());
     capabilities.register(soft_approval);
-    // Hard approval gate — the enforcement half of the same `approval_mode`.
-    // Only registered when the host can service an interactive prompt (ACP);
-    // it blocks risky tools behind that approval instead of trusting the model
-    // to pause.
-    if let Some(approver) = options.tool_approver.clone() {
-        capabilities.register(
-            crate::capabilities::ToolApprovalCapability::new(approver, settings.clone())
-                .with_observer(options.tool_observer.clone()),
-        );
+    // No hard approval gate, in any host: yolop is soft-approval only. The
+    // observer just watches calls (ACP v2 file snapshots).
+    if let Some(observer) = options.tool_observer.clone() {
+        capabilities.register(crate::capabilities::ToolObserverCapability::new(observer));
     }
     capabilities.register(CodingBashCapability {
         workspace: workspace.clone(),
@@ -5528,12 +5517,11 @@ pub async fn build_with_options(
     // Session overlays keep attached extension enable/disable reversible.
     let session_extension_capabilities =
         take_session_extension_capabilities(&mut harness_capabilities);
-    // Resolve the hard approval gate only when a host supplied an approver
-    // (ACP): registering it above is not enough — its pre-tool hook is collected
-    // only from the *resolved* capability set.
-    if options.tool_approver.is_some() {
+    // Registering the observer above is not enough: its pre-tool hook is
+    // collected only from the *resolved* capability set.
+    if options.tool_observer.is_some() {
         harness_capabilities.push(CapabilityRef::new(
-            everruns_core::builtins::tool_approval::TOOL_APPROVAL_CAPABILITY_ID,
+            crate::capabilities::TOOL_OBSERVER_CAPABILITY_ID,
         ));
     }
 

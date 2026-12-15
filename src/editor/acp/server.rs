@@ -24,9 +24,6 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, ConnectTo, Lines};
 use anyhow::Result;
 use async_trait::async_trait;
-use everruns_contracts::tool_types::{
-    ToolCall as RuntimeToolCall, ToolDefinition as RuntimeToolDefinition,
-};
 use everruns_contracts::typed_id::SessionId as RuntimeSessionId;
 use everruns_core::ContentPart;
 use everruns_core::builtins::ask_user::AskUser;
@@ -40,7 +37,6 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::capabilities::{ApprovalDecision, ToolApprover};
 use crate::config::{ApprovalMode, SettingsStore};
 use crate::runtime::background_wake::{
     WakeHandoff, WakeMessage, WakeReceiver, coalesce_pending_wakes,
@@ -50,15 +46,14 @@ use crate::tui::input::image_input::{MAX_IMAGE_BYTES, image_part_from_base64};
 
 pub(super) mod v2;
 
-use super::bridge::{Translator, tool_kind};
+use super::bridge::Translator;
 use super::modes;
 use super::protocol::{
     self, AgentCapabilities, AuthMethod, AuthenticateParams, AuthenticateResult, AvailableCommand,
     AvailableCommandInput, ConfigOptionUpdate, CurrentModeUpdate, Implementation, InitializeParams,
     InitializeResult, LoadSessionParams, LoadSessionResult, McpCapabilities, McpServer, Meta,
-    NewSessionParams, NewSessionResult, PermissionOption, PermissionOptionKind, PromptCapabilities,
-    PromptParams, PromptResult, RequestPermissionOutcome, RequestPermissionParams, SessionConfigId,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    NewSessionParams, NewSessionResult, PromptCapabilities, PromptParams, PromptResult,
+    SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeParams, SetSessionModeResult, StopReason,
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
@@ -131,7 +126,6 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         cwd: PathBuf,
         resume_session_id: Option<RuntimeSessionId>,
         client_mcp_servers: ScopedMcpServers,
-        tool_approver: Option<Arc<dyn ToolApprover>>,
         ask_user: Arc<dyn AskUser>,
         extras: SessionExtras,
     ) -> Result<BuiltRuntime>;
@@ -304,105 +298,6 @@ impl Peer {
     async fn background_changed(&self, session_id: &str) {
         if let PeerLink::V2(link) = &self.link {
             link.background_changed(session_id).await;
-        }
-    }
-
-    /// Ask the client to pick one of the permission options. `Ok(None)` means
-    /// the client cancelled the request.
-    async fn request_permission(
-        &self,
-        request: RequestPermissionParams,
-    ) -> std::result::Result<Option<String>, agent_client_protocol::Error> {
-        match &self.link {
-            PeerLink::V1(cx) => match cx.send_request(request).block_task().await?.outcome {
-                RequestPermissionOutcome::Selected(selected) => {
-                    Ok(Some(selected.option_id.to_string()))
-                }
-                RequestPermissionOutcome::Cancelled => Ok(None),
-                // `RequestPermissionOutcome` is non-exhaustive: a future
-                // variant must never read as approval.
-                _ => Ok(Some(String::new())),
-            },
-            PeerLink::V2(link) => link.request_permission(request).await,
-        }
-    }
-}
-
-/// Backs the tool-approval gate with the ACP client: each gated tool becomes a
-/// `session/request_permission` the client renders, and the turn suspends on the
-/// answer. Safe because the whole turn runs in a spawned task (see
-/// `respond_prompt`), off the SDK event loop, so awaiting the client reply never
-/// deadlocks dispatch.
-struct AcpToolApprover {
-    peer: Arc<Peer>,
-}
-
-/// Option ids for the four ACP permission choices, mapped back to a decision.
-const PERMISSION_ALLOW_ONCE: &str = "allow_once";
-const PERMISSION_ALLOW_ALWAYS: &str = "allow_always";
-const PERMISSION_REJECT_ONCE: &str = "reject_once";
-const PERMISSION_REJECT_ALWAYS: &str = "reject_always";
-
-#[async_trait]
-impl ToolApprover for AcpToolApprover {
-    async fn approve(
-        &self,
-        session_id: RuntimeSessionId,
-        tool_call: &RuntimeToolCall,
-        tool_def: &RuntimeToolDefinition,
-    ) -> ApprovalDecision {
-        let fields = ToolCallUpdateFields::new()
-            .title(tool_def.name().to_string())
-            .kind(tool_kind(&tool_call.name))
-            .status(ToolCallStatus::Pending)
-            .raw_input(tool_call.arguments.clone());
-        let request = RequestPermissionParams::new(
-            session_id.to_string(),
-            ToolCallUpdate::new(tool_call.id.clone(), fields),
-            vec![
-                PermissionOption::new(
-                    PERMISSION_ALLOW_ONCE,
-                    "Allow",
-                    PermissionOptionKind::AllowOnce,
-                ),
-                PermissionOption::new(
-                    PERMISSION_ALLOW_ALWAYS,
-                    "Allow, don't ask again",
-                    PermissionOptionKind::AllowAlways,
-                ),
-                PermissionOption::new(
-                    PERMISSION_REJECT_ONCE,
-                    "Reject",
-                    PermissionOptionKind::RejectOnce,
-                ),
-                PermissionOption::new(
-                    PERMISSION_REJECT_ALWAYS,
-                    "Reject, don't ask again",
-                    PermissionOptionKind::RejectAlways,
-                ),
-            ],
-        );
-
-        match self.peer.request_permission(request).await {
-            Ok(None) => ApprovalDecision::Cancelled,
-            Ok(Some(option_id)) => match option_id.as_str() {
-                PERMISSION_ALLOW_ONCE => ApprovalDecision::Allow,
-                PERMISSION_ALLOW_ALWAYS => ApprovalDecision::AllowAlways,
-                PERMISSION_REJECT_ONCE => ApprovalDecision::Reject,
-                PERMISSION_REJECT_ALWAYS => ApprovalDecision::RejectAlways,
-                // Unknown options, including a future outcome variant, reject
-                // rather than silently allow.
-                other => {
-                    tracing::warn!(option = other, "acp: unknown permission option");
-                    ApprovalDecision::Reject
-                }
-            },
-            Err(err) => {
-                // The client could not answer or the connection is winding
-                // down. `Unavailable` makes the hard gate fail closed.
-                tracing::warn!(%err, "acp: request_permission failed; rejecting tool");
-                ApprovalDecision::Unavailable
-            }
         }
     }
 }
@@ -815,16 +710,12 @@ async fn open_session<F: RuntimeFactory>(
     client_mcp_servers: ScopedMcpServers,
     extras: SessionExtras,
 ) -> std::result::Result<Arc<Session>, agent_client_protocol::Error> {
-    let tool_approver: Option<Arc<dyn ToolApprover>> =
-        Some(Arc::new(AcpToolApprover { peer: peer.clone() }));
-
     let built = server
         .factory
         .build(
             cwd,
             None,
             client_mcp_servers,
-            tool_approver,
             server.questioner(peer),
             extras,
         )
@@ -884,15 +775,12 @@ async fn reopen_session<F: RuntimeFactory>(
             "unknown session id `{requested_id}`"
         )));
     }
-    let tool_approver: Option<Arc<dyn ToolApprover>> =
-        Some(Arc::new(AcpToolApprover { peer: peer.clone() }));
     let built = server
         .factory
         .build(
             cwd,
             Some(resume_session_id),
             client_mcp_servers,
-            tool_approver,
             server.questioner(peer),
             extras,
         )

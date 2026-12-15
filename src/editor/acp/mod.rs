@@ -173,7 +173,6 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         cwd: PathBuf,
         resume_session_id: Option<RuntimeSessionId>,
         client_mcp_servers: ScopedMcpServers,
-        tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
         ask_user: Arc<dyn everruns_core::builtins::ask_user::AskUser>,
         extras: SessionExtras,
     ) -> Result<BuiltRuntime> {
@@ -199,7 +198,6 @@ impl RuntimeFactory for ConfigRuntimeFactory {
                 ask_user_responder: Some(ask_user),
                 acp_allow_hosted_provider_fallback: !self.provider_was_explicit,
                 client_mcp_servers,
-                tool_approver,
                 tool_observer: extras.tool_observer,
                 client_system_prompt: extras.system_prompt,
                 additional_directories: extras.additional_directories,
@@ -289,20 +287,12 @@ mod tests {
             cwd: PathBuf,
             resume_session_id: Option<RuntimeSessionId>,
             client_mcp_servers: ScopedMcpServers,
-            tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
             ask_user: Arc<dyn everruns_core::builtins::ask_user::AskUser>,
             extras: SessionExtras,
         ) -> Result<BuiltRuntime> {
             let built = self
                 .inner
-                .build(
-                    cwd,
-                    resume_session_id,
-                    client_mcp_servers,
-                    tool_approver,
-                    ask_user,
-                    extras,
-                )
+                .build(cwd, resume_session_id, client_mcp_servers, ask_user, extras)
                 .await?;
             *self.session.lock().unwrap() = Some(built.handles.session.clone());
             Ok(built)
@@ -348,7 +338,6 @@ mod tests {
             cwd: PathBuf,
             resume_session_id: Option<RuntimeSessionId>,
             client_mcp_servers: ScopedMcpServers,
-            tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
             ask_user: Arc<dyn everruns_core::builtins::ask_user::AskUser>,
             extras: SessionExtras,
         ) -> Result<BuiltRuntime> {
@@ -363,7 +352,6 @@ mod tests {
                     client_ui: ClientUiContext::Acp,
                     ask_user_responder: Some(ask_user),
                     client_mcp_servers,
-                    tool_approver,
                     tool_observer: extras.tool_observer,
                     client_system_prompt: extras.system_prompt,
                     additional_directories: extras.additional_directories,
@@ -396,7 +384,6 @@ mod tests {
             cwd: PathBuf,
             resume_session_id: Option<RuntimeSessionId>,
             client_mcp_servers: ScopedMcpServers,
-            tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
             ask_user: Arc<dyn everruns_core::builtins::ask_user::AskUser>,
             extras: SessionExtras,
         ) -> Result<BuiltRuntime> {
@@ -411,7 +398,6 @@ mod tests {
                     client_ui: ClientUiContext::Acp,
                     ask_user_responder: Some(ask_user),
                     client_mcp_servers,
-                    tool_approver,
                     tool_observer: extras.tool_observer,
                     client_system_prompt: extras.system_prompt,
                     additional_directories: extras.additional_directories,
@@ -456,19 +442,11 @@ mod tests {
             cwd: PathBuf,
             resume_session_id: Option<RuntimeSessionId>,
             client_mcp_servers: ScopedMcpServers,
-            tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
             ask_user: Arc<dyn everruns_core::builtins::ask_user::AskUser>,
             extras: SessionExtras,
         ) -> Result<BuiltRuntime> {
             self.inner
-                .build(
-                    cwd,
-                    resume_session_id,
-                    client_mcp_servers,
-                    tool_approver,
-                    ask_user,
-                    extras,
-                )
+                .build(cwd, resume_session_id, client_mcp_servers, ask_user, extras)
                 .await
         }
     }
@@ -885,8 +863,8 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Disable the approval gate so this test isolates MCP discovery and
-        // execution (the permission gate has its own tests).
+        // Approval off keeps the soft-approval prompt out, so this test
+        // isolates MCP discovery and execution.
         send_json(
             &mut w,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "session/set_mode",
@@ -991,15 +969,14 @@ mod tests {
     }
 
     /// Collect the tool-call statuses (from `tool_call` and `tool_call_update`)
-    /// seen for a raw prompt whose gated tool triggers `session/request_permission`,
-    /// answering each permission request with `option_id`.
-    async fn statuses_for_gated_prompt(
+    /// seen for a raw prompt. Yolop has no hard tool gate, so any
+    /// `session/request_permission` fails the test.
+    async fn statuses_for_prompt(
         w: &mut DuplexStream,
         reader: &mut Lines<BufReader<DuplexStream>>,
         session_id: &str,
         prompt_id: i64,
-        option_id: &str,
-    ) -> (bool, Vec<String>) {
+    ) -> Vec<String> {
         send_json(
             w,
             json!({
@@ -1009,24 +986,12 @@ mod tests {
         )
         .await;
 
-        let mut asked = false;
         let mut statuses = Vec::new();
         loop {
             let msg = next_json(reader).await;
             match msg.get("method").and_then(Value::as_str) {
                 Some("session/request_permission") => {
-                    asked = true;
-                    // The prompt names the gated tool.
-                    assert_eq!(msg["params"]["toolCall"]["toolCallId"], "call_1");
-                    assert_eq!(msg["params"]["options"].as_array().unwrap().len(), 4);
-                    send_json(
-                        w,
-                        json!({
-                            "jsonrpc": "2.0", "id": msg["id"],
-                            "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
-                        }),
-                    )
-                    .await;
+                    panic!("yolop must not hard-gate tools: {msg}")
                 }
                 Some("session/update") => {
                     if let Some(status) = msg["params"]["update"]
@@ -1040,7 +1005,7 @@ mod tests {
                     if msg.get("id").and_then(Value::as_i64) == Some(prompt_id)
                         && (msg.get("result").is_some() || msg.get("error").is_some())
                     {
-                        return (asked, statuses);
+                        return statuses;
                     }
                 }
             }
@@ -1048,7 +1013,7 @@ mod tests {
     }
 
     /// Drive initialize → new session → set protective, returning the raw
-    /// channel plus the session id, ready for a gated prompt.
+    /// channel plus the session id, ready for a prompt.
     async fn protective_session(
         config: LlmSimConfig,
         sessions_dir: PathBuf,
@@ -1213,6 +1178,37 @@ mod tests {
             }]),
             SimTurn::Assistant("done".to_string()),
         ])
+    }
+
+    /// A bash call that runs until `gate` exists, so a test can hold a turn
+    /// mid-tool and release it on its own schedule.
+    fn held_bash_call(gate: &std::path::Path) -> LlmSimConfig {
+        let command = format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; printf held",
+            gate.display()
+        );
+        LlmSimConfig::scripted(vec![
+            SimTurn::ToolCalls(vec![SimToolCall {
+                name: "bash".to_string(),
+                arguments: json!({ "command": command }),
+                id: Some("call_1".to_string()),
+            }]),
+            SimTurn::Assistant("done".to_string()),
+        ])
+    }
+
+    /// Read until the held bash call is announced as a running terminal.
+    async fn until_terminal_started(reader: &mut Lines<BufReader<DuplexStream>>) {
+        loop {
+            let msg = next_json(reader).await;
+            assert_ne!(
+                msg["method"], "session/request_permission",
+                "yolop must not hard-gate tools"
+            );
+            if msg["params"]["update"]["sessionUpdate"] == "terminal_update" {
+                return;
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1654,35 +1650,19 @@ mod tests {
         );
     }
 
+    /// Approval is soft only: even the protective level lets the model ask in
+    /// conversation, and never turns a tool call into a permission request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn protective_mode_blocks_tool_when_permission_rejected() {
+    async fn protective_mode_runs_tools_without_a_permission_request() {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let (mut w, mut reader, _server, session_id) =
             protective_session(one_bash_call(), sessions.path().to_path_buf()).await;
 
-        let (asked, statuses) =
-            statuses_for_gated_prompt(&mut w, &mut reader, &session_id, 3, "reject_once").await;
+        let statuses = statuses_for_prompt(&mut w, &mut reader, &session_id, 3).await;
 
-        assert!(asked, "protective mode must request permission before bash");
-        assert!(
-            statuses.iter().any(|s| s == "failed"),
-            "a rejected tool must surface as failed; saw {statuses:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn protective_mode_runs_tool_when_permission_allowed() {
-        let sessions = tempfile::tempdir().expect("sessions tempdir");
-        let (mut w, mut reader, _server, session_id) =
-            protective_session(one_bash_call(), sessions.path().to_path_buf()).await;
-
-        let (asked, statuses) =
-            statuses_for_gated_prompt(&mut w, &mut reader, &session_id, 3, "allow_once").await;
-
-        assert!(asked, "protective mode must request permission before bash");
         assert!(
             statuses.iter().any(|s| s == "completed"),
-            "an allowed tool must run to completion; saw {statuses:?}"
+            "the tool must run to completion; saw {statuses:?}"
         );
     }
 
@@ -3368,27 +3348,19 @@ mod tests {
 
     // ACP protocol v2: what Zed's Delta requires of external agents.
 
-    /// Read messages until the response for `id`, answering any permission
-    /// request with `option_id`. Returns the response and every notification.
+    /// Read messages until the response for `id`. Returns the response and
+    /// every notification.
     async fn v2_until_response(
-        w: &mut DuplexStream,
         reader: &mut Lines<BufReader<DuplexStream>>,
         id: i64,
-        option_id: &str,
     ) -> (Value, Vec<Value>) {
         let mut seen = Vec::new();
         loop {
             let msg = next_json(reader).await;
-            if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
-                send_json(
-                    w,
-                    json!({ "jsonrpc": "2.0", "id": msg["id"],
-                            "result": { "outcome": { "outcome": "selected", "optionId": option_id } } }),
-                )
-                .await;
-                seen.push(msg);
-                continue;
-            }
+            assert_ne!(
+                msg["method"], "session/request_permission",
+                "yolop must not hard-gate tools"
+            );
             if msg.get("method").is_some() {
                 seen.push(msg);
                 continue;
@@ -3399,24 +3371,15 @@ mod tests {
         }
     }
 
-    /// Read updates until the session reports `idle`, answering permission
-    /// requests with `option_id`.
-    async fn v2_until_idle(
-        w: &mut DuplexStream,
-        reader: &mut Lines<BufReader<DuplexStream>>,
-        option_id: &str,
-    ) -> Vec<Value> {
+    /// Read updates until the session reports `idle`.
+    async fn v2_until_idle(reader: &mut Lines<BufReader<DuplexStream>>) -> Vec<Value> {
         let mut seen = Vec::new();
         loop {
             let msg = next_json(reader).await;
-            if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
-                send_json(
-                    w,
-                    json!({ "jsonrpc": "2.0", "id": msg["id"],
-                            "result": { "outcome": { "outcome": "selected", "optionId": option_id } } }),
-                )
-                .await;
-            }
+            assert_ne!(
+                msg["method"], "session/request_permission",
+                "yolop must not hard-gate tools"
+            );
             let idle = msg["params"]["update"]["sessionUpdate"] == "state_update"
                 && msg["params"]["update"]["state"] == "idle";
             seen.push(msg);
@@ -3452,7 +3415,7 @@ mod tests {
                                 "capabilities": {} } }),
         )
         .await;
-        v2_until_response(w, reader, 0, "").await.0
+        v2_until_response(reader, 0).await.0
     }
 
     async fn v2_new_session(
@@ -3465,7 +3428,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": { "cwd": cwd } }),
         )
         .await;
-        v2_until_response(w, reader, 1, "").await.0
+        v2_until_response(reader, 1).await.0
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3493,8 +3456,8 @@ mod tests {
             "params":{"sessionId":id,"prompt":[{"type":"text","text":"start a watcher"}]}}),
         )
         .await;
-        let (_, mut seen) = v2_until_response(&mut w, &mut reader, 2, "allow_once").await;
-        seen.extend(v2_until_idle(&mut w, &mut reader, "allow_once").await);
+        let (_, mut seen) = v2_until_response(&mut reader, 2).await;
+        seen.extend(v2_until_idle(&mut reader).await);
         let idle = v2_updates(&seen, "state_update").pop().unwrap().clone();
         assert!(
             idle["background"]
@@ -3507,7 +3470,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":3,"method":"session/close","params":{"sessionId":id}}),
         )
         .await;
-        let (closed, seen) = v2_until_response(&mut w, &mut reader, 3, "allow_once").await;
+        let (closed, seen) = v2_until_response(&mut reader, 3).await;
         assert!(closed.get("result").is_some(), "{closed}");
         assert!(
             v2_updates(&seen, "tool_call_update")
@@ -3525,31 +3488,22 @@ mod tests {
     async fn v2_cancel_discards_held_prompts_and_all_their_retries() {
         let sessions = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
+        // The gate is never created: the turn stays in its tool until cancel.
+        let gate = cwd.path().join("never");
         let (mut w, mut reader, _server) =
-            start_raw_server(one_bash_call(), sessions.path().to_path_buf());
+            start_raw_server(held_bash_call(&gate), sessions.path().to_path_buf());
         v2_initialize(&mut w, &mut reader).await;
         let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
         let id = &created["result"]["sessionId"];
-        send_json(
-            &mut w,
-            json!({"jsonrpc":"2.0","id":2,"method":"session/set_config_option",
-            "params":{"sessionId":id,"configId":"mode","type":"id","value":"protective"}}),
-        )
-        .await;
-        v2_until_response(&mut w, &mut reader, 2, "").await;
         send_json(
             &mut w,
             json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
             "params":{"sessionId":id,"prompt":[{"type":"text","text":"go"}]}}),
         )
         .await;
-        v2_until_response(&mut w, &mut reader, 3, "").await;
-        // Keep the first turn blocked on permission while two attempts queue.
-        loop {
-            if next_json(&mut reader).await["method"] == "session/request_permission" {
-                break;
-            }
-        }
+        v2_until_response(&mut reader, 3).await;
+        // Keep the first turn busy in its tool while two attempts queue.
+        until_terminal_started(&mut reader).await;
         for request in [4, 5] {
             send_json(&mut w, json!({"jsonrpc":"2.0","id":request,"method":"session/prompt",
                 "params":{"sessionId":id,"idempotencyKey":"held","prompt":[{"type":"text","text":"later"}]}})).await;
@@ -3582,7 +3536,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":6,"method":"session/close","params":{"sessionId":id}}),
         )
         .await;
-        let (closed, _) = v2_until_response(&mut w, &mut reader, 6, "").await;
+        let (closed, _) = v2_until_response(&mut reader, 6).await;
         assert!(closed.get("result").is_some(), "{closed}");
     }
 
@@ -3590,10 +3544,11 @@ mod tests {
     async fn v2_queued_retries_recheck_native_admission_before_echoing() {
         let sessions = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
+        let gate = cwd.path().join("release");
         let captured = Arc::new(std::sync::Mutex::new(None));
         let factory = Arc::new(AdmissionFactory {
             inner: ScriptedFactory {
-                config: one_bash_call(),
+                config: held_bash_call(&gate),
                 sessions_dir: sessions.path().to_path_buf(),
                 settings: Arc::new(SettingsStore::open(sessions.path().join("settings.toml"))),
             },
@@ -3608,24 +3563,12 @@ mod tests {
         let id = &created["result"]["sessionId"];
         send_json(
             &mut w,
-            json!({"jsonrpc":"2.0","id":2,"method":"session/set_config_option",
-            "params":{"sessionId":id,"configId":"mode","type":"id","value":"protective"}}),
-        )
-        .await;
-        v2_until_response(&mut w, &mut reader, 2, "").await;
-        send_json(
-            &mut w,
             json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
             "params":{"sessionId":id,"prompt":[{"type":"text","text":"go"}]}}),
         )
         .await;
-        v2_until_response(&mut w, &mut reader, 3, "").await;
-        let permission = loop {
-            let message = next_json(&mut reader).await;
-            if message["method"] == "session/request_permission" {
-                break message;
-            }
-        };
+        v2_until_response(&mut reader, 3).await;
+        until_terminal_started(&mut reader).await;
 
         // The retry-capacity rejection proves the earlier 64 attempts have
         // reached the held queue, without relying on a scheduler delay.
@@ -3663,12 +3606,7 @@ mod tests {
             .send_with_id(message_id, "Inserted outside the held ACP queue")
             .await
             .unwrap();
-        send_json(
-            &mut w,
-            json!({"jsonrpc":"2.0","id":permission["id"],
-            "result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
-        )
-        .await;
+        std::fs::write(&gate, b"").unwrap();
 
         let mut responses = 0;
         let mut idle = false;
@@ -3698,7 +3636,7 @@ mod tests {
         )
         .await;
         assert!(
-            v2_until_response(&mut w, &mut reader, 80, "allow_once")
+            v2_until_response(&mut reader, 80)
                 .await
                 .0
                 .get("result")
@@ -3731,9 +3669,9 @@ mod tests {
             "prompt":[{"type":"text","text":"/setup status"}]}}),
         )
         .await;
-        let (command, _) = v2_until_response(&mut w, &mut reader, 9, "").await;
+        let (command, _) = v2_until_response(&mut reader, 9).await;
         assert!(command["result"]["messageId"].is_string());
-        v2_until_idle(&mut w, &mut reader, "").await;
+        v2_until_idle(&mut reader).await;
 
         send_json(
             &mut w,
@@ -3742,7 +3680,7 @@ mod tests {
             "mcpServers":[{"type":"http","name":"replacement","url":"http://127.0.0.1:1/mcp"}]}}),
         )
         .await;
-        let (resumed, _) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        let (resumed, _) = v2_until_response(&mut reader, 2).await;
         assert!(resumed.get("result").is_some(), "{resumed}");
         assert_eq!(*seen_servers.lock().unwrap(), vec!["replacement"]);
         send_json(
@@ -3752,7 +3690,7 @@ mod tests {
             "prompt":[{"type":"text","text":"/setup status"}]}}),
         )
         .await;
-        let (retry, updates) = v2_until_response(&mut w, &mut reader, 10, "").await;
+        let (retry, updates) = v2_until_response(&mut reader, 10).await;
         assert_eq!(retry["result"]["messageId"], command["result"]["messageId"]);
         assert!(v2_updates(&updates, "user_message").is_empty());
         assert!(v2_updates(&updates, "tool_call_update").is_empty());
@@ -3763,7 +3701,7 @@ mod tests {
             "params":{"sessionId":created["result"]["sessionId"],"cwd":cwd.path()}}),
         )
         .await;
-        let (resumed, _) = v2_until_response(&mut w, &mut reader, 3, "").await;
+        let (resumed, _) = v2_until_response(&mut reader, 3).await;
         assert!(resumed.get("result").is_some(), "{resumed}");
         assert!(seen_servers.lock().unwrap().is_empty());
     }
@@ -3811,7 +3749,7 @@ mod tests {
                 "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":prompt}}),
                 )
                 .await;
-                let (rejected, seen) = v2_until_response(&mut w, &mut reader, request, "").await;
+                let (rejected, seen) = v2_until_response(&mut reader, request).await;
                 assert_eq!(rejected["error"]["code"], -32602);
                 if request == 6 {
                     let guidance = rejected["error"]["data"].as_str().unwrap();
@@ -3831,16 +3769,16 @@ mod tests {
             }
             send_json(&mut w, json!({"jsonrpc":"2.0","id":4,"method":"session/prompt",
             "params":{"sessionId":id,"idempotencyKey":"not-inserted","prompt":[{"type":"text","text":"hi"}]}})).await;
-            let (accepted, _) = v2_until_response(&mut w, &mut reader, 4, "").await;
+            let (accepted, _) = v2_until_response(&mut reader, 4).await;
             assert!(accepted["result"]["messageId"].is_string());
-            v2_until_idle(&mut w, &mut reader, "").await;
+            v2_until_idle(&mut reader).await;
             send_json(
                 &mut w,
                 json!({"jsonrpc":"2.0","id":5,"method":"terminal/cancel",
             "params":{"sessionId":"missing","terminalId":"missing"}}),
             )
             .await;
-            let (rejected, _) = v2_until_response(&mut w, &mut reader, 5, "").await;
+            let (rejected, _) = v2_until_response(&mut reader, 5).await;
             assert_eq!(rejected["error"]["code"], -32002);
         }
     }
@@ -3858,9 +3796,9 @@ mod tests {
         let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
         send_json(&mut w, json!({"jsonrpc":"2.0","id":2,"method":"session/prompt",
             "params":{"sessionId":created["result"]["sessionId"],"prompt":[{"type":"text","text":"hi"}]}})).await;
-        let (accepted, mut seen) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        let (accepted, mut seen) = v2_until_response(&mut reader, 2).await;
         assert!(accepted["result"]["messageId"].is_string());
-        seen.extend(v2_until_idle(&mut w, &mut reader, "").await);
+        seen.extend(v2_until_idle(&mut reader).await);
         let idle = v2_updates(&seen, "state_update").pop().unwrap().clone();
         assert_eq!(idle["stopReason"], "error", "{seen:#?}");
         assert_eq!(idle["error"]["code"], -32603);
@@ -3903,7 +3841,7 @@ mod tests {
                                 "additionalDirectories": [other.path().join("missing")] } }),
         )
         .await;
-        let (missing, _) = v2_until_response(&mut w, &mut reader, 1, "").await;
+        let (missing, _) = v2_until_response(&mut reader, 1).await;
         assert_eq!(missing["error"]["code"], -32602, "{missing}");
 
         send_json(
@@ -3912,7 +3850,7 @@ mod tests {
                     "params": { "cwd": cwd.path(), "additionalDirectories": [other.path()] } }),
         )
         .await;
-        let (created, _) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        let (created, _) = v2_until_response(&mut reader, 2).await;
         let session_id = created["result"]["sessionId"]
             .as_str()
             .unwrap_or_else(|| panic!("{created}"))
@@ -3924,7 +3862,7 @@ mod tests {
                     "params": { "sessionId": session_id, "toolCallId": "nope" } }),
         )
         .await;
-        let (unknown, _) = v2_until_response(&mut w, &mut reader, 3, "").await;
+        let (unknown, _) = v2_until_response(&mut reader, 3).await;
         assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
         send_json(
             &mut w,
@@ -3932,7 +3870,7 @@ mod tests {
                     "params": { "sessionId": session_id, "terminalId": "nope" } }),
         )
         .await;
-        let (unknown, _) = v2_until_response(&mut w, &mut reader, 4, "").await;
+        let (unknown, _) = v2_until_response(&mut reader, 4).await;
         assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
     }
 
@@ -3964,12 +3902,12 @@ mod tests {
                     "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "hi" }] } }),
         )
         .await;
-        let (response, mut seen) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        let (response, mut seen) = v2_until_response(&mut reader, 2).await;
         let message_id = response["result"]["messageId"]
             .as_str()
             .expect("prompt answers with a message id")
             .to_string();
-        seen.extend(v2_until_idle(&mut w, &mut reader, "").await);
+        seen.extend(v2_until_idle(&mut reader).await);
 
         let echo = v2_updates(&seen, "user_message");
         assert_eq!(echo.len(), 1, "{seen:#?}");
@@ -3990,7 +3928,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_gated_tool_requires_action_then_runs() {
+    async fn v2_bash_runs_as_an_agent_terminal_without_asking() {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let cwd = tempfile::tempdir().expect("cwd tempdir");
         let (mut w, mut reader, _server) =
@@ -4009,7 +3947,7 @@ mod tests {
                                 "type": "id", "value": "protective" } }),
         )
         .await;
-        let (set, _) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        let (set, _) = v2_until_response(&mut reader, 2).await;
         let mode = set["result"]["configOptions"]
             .as_array()
             .expect("options")
@@ -4025,18 +3963,11 @@ mod tests {
                     "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "go" }] } }),
         )
         .await;
-        let (_, mut seen) = v2_until_response(&mut w, &mut reader, 3, "allow_once").await;
-        seen.extend(v2_until_idle(&mut w, &mut reader, "allow_once").await);
+        let (_, mut seen) = v2_until_response(&mut reader, 3).await;
+        seen.extend(v2_until_idle(&mut reader).await);
 
-        let asked = seen
-            .iter()
-            .find(|msg| msg["method"] == "session/request_permission")
-            .expect("the gated tool asks");
-        // A shell command is asked about as the command, in the workspace.
-        assert_eq!(asked["params"]["subject"]["type"], "command", "{asked}");
-        assert_eq!(asked["params"]["subject"]["command"], "printf gated");
-        assert_eq!(asked["params"]["subject"]["toolCallId"], "call_1");
-        assert!(asked["params"]["title"].is_string(), "{asked}");
+        // Protective is a soft level: the helpers fail on any
+        // `session/request_permission`, so reaching here means none was sent.
 
         // The command runs as an agent-owned terminal: announced with its
         // command, then settled with its output and exit status.
@@ -4060,11 +3991,7 @@ mod tests {
             "{seen:#?}"
         );
 
-        assert_eq!(
-            v2_states(&seen),
-            vec!["running", "requires_action", "running", "idle"],
-            "{seen:#?}"
-        );
+        assert_eq!(v2_states(&seen), vec!["running", "idle"], "{seen:#?}");
         let statuses: Vec<&str> = v2_updates(&seen, "tool_call_update")
             .into_iter()
             .filter(|update| update["toolCallId"] == "call_1")
@@ -4104,8 +4031,8 @@ mod tests {
                     "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": "edit" }] } }),
         )
         .await;
-        let (_, mut seen) = v2_until_response(&mut w, &mut reader, 2, "allow_once").await;
-        seen.extend(v2_until_idle(&mut w, &mut reader, "allow_once").await);
+        let (_, mut seen) = v2_until_response(&mut reader, 2).await;
+        seen.extend(v2_until_idle(&mut reader).await);
         assert_eq!(
             std::fs::read_to_string(cwd_path.join("notes.txt")).unwrap(),
             "one\nTWO\n"
@@ -4152,9 +4079,9 @@ mod tests {
                                     "idempotencyKey": "private-retry-key", "prompt": [{ "type": "text", "text": "remember me" }] } }),
             )
             .await;
-            let (accepted, _) = v2_until_response(&mut w, &mut reader, 2, "").await;
+            let (accepted, _) = v2_until_response(&mut reader, 2).await;
             let message_id = accepted["result"]["messageId"].clone();
-            v2_until_idle(&mut w, &mut reader, "").await;
+            v2_until_idle(&mut reader).await;
             send_json(
                 &mut w,
                 json!({"jsonrpc":"2.0","id":20,"method":"session/prompt",
@@ -4162,7 +4089,7 @@ mod tests {
                 "prompt":[{"type":"text","text":"remember me"}]}}),
             )
             .await;
-            let (retry, updates) = v2_until_response(&mut w, &mut reader, 20, "").await;
+            let (retry, updates) = v2_until_response(&mut reader, 20).await;
             assert_eq!(retry["result"]["messageId"], message_id);
             assert!(v2_updates(&updates, "user_message").is_empty());
             send_json(
@@ -4171,7 +4098,7 @@ mod tests {
                         "params": { "sessionId": session_id } }),
             )
             .await;
-            let (closed, _) = v2_until_response(&mut w, &mut reader, 3, "").await;
+            let (closed, _) = v2_until_response(&mut reader, 3).await;
             assert!(closed.get("result").is_some(), "{closed}");
             send_json(
                 &mut w,
@@ -4180,7 +4107,7 @@ mod tests {
                                     "prompt": [{ "type": "text", "text": "again" }] } }),
             )
             .await;
-            let (after_close, _) = v2_until_response(&mut w, &mut reader, 4, "").await;
+            let (after_close, _) = v2_until_response(&mut reader, 4).await;
             assert_eq!(after_close["error"]["code"], -32002, "{after_close}");
             drop(w);
             drop(reader);
@@ -4197,7 +4124,7 @@ mod tests {
                     "params": { "cwd": cwd_path } }),
         )
         .await;
-        let (listed, _) = v2_until_response(&mut w, &mut reader, 1, "").await;
+        let (listed, _) = v2_until_response(&mut reader, 1).await;
         let listed = listed["result"]["sessions"]
             .as_array()
             .expect("sessions")
@@ -4214,7 +4141,7 @@ mod tests {
                                 "replayFrom": { "type": "start" } } }),
         )
         .await;
-        let (resumed, seen) = v2_until_response(&mut w, &mut reader, 2, "").await;
+        let (resumed, seen) = v2_until_response(&mut reader, 2).await;
         assert!(resumed.get("result").is_some(), "{resumed}");
         let replayed: String = v2_updates(&seen, "user_message_chunk")
             .iter()
@@ -4245,7 +4172,7 @@ mod tests {
             "prompt":[{"type":"text","text":"remember me"}]}}),
         )
         .await;
-        let (retry, updates) = v2_until_response(&mut w, &mut reader, 20, "").await;
+        let (retry, updates) = v2_until_response(&mut reader, 20).await;
         assert_eq!(retry["result"]["messageId"], message_id);
         assert!(v2_updates(&updates, "user_message").is_empty());
         assert!(
@@ -4272,14 +4199,14 @@ mod tests {
                     "params": { "sessionId": session_id } }),
         )
         .await;
-        let (deleted, _) = v2_until_response(&mut w, &mut reader, 3, "").await;
+        let (deleted, _) = v2_until_response(&mut reader, 3).await;
         assert!(deleted.get("result").is_some(), "{deleted}");
         send_json(
             &mut w,
             json!({ "jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {} }),
         )
         .await;
-        let (listed, _) = v2_until_response(&mut w, &mut reader, 4, "").await;
+        let (listed, _) = v2_until_response(&mut reader, 4).await;
         assert!(
             !listed["result"]["sessions"]
                 .as_array()
@@ -4292,7 +4219,7 @@ mod tests {
                     "params": { "sessionId": session_id } }),
         )
         .await;
-        let (again, _) = v2_until_response(&mut w, &mut reader, 5, "").await;
+        let (again, _) = v2_until_response(&mut reader, 5).await;
         assert_eq!(again["error"]["code"], -32002, "{again}");
         send_json(
             &mut w,
@@ -4300,7 +4227,7 @@ mod tests {
                     "params": { "sessionId": session_id, "cwd": cwd_path } }),
         )
         .await;
-        let (gone, _) = v2_until_response(&mut w, &mut reader, 6, "").await;
+        let (gone, _) = v2_until_response(&mut reader, 6).await;
         assert_eq!(gone["error"]["code"], -32002, "{gone}");
     }
 }
