@@ -13,7 +13,6 @@ mod editor;
 mod event_usage;
 mod exec;
 mod extensions;
-mod hard_approval;
 mod models;
 mod runtime;
 mod session_state;

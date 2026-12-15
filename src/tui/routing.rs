@@ -17,8 +17,6 @@ use tuika::focus::FocusRegistry;
 
 /// Reverse-history search. Owns the keyboard outright while open.
 pub(crate) const HISTORY_SEARCH: &str = "history-search";
-/// The y/a/n hard approval prompt.
-pub(crate) const HARD_APPROVAL: &str = "hard-approval";
 pub(crate) const WORKFLOW: &str = "workflow";
 /// The background-task sidebar, when the user focused it deliberately.
 pub(crate) const BACKGROUND_PANEL: &str = "background-panel";
@@ -38,7 +36,6 @@ pub(crate) const COMPOSER: &str = "composer";
 pub(crate) struct InputSurfaces {
     pub(crate) workflow_focused: bool,
     pub(crate) searching: bool,
-    pub(crate) awaiting_hard_approval: bool,
     pub(crate) background_panel_focused: bool,
     pub(crate) asking: bool,
     pub(crate) busy: bool,
@@ -53,9 +50,6 @@ impl InputSurfaces {
     /// other key still reaches the setup wizard or the composer under it. The
     /// remaining surfaces are true modals and ignore the event entirely.
     pub(crate) fn owner(&self, event: &Event) -> &'static str {
-        if self.awaiting_hard_approval {
-            return HARD_APPROVAL;
-        }
         if self.asking {
             return ASK;
         }
@@ -110,7 +104,6 @@ mod tests {
         InputSurfaces {
             workflow_focused: false,
             searching: false,
-            awaiting_hard_approval: false,
             background_panel_focused: false,
             asking: false,
             busy: false,
@@ -142,25 +135,24 @@ mod tests {
         // The divergence this module exists to prevent: ownership must not
         // depend on which kind of event arrived.
         let modal = InputSurfaces {
-            awaiting_hard_approval: true,
+            asking: true,
             ..surfaces()
         };
-        assert_eq!(modal.owner(&key(KeyCode::Char('y'))), HARD_APPROVAL);
-        assert_eq!(modal.owner(&paste()), HARD_APPROVAL);
+        assert_eq!(modal.owner(&key(KeyCode::Char('y'))), ASK);
+        assert_eq!(modal.owner(&paste()), ASK);
     }
 
     #[test]
-    fn the_rendered_approval_outranks_underlying_surfaces() {
+    fn an_extension_question_outranks_underlying_surfaces() {
         let all = InputSurfaces {
             workflow_focused: true,
             searching: true,
-            awaiting_hard_approval: true,
             background_panel_focused: true,
             asking: true,
             busy: true,
             in_setup: true,
         };
-        assert_eq!(all.owner(&key(KeyCode::Esc)), HARD_APPROVAL);
+        assert_eq!(all.owner(&key(KeyCode::Esc)), ASK);
     }
 
     #[test]

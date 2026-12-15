@@ -196,7 +196,7 @@ the boundaries below against the published Everruns 0.53.1 sources. Recheck
 these contracts when the pinned framework version changes.
 
 Already delegated, thin host adapters by design (nothing to drop):
-`capabilities/approval.rs`, `capabilities/tool_approval.rs`,
+`capabilities/approval.rs`,
 `capabilities/ask_user.rs`, `capabilities/background.rs`,
 `capabilities/skills.rs`, `connectors/*`, `drivers/*`, `models/mod.rs`
 catalog wiring. Each file says so in its own docs and delegates to the

@@ -26,9 +26,9 @@ Yolop:
 
 ## What still applies
 
-- [Approvals](../approvals.md): soft approval asks before destructive,
-  irreversible or outward-facing steps, and hard approval gates durable memory
-  changes.
+- [Approvals](../approvals.md): soft approval asks, in the conversation,
+  before destructive, irreversible or outward-facing steps. Nothing is blocked
+  behind a permission prompt.
 - Process control: a command that tries to signal Yolop's own process is
   refused before it runs.
 - An attached `yolop <subcommand> ...` call inside a shell command talks to

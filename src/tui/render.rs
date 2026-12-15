@@ -55,9 +55,6 @@ pub(crate) fn draw(f: &mut Frame<'_>, app: &mut App) {
 
 pub(super) fn draw_shared(f: &mut Frame<'_>, app: &mut App) {
     let area = f.area();
-    if super::workflow_render::draw_approval(f, area, app) {
-        return;
-    }
     // Inline viewports cannot place a true full-screen modal above terminal
     // scrollback. Treat overlays as sheets that own this complete viewport so
     // the composer and status chrome never bleed through around their edges.

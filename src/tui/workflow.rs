@@ -33,7 +33,6 @@ enum Action {
     Attention(String, super::attention::Target),
     AttachReference(String),
     Task { owner: SessionId, id: String },
-    Revoke(crate::hard_approval::ApprovalScope),
     Command(String),
     File(String),
     Checkpoint(String),
@@ -300,10 +299,7 @@ impl App {
             }
             return;
         }
-        if self.pending_ask.is_some()
-            || self.pending_hard_approval.is_some()
-            || self.setup.is_some()
-        {
+        if self.pending_ask.is_some() || self.setup.is_some() {
             self.push_system("Finish the open dialog before changing the comparison base.".into());
             return;
         }
@@ -321,22 +317,6 @@ impl App {
     pub(super) async fn handle_workflow_mouse(&mut self, mouse: MouseEvent, area: Rect) -> bool {
         if self.pending_ask.is_some() || self.setup.is_some() {
             return false;
-        }
-        if self.pending_hard_approval.is_some() {
-            if matches!(
-                mouse.kind,
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            ) {
-                self.handle_hard_approval_key(KeyEvent::new(
-                    if mouse.kind == MouseEventKind::ScrollUp {
-                        KeyCode::PageUp
-                    } else {
-                        KeyCode::PageDown
-                    },
-                    KeyModifiers::NONE,
-                ));
-            }
-            return true;
         }
         let Some(panel) = super::workflow_render::panel_area(self, area) else {
             return false;
@@ -404,10 +384,7 @@ impl App {
     }
 
     pub(super) fn open_workflow(&mut self, panel: WorkflowPanel) {
-        if self.pending_ask.is_some()
-            || self.pending_hard_approval.is_some()
-            || self.setup.is_some()
-        {
+        if self.pending_ask.is_some() || self.setup.is_some() {
             self.push_system("Finish the open dialog before opening another view.".into());
             return;
         }
@@ -1448,14 +1425,6 @@ impl App {
                     self.open_workbench(WorkflowPanel::Attention);
                 }
             }
-            KeyCode::Delete if panel == Some(WorkflowPanel::Permissions) => {
-                if let Some(Action::Revoke(scope)) =
-                    self.workflow.selected_row().map(|row| row.action.clone())
-                {
-                    self.session.handles().hard_approval_gate.revoke(scope);
-                    self.open_workbench(WorkflowPanel::Permissions);
-                }
-            }
             KeyCode::Enter => self.activate_workflow_row().await,
             KeyCode::Backspace => {
                 self.edit_workflow_query(key);
@@ -1579,7 +1548,7 @@ impl App {
             return;
         };
         match action {
-            Action::None | Action::Revoke(_) => {}
+            Action::None => {}
             Action::Attention(key, target) => {
                 self.attention.acknowledge(&key);
                 match target {

@@ -1,7 +1,7 @@
 ---
 type: Product Specification
 title: Durable memory on everruns agent_memory
-description: Defines how Yolop's durable memory runs on everruns agent_memory, its two stores, the one-time import and the approval gate.
+description: Defines how Yolop's durable memory runs on everruns agent_memory, its two stores and the one-time import.
 ---
 
 # Durable memory on everruns `agent_memory`
@@ -51,15 +51,10 @@ then renamed to `*.imported` and left for the user.
 
 ## Approval
 
-Upstream memory writes without asking. Yolop keeps its earlier rule: every
-memory mutation asks the person first, through the `yolop_memory_approval`
-guardrail. It gates the mutating memory tools and any other tool call that
-names a path under `/memory` (file writes, edits, moves, deletes), since the
-stores are ordinary files in the session filesystem. Reads and `recall` do not
-prompt. The approval uses the hard approval gate's isolated memory scope, so
-approving memory never authorizes commands. Hosts without a prompt surface
-fail closed. Sessions retained before the gate existed get it added when they
-resume.
+Memory writes have no hard gate, as with every other action: approval is soft
+only ([approval](approval.md)). The `yolop_memory_approval` guardrail that
+used to prompt before each memory change was removed on 2026-12-15 (owner:
+Yolop is "anti-approve"); sessions that retained it resume without it.
 
 ## Non-goals
 

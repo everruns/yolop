@@ -17,7 +17,7 @@ yolop
 
 ## Origin of the name
 
-`yolop` comes from the Ukrainian `Йолоп`: a dummy, fool, or not-too-bright person. The name was meant to sound clever and funny in Ukrainian while also describing the agent's starting point: Yolop avoids per-tool approval pop-ups. Routine workspace work runs automatically; hard prompts are reserved for the configured shell boundary, with [soft approval](#trust-and-guardrails) for critical moments that need spoken consent and an audit trail.
+`yolop` comes from the Ukrainian `Йолоп`: a dummy, fool, or not-too-bright person. The name was meant to sound clever and funny in Ukrainian while also describing the agent's starting point: Yolop avoids approval pop-ups entirely. Work runs automatically, and [soft approval](#trust-and-guardrails) covers the critical moments: the agent asks in the conversation and records your yes.
 
 ## Contents
 
@@ -149,7 +149,7 @@ Prefer a compact layout? `yolop --inline` runs the TUI inline instead of the alt
 Press `Ctrl+P` for searchable actions, `Ctrl+X F` to find transcript text, or `Ctrl+X D` to
 review changes. `/checks` inspects validation evidence, `/tasks` follows background
 logs, `/files` finds attachments, and `/attention` collects unread outcomes.
-`/permissions` shows access and session grants. `/btw` asks a side question while
+`/permissions` shows the approval level and access. `/btw` asks a side question while
 work continues. `/timeline` previews rewind and redo, `/sessions` finds earlier
 work, `/attachments` inspects draft context, and `/recover` offers failure
 recovery. `Ctrl+G` opens your external prompt editor. See
@@ -187,7 +187,7 @@ Sessions run on the Everruns Engine with a local SQLite authority. Sessions save
 
 ## Trust and guardrails
 
-The paradigm here is relaxed security, stated plainly: yolop trusts the agent with your machine so work flows without pop-ups. Shell commands run with your account's full host access; Yolop does not contain them, so run it in a container or VM when you want isolation. What stands between that trust and regret is approvals: anything destructive, irreversible, or outward facing pauses for a yes.
+The paradigm here is relaxed security, stated plainly: yolop trusts the agent with your machine so work flows without pop-ups. Shell commands run with your account's full host access; Yolop does not contain them, so run it in a container or VM when you want isolation. What stands between that trust and regret is soft approval: anything destructive, irreversible, or outward facing pauses for a yes in the conversation. Nothing is blocked behind a permission prompt, in the terminal or in an editor.
 
 | Control | What it does |
 | ------- | ------------ |
@@ -335,7 +335,7 @@ Full protocol and SDK guide: [docs/extensions.md](docs/extensions.md).
 ## Skills, memory, and hooks
 
 - **Skills** are reusable workflows you invoke by name. Ship them in `.agents/skills/` (repo) or `~/.agents/skills` (global, shared across agents) and they load on demand. Manage packages with `yolop skills`; newly installed skills work immediately.
-- **Memory** runs on Everruns memory: durable entries under `~/.config/yolop/memory/` (personal) and `<repo>/.yolop/memory/` (this repository), managed in natural language ("remember that I prefer terse answers") with `remember`, `recall`, `forget` and friends. Every change asks for approval first. An earlier `MEMORY.md` or `.yolop/memories.json` is imported once and renamed to `*.imported`.
+- **Memory** runs on Everruns memory: durable entries under `~/.config/yolop/memory/` (personal) and `<repo>/.yolop/memory/` (this repository), managed in natural language ("remember that I prefer terse answers") with `remember`, `recall`, `forget` and friends. An earlier `MEMORY.md` or `.yolop/memories.json` is imported once and renamed to `*.imported`.
 - **Hooks** run your commands on agent lifecycle events (before a tool runs, after it finishes, on session stop). They live in `hooks.json` under the config dir: [docs/features/hooks.md](docs/features/hooks.md).
 
 Opt into local skill or memory reports independently in `settings.toml`:
@@ -354,7 +354,7 @@ Skill catalogs and activations include reports tied to the raw `SKILL.md`.
 Successful memory writes and selected recalls include reports tied to the note's
 content, version and observed origin. Automatic disclosure checks only titles
 already shown. Inspection never deletes notes, contacts external scanners or
-replaces mutation approval. It is heuristic, not guaranteed injection protection.
+replaces soft approval. It is heuristic, not guaranteed injection protection.
 This requires the shared inspector in the pinned Everruns source revision;
 published Everruns 0.49.0 does not contain it.
 

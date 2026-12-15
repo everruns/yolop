@@ -70,11 +70,6 @@ and work inspection. Continuation asks the agent to inspect current state and
 completed work before retrying. It does not replay the last command. Your
 unsent draft stays intact.
 
-Hard approval shows the full action, reason, and permission scope. **y** permits
-this request once. **a** permits all subsequent requests in that scope for the
-current process session. **n**, **Esc**, or **Ctrl+C** denies. Only unmodified
-approval keys and their Shift variants authorize. Pasted text never does.
-
 `/context` separates latest-request context occupancy, cumulative tokens reported
 during this process, and the compaction threshold. Monetary cost and subscription
 allowance remain unknown when the host cannot report them.
@@ -134,8 +129,8 @@ Unknown focus suppresses alerts. Notifications say what happened, such as
 "Turn completed", never prompts, commands or results. The visible inbox remains available on every terminal.
 
 `/permissions` shows the approval mode, notes that shell commands run on the
-host without containment, and lists session grants. Select a grant and press
-**Delete** to revoke it for future requests. Already running work continues.
+host without containment, and explains that approval happens in the
+conversation: nothing waits on a permission prompt.
 
 ## Manage sessions and navigate dialogs
 

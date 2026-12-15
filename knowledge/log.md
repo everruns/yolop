@@ -1,5 +1,17 @@
 # Knowledge Log
 
+## 2026-12-15, Approval is soft only
+
+- [Approval](specs/approval.md): Yolop is "anti-approve" (owner decision).
+  Soft approval is the only layer in the TUI and ACP. The ACP tool gate
+  (`session/request_permission`), the memory approval gate, the TUI hard
+  approval prompt, session grants and the thread approval relay are removed.
+  [ACP](specs/acp.md), [memory](specs/memory.md),
+  [session coordination](specs/session-coordination.md),
+  [shell execution](specs/sandboxing.md), [terminal workflows](specs/terminal-workflows.md),
+  [tuika](specs/tuika.md), [native edit tools](specs/native-edit-tools.md) and
+  [maintenance](specs/maintenance.md) follow.
+
 ## 2026-12-15, Shell sandbox removed
 
 - [Shell execution](specs/sandboxing.md) replaces the sandboxing spec: shell

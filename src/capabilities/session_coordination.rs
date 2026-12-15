@@ -34,20 +34,10 @@
 //!   (`yolop --session <id>`): the opener asks through the presence row, the
 //!   host exits after its current turn, and the opener takes the lock. Inbox
 //!   delivery continues in the opened session.
-//! Decision: a headless thread's hard approval (memory writes) is put to its
-//!   coordinator's host, which asks the person in its own approval prompt and
-//!   writes the answer back; the thread's gate applies it, so "for this
-//!   session" means the thread's session. A coordinator with no prompt surface
-//!   (ACP, `--print`) denies, as it does for itself. With no coordinator
-//!   running the request waits, up to a limit; opening the thread denies it so
-//!   the hand-over is not stuck behind it, and the person can retry there.
 //! Decision: a thread whose host vanished mid-assignment (crash, kill, reboot)
 //!   is restarted with a note to check what survived, since its background
 //!   processes may not have.
 
-use crate::hard_approval::{
-    ApprovalDecision, ApprovalGate, ApprovalReceiver, ApprovalRequest, ApprovalScope,
-};
 use crate::runtime::background_wake::{WakeMessage, WakeSender};
 use everruns_capabilities::capabilities::threads::{
     THREAD_RESOLVED_DETAIL, ThreadTurn, settle_thread_turn,
@@ -81,36 +71,6 @@ const RESUME_NOTE: &str = "[automatic] This thread's process stopped while it wa
 /// Host-only input metadata naming the inbox message a wake turn delivers.
 pub(crate) const DELIVERY_METADATA_KEY: &str = "yolop.coordination_delivery";
 pub(crate) const MAX_MESSAGE_BYTES: usize = 32 * 1024;
-/// How often a thread host checks for answers to its relayed escalations.
-const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// How long a relayed escalation waits for an answer before it is denied.
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-
-/// A thread's hard approval waiting on its coordinator.
-#[derive(Debug)]
-struct ThreadApproval {
-    approval_id: String,
-    thread_id: SessionId,
-    request: ApprovalRequest,
-}
-
-/// Hard approvals a session host handles for coordination.
-pub(crate) struct HostApprovals {
-    /// This host's own gate. A coordinator asks the person through it on
-    /// behalf of its threads.
-    pub(crate) gate: Arc<ApprovalGate>,
-    /// A headless thread's own escalations, to relay to its coordinator.
-    pub(crate) relay: Option<ApprovalReceiver>,
-}
-
-/// An escalation this thread host relayed and is waiting on.
-struct RelayedApproval {
-    approval_id: String,
-    thread_id: SessionId,
-    request_digest: [u8; 32],
-    reply: tokio::sync::oneshot::Sender<ApprovalDecision>,
-    deadline: tokio::time::Instant,
-}
 /// Launch flags a thread host inherits from the process that started it.
 const INHERITED_FLAGS: [&str; 8] = [
     "--profile",
@@ -198,8 +158,6 @@ pub(crate) struct LiveSession {
 /// - `<sessions_dir>/<child>/coordinator.json`: the backlink a coordinator
 ///   writes when it onboards a child, so the child (and anyone holding just
 ///   the child id) can resolve its coordinator without a global scan.
-/// - `<sessions_dir>/<coordinator>/approvals/<id>.json`: filed by a thread
-///   host, decided by its coordinator.
 ///
 /// The heartbeat lease is only written when the session folder already
 /// exists: a heartbeat must never conjure a session shell, and sending to a
@@ -254,23 +212,6 @@ struct ThreadFile {
     spawned_at_ms: i64,
 }
 
-/// A thread host's escalation waiting on (or decided by) its coordinator.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ApprovalFile {
-    approval_id: String,
-    thread_id: String,
-    coordinator: String,
-    host_id: String,
-    command: String,
-    reason: String,
-    scope: String,
-    #[serde(default)]
-    decision: Option<String>,
-    #[serde(default)]
-    request_digest: Option<Vec<u8>>,
-    created_at_ms: i64,
-}
-
 /// Process-wide counter so generated file names are unique without a
 /// database sequence.
 static FILE_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -280,7 +221,7 @@ fn unique_suffix() -> String {
     format!("{}-{}-{n}", now_ms(), std::process::id())
 }
 
-// Coordination records contain prompts, workspace paths and approval text.
+// Coordination records contain prompts and workspace paths.
 // Their first publication must be private even before workspace.json exists.
 fn ensure_private_directory(path: &Path) -> anyhow::Result<()> {
     if path.as_os_str().is_empty() {
@@ -470,15 +411,6 @@ impl CoordinationStore {
 
     fn backlink_path(&self, thread_id: &str) -> PathBuf {
         self.session_dir(thread_id).join("coordinator.json")
-    }
-
-    fn approvals_dir(&self, coordinator: &str) -> PathBuf {
-        self.session_dir(coordinator).join("approvals")
-    }
-
-    fn approval_path(&self, coordinator: &str, approval_id: &str) -> PathBuf {
-        self.approvals_dir(coordinator)
-            .join(format!("{approval_id}.json"))
     }
 
     fn spawn_lock_path(&self, coordinator: &str, thread_id: &str) -> PathBuf {
@@ -756,193 +688,6 @@ impl CoordinationStore {
             matches!(presence, Some(seen) if seen.host_id == host_id && seen.release_requested_at_ms > 0),
         )
     }
-    /// Put a thread host's hard approval to its coordinator.
-    /// Requests an earlier host of the thread left behind are dropped.
-    fn request_approval(
-        &self,
-        thread_id: SessionId,
-        coordinator: SessionId,
-        host_id: &str,
-        request: &ApprovalRequest,
-    ) -> anyhow::Result<String> {
-        request.validate()?;
-        let digest = request.digest();
-        if let Ok(entries) = std::fs::read_dir(self.approvals_dir(&coordinator.to_string())) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(Some(approval)) = read_json::<ApprovalFile>(&path) else {
-                    continue;
-                };
-                if approval.thread_id == thread_id.to_string() && approval.host_id != host_id {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-        let approval_id = format!("appr-{}", unique_suffix());
-        let approval = ApprovalFile {
-            approval_id: approval_id.clone(),
-            thread_id: thread_id.to_string(),
-            coordinator: coordinator.to_string(),
-            host_id: host_id.to_string(),
-            command: request.command.clone(),
-            reason: request.reason.clone(),
-            scope: request.scope.as_str().to_string(),
-            decision: None,
-            request_digest: Some(digest.to_vec()),
-            created_at_ms: now_ms(),
-        };
-        write_json(
-            &self.approval_path(&coordinator.to_string(), &approval_id),
-            &approval,
-        )?;
-        Ok(approval_id)
-    }
-
-    /// Read a relayed decision. `None` means no answer yet; an unknown scope
-    /// or a digest mismatch fails closed to deny, as before.
-    fn approval_answer(
-        &self,
-        thread_id: SessionId,
-        approval_id: &str,
-        digest: &[u8; 32],
-    ) -> anyhow::Result<Option<ApprovalDecision>> {
-        // A corrupt approval file fails closed to deny (and is quarantined);
-        // a missing one means no answer yet.
-        // An approval for an unknown thread cannot be verified: deny it.
-        let Some(coordinator) = self.coordinator_of(&thread_id.to_string())? else {
-            return Ok(Some(ApprovalDecision::Deny));
-        };
-        let path = self.approval_path(&coordinator, approval_id);
-        let bytes = match std::fs::read(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-            Ok(bytes) => bytes,
-        };
-        let approval: ApprovalFile = match serde_json::from_slice(&bytes) {
-            Ok(approval) => approval,
-            Err(error) => {
-                tracing::warn!(
-                    approval = %approval_id,
-                    %error,
-                    "denying and quarantining corrupt approval file"
-                );
-                let _ = std::fs::rename(&path, path.with_extension("json.corrupt"));
-                return Ok(Some(ApprovalDecision::Deny));
-            }
-        };
-        let Some(scope) = ApprovalScope::parse(&approval.scope) else {
-            return Ok(Some(ApprovalDecision::Deny));
-        };
-        let request = ApprovalRequest {
-            command: approval.command.clone(),
-            reason: approval.reason.clone(),
-            scope,
-        };
-        if !request.matches_digest(approval.request_digest.as_deref())
-            || approval.request_digest.as_deref() != Some(digest.as_slice())
-        {
-            return Ok(Some(ApprovalDecision::Deny));
-        }
-        Ok(approval
-            .decision
-            .as_deref()
-            .and_then(ApprovalDecision::parse))
-    }
-
-    fn drop_approval(&self, thread_id: SessionId, approval_id: &str) {
-        if let Ok(Some(coordinator)) = self.coordinator_of(&thread_id.to_string()) {
-            let _ = std::fs::remove_file(self.approval_path(&coordinator, approval_id));
-        }
-    }
-
-    /// Pending escalations for `coordinator`, oldest first. Stale ones
-    /// (unknown scope, invalid request, dead thread host) are denied or
-    /// dropped instead of presented, as before.
-    fn pending_approvals(&self, coordinator: SessionId) -> anyhow::Result<Vec<ThreadApproval>> {
-        let mut approvals = Vec::new();
-        let entries = match std::fs::read_dir(self.approvals_dir(&coordinator.to_string())) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(approvals);
-            }
-            Err(error) => return Err(error.into()),
-            Ok(entries) => entries,
-        };
-        let mut files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-        files.sort();
-        for path in files {
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(mut approval) = read_best_effort::<ApprovalFile>(&path)? else {
-                continue;
-            };
-            if approval.coordinator != coordinator.to_string() || approval.decision.is_some() {
-                continue;
-            }
-            // Fail closed in place: the file being listed is the record, so
-            // denying writes the decision back to it directly instead of
-            // resolving a coordinator first.
-            let deny_here = |approval: &mut ApprovalFile| {
-                approval.decision = Some(ApprovalDecision::Deny.as_str().to_string());
-                let _ = write_json(&path, approval);
-            };
-            let Ok(thread_id) = approval.thread_id.parse::<SessionId>() else {
-                tracing::warn!(
-                    approval = %approval.approval_id,
-                    "denying approval with an unparseable thread"
-                );
-                deny_here(&mut approval);
-                continue;
-            };
-            let Some(scope) = ApprovalScope::parse(&approval.scope) else {
-                deny_here(&mut approval);
-                continue;
-            };
-            let request = ApprovalRequest {
-                command: approval.command.clone(),
-                reason: approval.reason.clone(),
-                scope,
-            };
-            if !request.matches_digest(approval.request_digest.as_deref()) {
-                deny_here(&mut approval);
-                continue;
-            }
-            let live = self
-                .read_presence(&approval.thread_id)?
-                .map(|seen| seen.host_id == approval.host_id && Self::presence_is_live(Some(&seen)))
-                .unwrap_or(false);
-            if !live {
-                continue;
-            }
-            approvals.push(ThreadApproval {
-                approval_id: approval.approval_id,
-                thread_id,
-                request,
-            });
-        }
-        Ok(approvals)
-    }
-
-    fn answer_approval(
-        &self,
-        thread_id: SessionId,
-        approval_id: &str,
-        decision: ApprovalDecision,
-    ) -> anyhow::Result<()> {
-        let Some(coordinator) = self.coordinator_of(&thread_id.to_string())? else {
-            return Ok(());
-        };
-        let path = self.approval_path(&coordinator, approval_id);
-        let Some(mut approval) = read_best_effort::<ApprovalFile>(&path)? else {
-            return Ok(());
-        };
-        if approval.decision.is_none() {
-            approval.decision = Some(decision.as_str().to_string());
-            write_json(&path, &approval)?;
-        }
-        Ok(())
-    }
-
     /// Live sessions, newest heartbeat first, with the coordinator that owns
     /// each thread. Presence comes from per-session leases, thread ownership
     /// from the coordinator-owned thread files.
@@ -1589,7 +1334,6 @@ impl CoordinationHost {
         mut events: tokio::sync::broadcast::Receiver<everruns_core::Event>,
         launcher: ThreadLauncher,
         release: Option<Arc<tokio::sync::Notify>>,
-        approvals: HostApprovals,
     ) -> anyhow::Result<Self> {
         let host_id = format!("host_{}", SessionId::new().uuid().simple());
         store.register_host(
@@ -1602,52 +1346,15 @@ impl CoordinationHost {
         let coordinator = store.thread(session_id)?.map(|thread| thread.coordinator);
         let poll_store = store.clone();
         let poll_host_id = host_id.clone();
-        let HostApprovals { gate, relay } = approvals;
-        // Only a thread has someone to relay to.
-        let mut relay = relay.filter(|_| coordinator.is_some());
-        let asking = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let task = tokio::spawn(async move {
             let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
             let mut inbox = tokio::time::interval(INBOX_INTERVAL);
             let mut supervise = tokio::time::interval(SUPERVISE_INTERVAL);
-            let mut approval_poll = tokio::time::interval(APPROVAL_POLL_INTERVAL);
-            let mut relayed: Vec<RelayedApproval> = Vec::new();
             let mut tracker = DeliveryTracker::default();
             let mut events_open = true;
             let mut yielding = false;
             loop {
                 tokio::select! {
-                    request = async {
-                        match relay.as_mut() {
-                            Some(relay) => relay.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    }, if relay.is_some() => {
-                        let Some((request, reply)) = request else {
-                            relay = None;
-                            continue;
-                        };
-                        let Some(coordinator) = coordinator.filter(|_| !yielding) else {
-                            let _ = reply.send(ApprovalDecision::Deny);
-                            continue;
-                        };
-                        match poll_store.request_approval(session_id, coordinator, &poll_host_id, &request) {
-                            Ok(approval_id) => relayed.push(RelayedApproval {
-                                thread_id: session_id,
-                                approval_id,
-                                request_digest: request.digest(),
-                                reply,
-                                deadline: tokio::time::Instant::now() + APPROVAL_TIMEOUT,
-                            }),
-                            Err(error) => {
-                                tracing::warn!(%error, %session_id, "could not relay a hard approval");
-                                let _ = reply.send(ApprovalDecision::Deny);
-                            }
-                        }
-                    }
-                    _ = approval_poll.tick(), if !relayed.is_empty() => {
-                        settle_relayed_approvals(&poll_store, &mut relayed, yielding);
-                    }
                     _ = heartbeat.tick() => {
                         if let Err(error) = poll_store.heartbeat(session_id, &poll_host_id) {
                             tracing::warn!(%error, %session_id, "session heartbeat failed");
@@ -1665,7 +1372,6 @@ impl CoordinationHost {
                     }
                     _ = supervise.tick() => {
                         supervise_threads(&poll_store, tasks.as_ref(), &launcher, session_id).await;
-                        ask_for_threads(&poll_store, &gate, &asking, session_id);
                     }
                     _ = inbox.tick(), if !yielding => {
                         match poll_store.next_delivery(session_id, &poll_host_id) {
@@ -1715,92 +1421,6 @@ impl Drop for CoordinationHost {
     fn drop(&mut self) {
         self.task.abort();
         self.store.mark_offline(self.session_id, &self.host_id);
-    }
-}
-
-/// Hand answered relayed escalations back to the commands waiting on them.
-/// Unanswered ones are denied when they time out, or when this host is
-/// yielding the session, so the turn ends and the opener takes over.
-fn settle_relayed_approvals(
-    store: &CoordinationStore,
-    relayed: &mut Vec<RelayedApproval>,
-    yielding: bool,
-) {
-    let now = tokio::time::Instant::now();
-    let mut waiting = Vec::with_capacity(relayed.len());
-    for approval in relayed.drain(..) {
-        let answer = match store.approval_answer(
-            approval.thread_id,
-            &approval.approval_id,
-            &approval.request_digest,
-        ) {
-            Ok(Some(decision)) => Some(decision),
-            Ok(None) if yielding || now >= approval.deadline => Some(ApprovalDecision::Deny),
-            Ok(None) => None,
-            Err(error) => {
-                tracing::warn!(%error, "could not read a relayed hard approval");
-                None
-            }
-        };
-        match answer {
-            Some(decision) => {
-                store.drop_approval(approval.thread_id, &approval.approval_id);
-                let _ = approval.reply.send(decision);
-            }
-            None => waiting.push(approval),
-        }
-    }
-    *relayed = waiting;
-}
-
-/// Ask the person about this coordinator's threads' pending escalations
-/// through its own approval prompt, one request at a time per approval.
-fn ask_for_threads(
-    store: &CoordinationStore,
-    gate: &Arc<ApprovalGate>,
-    asking: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    coordinator: SessionId,
-) {
-    let pending = match store.pending_approvals(coordinator) {
-        Ok(pending) => pending,
-        Err(error) => {
-            tracing::warn!(%error, %coordinator, "could not read thread approvals");
-            return;
-        }
-    };
-    for approval in pending {
-        if !asking
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(approval.approval_id.clone())
-        {
-            continue;
-        }
-        let store = store.clone();
-        let gate = gate.clone();
-        let asking = asking.clone();
-        tokio::spawn(async move {
-            let thread = approval.thread_id.uuid().simple().to_string();
-            let request = ApprovalRequest {
-                reason: format!(
-                    "thread {}: {}",
-                    &thread[..thread.len().min(8)],
-                    approval.request.reason
-                ),
-                ..approval.request
-            };
-            // A host with no prompt surface denies, as for its own commands.
-            let decision = gate.ask(request).await.unwrap_or(ApprovalDecision::Deny);
-            if let Err(error) =
-                store.answer_approval(approval.thread_id, &approval.approval_id, decision)
-            {
-                tracing::warn!(%error, "could not answer a thread approval");
-            }
-            asking
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&approval.approval_id);
-        });
     }
 }
 
@@ -2341,194 +1961,6 @@ mod tests {
         assert!(store.threads_needing_host(coordinator).unwrap().is_empty());
     }
 
-    fn escalation(command: &str) -> ApprovalRequest {
-        ApprovalRequest {
-            command: command.into(),
-            reason: "needs the network".into(),
-            scope: ApprovalScope::Memory,
-        }
-    }
-
-    #[test]
-    fn approval_text_is_rejected_instead_of_shortened() {
-        let (store, _tasks) = test_store();
-        let coordinator = SessionId::new();
-        let thread = SessionId::new();
-        store
-            .register_host(thread, "host_t", "p", Path::new("/repo"), true)
-            .unwrap();
-        for request in [
-            escalation(&"x".repeat(MAX_MESSAGE_BYTES + 1)),
-            ApprovalRequest {
-                reason: "x".repeat(MAX_MESSAGE_BYTES + 1),
-                ..escalation("dummy")
-            },
-        ] {
-            assert!(
-                store
-                    .request_approval(thread, coordinator, "host_t", &request)
-                    .is_err(),
-                "oversized approval text must be rejected"
-            );
-            assert!(store.pending_approvals(coordinator).unwrap().is_empty());
-        }
-    }
-
-    #[test]
-    fn approval_text_round_trips_at_the_byte_boundary() {
-        let (store, _tasks) = test_store();
-        let coordinator = SessionId::new();
-        let thread = SessionId::new();
-        store
-            .record_thread(&ThreadRecord {
-                thread_id: thread,
-                coordinator,
-                workspace_root: PathBuf::from("/repo"),
-                launch: Vec::new(),
-            })
-            .unwrap();
-        store
-            .register_host(thread, "host_t", "p", Path::new("/repo"), true)
-            .unwrap();
-        let mut request = escalation(&"é".repeat(MAX_MESSAGE_BYTES / 2));
-        request.reason = "ordinary reason".into();
-        store
-            .request_approval(thread, coordinator, "host_t", &request)
-            .unwrap();
-        let pending = store.pending_approvals(coordinator).unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].request.command, request.command);
-        assert_eq!(pending[0].request.reason, request.reason);
-        assert_eq!(pending[0].request.scope, request.scope);
-    }
-
-    async fn answer_for(
-        store: &CoordinationStore,
-        thread_id: SessionId,
-        approval_id: &str,
-        request: &ApprovalRequest,
-    ) -> ApprovalDecision {
-        for _ in 0..200 {
-            if let Some(decision) = store
-                .approval_answer(thread_id, approval_id, &request.digest())
-                .unwrap()
-            {
-                return decision;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("approval {approval_id} was never answered");
-    }
-
-    #[tokio::test]
-    async fn ordinary_approval_relay_preserves_once_and_session_decisions() {
-        for decision in [
-            ApprovalDecision::ApproveOnce,
-            ApprovalDecision::ApproveForSession,
-        ] {
-            let (store, _tasks) = test_store();
-            let coordinator = SessionId::new();
-            let thread = SessionId::new();
-            store
-                .record_thread(&ThreadRecord {
-                    thread_id: thread,
-                    coordinator,
-                    workspace_root: PathBuf::from("/repo"),
-                    launch: vec![],
-                })
-                .unwrap();
-            store
-                .register_host(thread, "host_t", "p", Path::new("/repo"), true)
-                .unwrap();
-            let request = escalation("dummy review text");
-            let expected_digest = request.digest();
-            let (thread_gate, mut relay) = ApprovalGate::channel();
-            let waiting_gate = thread_gate.clone();
-            let original = request.clone();
-            let waiting = tokio::spawn(async move { waiting_gate.approve(original).await });
-            let (relayed_request, reply) = relay.recv().await.unwrap();
-            assert_eq!(relayed_request.digest(), expected_digest);
-            let approval_id = store
-                .request_approval(thread, coordinator, "host_t", &relayed_request)
-                .unwrap();
-            let (coordinator_gate, mut prompts) = ApprovalGate::channel();
-            let asking = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-            ask_for_threads(&store, &coordinator_gate, &asking, coordinator);
-            let (displayed, answer) = prompts.recv().await.unwrap();
-            assert_eq!(displayed.command, request.command);
-            assert!(displayed.reason.ends_with(&request.reason));
-            assert_eq!(displayed.scope, request.scope);
-            answer.send(decision).unwrap();
-            assert_eq!(
-                answer_for(&store, thread, &approval_id, &request).await,
-                decision
-            );
-            let mut relayed = vec![RelayedApproval {
-                approval_id: approval_id.clone(),
-                thread_id: thread,
-                request_digest: expected_digest,
-                reply,
-                deadline: tokio::time::Instant::now() + APPROVAL_TIMEOUT,
-            }];
-            settle_relayed_approvals(&store, &mut relayed, false);
-            assert!(waiting.await.unwrap());
-            assert!(relayed.is_empty());
-            assert!(store.pending_approvals(coordinator).unwrap().is_empty());
-            let again = thread_gate.approve(escalation("next dummy"));
-            let respond = async {
-                if decision == ApprovalDecision::ApproveOnce {
-                    let (_, reply) = relay.recv().await.unwrap();
-                    reply.send(ApprovalDecision::Deny).unwrap();
-                }
-            };
-            let (approved, ()) = tokio::join!(again, respond);
-            assert_eq!(approved, decision == ApprovalDecision::ApproveForSession);
-            assert!(relay.try_recv().is_err());
-        }
-    }
-
-    #[test]
-    fn legacy_approval_records_fail_closed_before_and_after_a_decision() {
-        let (store, _tasks) = test_store();
-        let coordinator = SessionId::new();
-        let thread = SessionId::new();
-        store
-            .register_host(thread, "host_t", "p", Path::new("/repo"), true)
-            .unwrap();
-        let request = escalation("legacy dummy");
-        for decision in [
-            None,
-            Some(ApprovalDecision::ApproveOnce),
-            Some(ApprovalDecision::ApproveForSession),
-        ] {
-            let approval_id = format!("legacy-{}", unique_suffix());
-            let approval = ApprovalFile {
-                approval_id: approval_id.clone(),
-                thread_id: thread.to_string(),
-                coordinator: coordinator.to_string(),
-                host_id: "host_t".to_string(),
-                command: request.command.clone(),
-                reason: request.reason.clone(),
-                scope: request.scope.as_str().to_string(),
-                decision: decision.map(|choice| choice.as_str().to_string()),
-                request_digest: None,
-                created_at_ms: now_ms(),
-            };
-            write_json(
-                &store.approval_path(&coordinator.to_string(), &approval_id),
-                &approval,
-            )
-            .unwrap();
-            assert!(store.pending_approvals(coordinator).unwrap().is_empty());
-            assert_eq!(
-                store
-                    .approval_answer(thread, &approval_id, &request.digest())
-                    .unwrap(),
-                Some(ApprovalDecision::Deny)
-            );
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn coordination_publication_is_private_before_a_thread_starts() {
@@ -2631,46 +2063,6 @@ mod tests {
     }
 
     #[test]
-    fn unparseable_thread_approvals_are_denied_without_aborting_listing() {
-        let (store, _tasks) = test_store();
-        let coordinator = SessionId::new();
-        let request = escalation("unparseable thread");
-        let presence = PresenceFile {
-            host_id: "host_u".to_string(),
-            project_id: "p".to_string(),
-            workspace_root: "/repo".to_string(),
-            heartbeat_at_ms: now_ms(),
-            headless: true,
-            release_requested_at_ms: 0,
-        };
-        write_json(&store.presence_path("!!!"), &presence).unwrap();
-        let approval_id = "appr-unparseable";
-        let approval = ApprovalFile {
-            approval_id: approval_id.to_string(),
-            thread_id: "!!!".to_string(),
-            coordinator: coordinator.to_string(),
-            host_id: "host_u".to_string(),
-            command: request.command.clone(),
-            reason: request.reason.clone(),
-            scope: request.scope.as_str().to_string(),
-            decision: None,
-            request_digest: Some(request.digest().to_vec()),
-            created_at_ms: now_ms(),
-        };
-        write_json(
-            &store.approval_path(&coordinator.to_string(), approval_id),
-            &approval,
-        )
-        .unwrap();
-        assert!(store.pending_approvals(coordinator).unwrap().is_empty());
-        let stored: ApprovalFile =
-            read_json(&store.approval_path(&coordinator.to_string(), approval_id))
-                .unwrap()
-                .unwrap();
-        assert_eq!(stored.decision.as_deref(), Some("deny"));
-    }
-
-    #[test]
     fn nack_backoff_grows_with_attempts() {
         let (store, _tasks) = test_store();
         let session = SessionId::new();
@@ -2768,154 +2160,6 @@ mod tests {
                 .as_deref(),
             Some(coordinator.to_string().as_str())
         );
-    }
-
-    #[test]
-    fn unrecognized_approval_scope_is_denied_without_repeated_presentation() {
-        let (store, _tasks) = test_store();
-        let coordinator = SessionId::new();
-        let thread = SessionId::new();
-        store
-            .register_host(thread, "host_t", "p", Path::new("/repo"), true)
-            .unwrap();
-        let approval_id = format!("unscoped-{}", unique_suffix());
-        let approval = ApprovalFile {
-            approval_id: approval_id.clone(),
-            thread_id: thread.to_string(),
-            coordinator: coordinator.to_string(),
-            host_id: "host_t".to_string(),
-            command: "dummy".to_string(),
-            reason: "review".to_string(),
-            scope: "unknown_scope".to_string(),
-            decision: None,
-            request_digest: None,
-            created_at_ms: now_ms(),
-        };
-        write_json(
-            &store.approval_path(&coordinator.to_string(), &approval_id),
-            &approval,
-        )
-        .unwrap();
-        assert!(store.pending_approvals(coordinator).unwrap().is_empty());
-        let decision =
-            read_json::<ApprovalFile>(&store.approval_path(&coordinator.to_string(), &approval_id))
-                .unwrap()
-                .unwrap()
-                .decision;
-        assert_eq!(decision.as_deref(), Some("deny"));
-        assert!(store.pending_approvals(coordinator).unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_headless_threads_escalation_is_asked_by_its_coordinator() {
-        let (store, _tasks) = test_store();
-        let coordinator = SessionId::new();
-        let other = SessionId::new();
-        let thread = SessionId::new();
-        store
-            .record_thread(&ThreadRecord {
-                thread_id: thread,
-                coordinator,
-                workspace_root: PathBuf::from("/repo"),
-                launch: vec![],
-            })
-            .unwrap();
-        store
-            .register_host(thread, "host_t", "p", Path::new("/repo"), true)
-            .unwrap();
-        let approval_id = store
-            .request_approval(thread, coordinator, "host_t", &escalation("cargo fetch"))
-            .unwrap();
-        // Only the thread's own coordinator sees it.
-        assert!(store.pending_approvals(other).unwrap().is_empty());
-
-        let (gate, mut prompts) = ApprovalGate::channel();
-        let asking = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        ask_for_threads(&store, &gate, &asking, coordinator);
-        // A second sweep while the person is deciding does not ask again.
-        ask_for_threads(&store, &gate, &asking, coordinator);
-        let (prompt, reply) = prompts.recv().await.unwrap();
-        assert_eq!(prompt.command, "cargo fetch");
-        assert!(
-            prompt.reason.ends_with("needs the network"),
-            "{}",
-            prompt.reason
-        );
-        assert!(prompt.reason.starts_with("thread "), "{}", prompt.reason);
-        reply.send(ApprovalDecision::ApproveForSession).unwrap();
-        assert_eq!(
-            answer_for(&store, thread, &approval_id, &escalation("cargo fetch")).await,
-            ApprovalDecision::ApproveForSession
-        );
-        assert!(prompts.try_recv().is_err());
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let mut relayed = vec![RelayedApproval {
-            approval_id: approval_id.clone(),
-            thread_id: thread,
-            request_digest: escalation("cargo fetch").digest(),
-            reply: reply_tx,
-            deadline: tokio::time::Instant::now() + APPROVAL_TIMEOUT,
-        }];
-        settle_relayed_approvals(&store, &mut relayed, false);
-        assert!(relayed.is_empty());
-        assert_eq!(reply_rx.await.unwrap(), ApprovalDecision::ApproveForSession);
-        assert_eq!(
-            store
-                .approval_answer(thread, &approval_id, &escalation("cargo fetch").digest())
-                .unwrap(),
-            None
-        );
-
-        // A coordinator with no prompt surface denies.
-        let denied = store
-            .request_approval(thread, coordinator, "host_t", &escalation("curl"))
-            .unwrap();
-        ask_for_threads(&store, &ApprovalGate::deny(), &asking, coordinator);
-        assert_eq!(
-            answer_for(&store, thread, &denied, &escalation("curl")).await,
-            ApprovalDecision::Deny
-        );
-    }
-
-    #[tokio::test]
-    async fn an_escalation_nobody_answers_is_denied_when_the_thread_is_opened() {
-        let (store, _tasks) = test_store();
-        let coordinator = SessionId::new();
-        let thread = SessionId::new();
-        store
-            .record_thread(&ThreadRecord {
-                thread_id: thread,
-                coordinator,
-                workspace_root: PathBuf::from("/repo"),
-                launch: Vec::new(),
-            })
-            .unwrap();
-        store
-            .register_host(thread, "host_t", "p", Path::new("/repo"), true)
-            .unwrap();
-        let approval_id = store
-            .request_approval(thread, coordinator, "host_t", &escalation("make"))
-            .unwrap();
-        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
-        let mut relayed = vec![RelayedApproval {
-            approval_id: approval_id.clone(),
-            thread_id: thread,
-            request_digest: escalation("make").digest(),
-            reply: reply_tx,
-            deadline: tokio::time::Instant::now() + APPROVAL_TIMEOUT,
-        }];
-        settle_relayed_approvals(&store, &mut relayed, false);
-        assert_eq!(relayed.len(), 1, "still waiting on the coordinator");
-        assert!(reply_rx.try_recv().is_err());
-        settle_relayed_approvals(&store, &mut relayed, true);
-        assert!(relayed.is_empty());
-        assert_eq!(reply_rx.await.unwrap(), ApprovalDecision::Deny);
-        // A dead host's leftover request is never put to the person.
-        store
-            .request_approval(thread, coordinator, "host_t", &escalation("make"))
-            .unwrap();
-        store.mark_offline(thread, "host_t");
-        assert!(store.pending_approvals(coordinator).unwrap().is_empty());
     }
 
     #[test]

@@ -26,9 +26,12 @@ pub(crate) mod turn_scope;
 use crate::capabilities::mcp::McpCapability as YolopMcpCapability;
 use crate::capabilities::memory::{
     AGENT_MEMORY_CAPABILITY_ID, AgentMemoryCapability, LEGACY_MEMORY_CAPABILITY_ID,
-    MEMORY_APPROVAL_CAPABILITY_ID, MemoryApprovalCapability,
 };
 use crate::capabilities::yolop::{YOLOP_CAPABILITY_ID, YolopCapability};
+
+/// Hard approval gates earlier sessions retained: the memory gate and the
+/// ACP tool gate. Yolop's approval is soft only.
+const RETIRED_GATE_CAPABILITY_IDS: &[&str] = &["yolop_memory_approval", "tool_approval"];
 use crate::capabilities::{
     AGENT_COMMANDS_CAPABILITY_ID, AST_GREP_CAPABILITY_ID, ATTRIBUTION_CAPABILITY_ID,
     AgentCommandsCapability, AstEditCapability, AstGrepCapability, AttributionCapability,
@@ -3277,7 +3280,6 @@ fn default_coding_harness_capabilities(client_commands: bool) -> Vec<CapabilityR
         CapabilityRef::new(CONNECTORS_CAPABILITY_ID),
         CapabilityRef::new(crate::extensions::manage::EXTENSIONS_CAPABILITY_ID),
         CapabilityRef::new(AGENT_MEMORY_CAPABILITY_ID),
-        CapabilityRef::new(MEMORY_APPROVAL_CAPABILITY_ID),
         CapabilityRef::new(HOOKS_CAPABILITY_ID),
         CapabilityRef::new(crate::capabilities::mcp::MCP_CAPABILITY_ID),
         CapabilityRef::new(YOLOP_CAPABILITY_ID),
@@ -3447,8 +3449,6 @@ pub struct BuiltRuntime {
     /// Receiver for extension `ui/ask` requests; the TUI prompts the user and
     /// answers each via its oneshot. Empty/never-written outside the TUI.
     pub ask_rx: mpsc::UnboundedReceiver<crate::tui::host_ui::AskRequest>,
-    /// Receiver for hard approvals (memory writes). Only the TUI services it.
-    pub hard_approval_rx: crate::hard_approval::ApprovalReceiver,
     /// Receiver for everruns background-task completion signals, delivered via
     /// the wake seam (`background_wake`). The host (TUI/ACP) drains it and runs
     /// a streamed turn so the agent reacts to finished `spawn_background` work.
@@ -3493,7 +3493,6 @@ pub struct RuntimeHandles {
     /// handle), so `/mcp login` uses it rather than a separate handle.
     pub connections: Arc<ConnectionStore>,
     mcp_config: Arc<crate::capabilities::mcp::McpSessionConfig>,
-    pub(crate) hard_approval_gate: Arc<crate::hard_approval::ApprovalGate>,
     /// Whether this session coordinates threads: its profile enables the
     /// `coordination` capability and it is not itself a thread.
     pub(crate) coordinates_threads: bool,
@@ -4514,27 +4513,6 @@ pub async fn build_with_options(
         ),
         None => (None, false),
     };
-    // A headless thread has no prompt surface of its own: its approvals go
-    // to its coordinator's host, which asks the person (see
-    // `session_coordination`). Other non-TUI hosts deny, as `--print` does.
-    let relays_approvals = thread_of.is_some() && options.serve_release.is_some();
-    let (hard_approval_gate, hard_approval_rx) =
-        if options.client_ui == ClientUiContext::Tui || relays_approvals {
-            crate::hard_approval::ApprovalGate::channel()
-        } else {
-            (
-                crate::hard_approval::ApprovalGate::deny(),
-                crate::hard_approval::denied_receiver(),
-            )
-        };
-    let (hard_approval_rx, approval_relay) = if relays_approvals {
-        (
-            crate::hard_approval::denied_receiver(),
-            Some(hard_approval_rx),
-        )
-    } else {
-        (hard_approval_rx, None)
-    };
     let worktrees_mode = match settings.snapshot().worktrees_mode() {
         crate::config::WorktreesMode::Auto if thread_of.is_some() => {
             crate::config::WorktreesMode::Always
@@ -4852,10 +4830,6 @@ pub async fn build_with_options(
         event_bus_typed.subscribe(),
         thread_launcher,
         options.serve_release.clone(),
-        crate::capabilities::session_coordination::HostApprovals {
-            gate: hard_approval_gate.clone(),
-            relay: approval_relay,
-        },
     )
     .context("start session coordination host")?;
     // Register a curated set of built-in capabilities (no opinionated bundle
@@ -5289,11 +5263,8 @@ pub async fn build_with_options(
         connections.clone(),
     ));
     // Durable memory is everruns' `agent_memory` over two mounted stores
-    // (see `capabilities::memory`); yolop adds only the approval gate.
+    // (see `capabilities::memory`). No hard gate: approval is soft only.
     capabilities.register(AgentMemoryCapability);
-    capabilities.register(MemoryApprovalCapability {
-        gate: hard_approval_gate.clone(),
-    });
     // `yolop` is registered at session setup with the routes actually present,
     // so there is exactly one prompt block (framing plus administration).
     let mcp_config = Arc::new(crate::capabilities::mcp::McpSessionConfig {
@@ -5744,20 +5715,9 @@ pub async fn build_with_options(
             *cap = CapabilityRef::with_config(AGENT_MEMORY_CAPABILITY_ID, serde_json::json!({}));
         }
     }
-    // Sessions retained before the approval gate existed still get it: a
-    // memory store must never be writable without asking.
-    if native_capabilities
-        .iter()
-        .any(|cap| cap.id() == AGENT_MEMORY_CAPABILITY_ID)
-        && !native_capabilities
-            .iter()
-            .any(|cap| cap.id() == MEMORY_APPROVAL_CAPABILITY_ID)
-    {
-        native_capabilities.push(CapabilityRef::with_config(
-            MEMORY_APPROVAL_CAPABILITY_ID,
-            serde_json::json!({}),
-        ));
-    }
+    // Sessions retained while yolop still had hard approval gates name them;
+    // approval is soft only now, so they resume without.
+    native_capabilities.retain(|cap| !RETIRED_GATE_CAPABILITY_IDS.contains(&cap.id()));
     for capability in &native_capabilities {
         native_harness = native_harness.capability(capability.clone());
     }
@@ -5861,7 +5821,6 @@ pub async fn build_with_options(
             session_store,
             connections,
             mcp_config,
-            hard_approval_gate,
             coordinates_threads,
             control: session_control,
             herdr,
@@ -5896,7 +5855,6 @@ pub async fn build_with_options(
         settings,
         ui_rx,
         ask_rx,
-        hard_approval_rx,
         background_wake: background_wake_rx,
         workspace_host,
         task_registry,
@@ -6354,12 +6312,14 @@ mod tests {
         assert_eq!(built.model.provider_name(), "codex");
     }
 
-    async fn remember_through_runtime(approve: bool) -> (tempfile::TempDir, bool) {
+    /// Memory has no hard gate: `remember` writes straight to the user store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remember_writes_the_user_memory_store_without_a_prompt() {
         use everruns_llmsim::{LlmSimConfig, SimToolCall, SimTurn};
         let workspace = tempfile::tempdir().expect("workspace");
         let sessions = tempfile::tempdir().expect("sessions");
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
-        let mut built = build_with_options(
+        let built = build_with_options(
             workspace.path().to_path_buf(),
             ProviderChoice::Sim,
             None,
@@ -6388,49 +6348,14 @@ mod tests {
         )
         .await
         .expect("build runtime");
-        let mut approvals = std::mem::replace(
-            &mut built.hard_approval_rx,
-            crate::hard_approval::denied_receiver(),
-        );
-        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let answerer = tokio::spawn({
-            let asked = asked.clone();
-            async move {
-                while let Some((_, reply)) = approvals.recv().await {
-                    asked.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = reply.send(if approve {
-                        crate::hard_approval::ApprovalDecision::ApproveOnce
-                    } else {
-                        crate::hard_approval::ApprovalDecision::Deny
-                    });
-                }
-            }
-        });
         built
             .handles
             .run_checkpointed_turn(built.model.input_message("remember I like terse answers"))
             .await
             .expect("turn");
-        answerer.abort();
-        assert!(
-            asked.load(std::sync::atomic::Ordering::SeqCst),
-            "remember must ask first"
-        );
-        (sessions, approve)
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn approved_remember_writes_the_user_memory_store() {
-        let (sessions, _) = remember_through_runtime(true).await;
         let entry = sessions.path().join("memory/preferences/answers.md");
         let text = std::fs::read_to_string(&entry).expect("entry written to the user store");
         assert!(text.contains("Prefer terse answers."), "{text}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn denied_remember_writes_nothing() {
-        let (sessions, _) = remember_through_runtime(false).await;
-        assert!(!sessions.path().join("memory/preferences").exists());
     }
 
     /// Hosts keep `handles` and destructure the rest of [`BuiltRuntime`]. The

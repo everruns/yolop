@@ -107,9 +107,6 @@ Behavior worth knowing:
   enforcement as `edit_file`.
 - It declares `edit_file`'s scheduling hint (`session_workspace`), so it is
   serialized against other workspace writes and `bash`.
-- A patch containing `*** Delete File:` is escalated to the destructive tier in
-  `tool_approval`, the tier `delete_file` declares. An editing patch prompts no
-  more than `edit_file` does.
 - Checkpoints snapshot the worktree per turn regardless of which tool wrote it.
 - `progress_guard` classifies `apply_patch` as a mutation.
 - The schema is in the never-defer list: a deferred stub would hide the one

@@ -115,10 +115,6 @@ pub(crate) fn native_theme() -> tuika::Theme {
 
 pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    if super::workflow_render::draw_approval(f, area, app) {
-        return;
-    }
-
     // Overlays own the whole viewport, composited as tuika overlays over a blank
     // base (same "sheet" behavior as inline, but tuika-native).
     if app.pending_ask.is_some() {
