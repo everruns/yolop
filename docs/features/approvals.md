@@ -1,33 +1,14 @@
 # Approvals
 
-Yolop has two approval layers. **Hard approval** is a prompt the TUI shows
-before a guarded action runs; today that covers durable memory changes. **Soft
-approval** is spoken consent in chat for actions that require judgement,
-including destructive or outward-facing tools.
+Yolop approves in conversation only. Nothing is blocked behind a permission
+prompt, in the terminal or in an editor over ACP: yolop is prompted to batch
+safe work, pause before critical actions, ask one short approval question,
+record the approval, and then continue. There is no approval modal, button, or
+editor permission request.
 
 Shell commands are not contained. They run on the host with your OS account
 permissions; see [Shell isolation](./sandboxing/sandboxing.md) for how to run
 Yolop inside a container or VM when you need a boundary.
-
-## Hard approval
-
-The TUI renders a hard approval with the action and reason. Press `y` to
-approve once, `a` to approve every later request in the same scope for the rest
-of the session, or `n`/Escape to deny. Session approval is not persisted to
-later yolop sessions. One-shot print and ACP sessions do not service this gate,
-so those requests fail closed. ACP's separate general tool-permission gate
-remains available to compatible editor clients.
-
-Actions and reasons that need hard approval must each fit within 32 KiB of
-UTF-8 text. Larger requests are denied, including after a session grant,
-rather than shortened for review. Thread approvals preserve the full action and
-reason; upgrading denies pending approvals from older hosts, which must submit
-a fresh request.
-
-Soft approval is guidance to the model, not a hard permission gate. yolop is
-prompted to batch safe work, pause before critical actions, ask one short
-approval question, record the approval, and then continue. There is no separate
-approval modal or button.
 
 ## Soft approval levels
 

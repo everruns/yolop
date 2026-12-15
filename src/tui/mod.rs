@@ -284,16 +284,11 @@ pub struct App {
     /// The `ui/ask` prompt currently shown, if any. Owns the keyboard (even
     /// mid-turn) until the user answers or dismisses it.
     pending_ask: Option<PendingAsk>,
-    hard_approval_rx: crate::hard_approval::ApprovalReceiver,
-    pending_hard_approval: Option<PendingHardApproval>,
-    approval_scroll: ScrollState,
-    approval_scroll_metrics: (usize, usize),
     dialog_scroll: ScrollState,
     dialog_scroll_metrics: (usize, usize),
     dialog_list_area: Rect,
     dialog_list_start: usize,
     dialog_answer_visible: bool,
-    approval_body_visible: bool,
     dialog_manual_scroll: bool,
     dialog_title: String,
     /// Settings store shared with the runtime (same instance
@@ -543,11 +538,6 @@ pub(crate) struct PendingAsk {
     /// shows a text field, and Enter submits the typed custom answer.
     custom: bool,
     reply: Option<oneshot::Sender<crate::tui::host_ui::AskAnswer>>,
-}
-
-struct PendingHardApproval {
-    request: Option<crate::hard_approval::ApprovalRequest>,
-    reply: oneshot::Sender<crate::hard_approval::ApprovalDecision>,
 }
 
 /// Work a route stage asked for but could not run itself.
@@ -838,14 +828,6 @@ impl App {
             extension_status: std::collections::BTreeMap::new(),
             ask_rx: runtime.ask_rx,
             pending_ask: None,
-            hard_approval_rx: runtime.hard_approval_rx,
-            pending_hard_approval: None,
-            approval_scroll: {
-                let mut scroll = ScrollState::new();
-                scroll.set_offset(0);
-                scroll
-            },
-            approval_scroll_metrics: (0, 0),
             dialog_scroll: {
                 let mut scroll = ScrollState::new();
                 scroll.jump_to_top();
@@ -855,7 +837,6 @@ impl App {
             dialog_list_area: Rect::ZERO,
             dialog_list_start: 0,
             dialog_answer_visible: true,
-            approval_body_visible: true,
             dialog_manual_scroll: false,
             dialog_title: String::new(),
             settings: runtime.settings,
@@ -1943,7 +1924,6 @@ impl App {
                         if !self.workflow.editor_requested {
                             self.close_workflow();
                         }
-                        self.deny_pending_hard_approval();
                         self.publish_remaining_transcript(terminal);
                         return Ok(());
                     }
@@ -1965,7 +1945,6 @@ impl App {
                 if let Err(error) = self.save_draft() {
                     self.push_system(format!("Could not save draft: {error:#}"));
                 }
-                self.deny_pending_hard_approval();
                 self.publish_remaining_transcript(terminal);
                 return Ok(());
             }
@@ -2220,9 +2199,6 @@ impl App {
             self.record_attention(format!("question:{}", uuid::Uuid::new_v4()), "Question needs an answer", "The conversation is waiting for your answer. Close this view to return to the question.".into(), attention::Target::Conversation);
             applied_ui_command = true;
         }
-        if self.poll_hard_approval() {
-            return Ok(());
-        }
         if applied_ui_command {
             return Ok(());
         }
@@ -2299,7 +2275,6 @@ impl App {
                     if self.render_mode.is_fullscreen()
                         && self.pending_ask.is_none()
                         && self.setup.is_none()
-                        && self.pending_hard_approval.is_none()
                         && self.workflow.panel.is_none()
                         && self.handle_fullscreen_selection_key(&key)
                     {
@@ -2308,7 +2283,7 @@ impl App {
                     self.handle_key(key).await;
                 }
                 CrosstermEvent::Mouse(mouse) => {
-                    if self.pending_hard_approval.is_none() && self.question_mouse(mouse) {
+                    if self.question_mouse(mouse) {
                         continue;
                     }
                     let area = terminal.get_frame().area();
@@ -2580,7 +2555,7 @@ impl App {
         // this one exception is spelled out here instead of declared.
         let search_owns_keyboard = matches!(
             surfaces.owner(&event),
-            routing::HISTORY_SEARCH | routing::WORKFLOW | routing::HARD_APPROVAL
+            routing::HISTORY_SEARCH | routing::WORKFLOW
         );
 
         if !search_owns_keyboard && self.busy && key.code != KeyCode::Esc {
@@ -2625,10 +2600,6 @@ impl App {
             self.handle_search_key(key);
             InputOutcome::Consumed
         });
-        router.target_fn(routing::HARD_APPROVAL, |_| {
-            self.handle_hard_approval_key(key);
-            InputOutcome::Consumed
-        });
         router.target_fn(routing::WORKFLOW, |_| {
             deferred = Some(Deferred::WorkflowKey(key));
             InputOutcome::Consumed
@@ -2670,7 +2641,6 @@ impl App {
         routing::InputSurfaces {
             workflow_focused: self.workflow.panel.is_some() && self.workflow.focused,
             searching: self.history.is_searching(),
-            awaiting_hard_approval: self.pending_hard_approval.is_some(),
             // A manually opened/focused sidebar captures task navigation keys.
             // An automatically opened sidebar is passive and leaves the
             // composer live.
@@ -2696,10 +2666,7 @@ impl App {
                 }
             }
             GlobalAction::Editor => {
-                if self.pending_ask.is_none()
-                    && self.pending_hard_approval.is_none()
-                    && self.setup.is_none()
-                {
+                if self.pending_ask.is_none() && self.setup.is_none() {
                     self.workflow.editor_requested = true;
                     self.should_quit = true;
                 }
@@ -2723,98 +2690,6 @@ impl App {
             GlobalAction::ToggleWorkDetails => self.toggle_compact_work_details(),
         }
         None
-    }
-
-    fn poll_hard_approval(&mut self) -> bool {
-        if self.pending_ask.is_none()
-            && self.pending_hard_approval.is_none()
-            && let Ok((request, reply)) = self.hard_approval_rx.try_recv()
-        {
-            self.push_system(format!("approval needed: {}", request.reason));
-            self.lines.push(ChatLine {
-                author: Author::Tool,
-                text: request.command.clone(),
-            });
-            let scope = match request.scope {
-                crate::hard_approval::ApprovalScope::Memory => "durable memory changes",
-            };
-            self.push_system(format!(
-                "press y to approve {scope} once, a to approve {scope} for this session, n or Esc to deny"
-            ));
-            if let Some(status) = self.reports.as_mut() {
-                status.blocked_permission(&request.command);
-            }
-            self.pending_hard_approval = Some(PendingHardApproval {
-                request: Some(request),
-                reply,
-            });
-            self.record_attention(format!("approval:{}", uuid::Uuid::new_v4()), "Permission needs review", "The conversation is waiting for an approval decision. Close this view to review the action.".into(), attention::Target::Conversation);
-            self.approval_scroll.set_offset(0);
-            self.approval_body_visible = true;
-            return true;
-        }
-        false
-    }
-
-    /// Keyboard handling for the y/a/n hard approval prompt.
-    fn handle_hard_approval_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char('d') && key.modifiers == KeyModifiers::CONTROL {
-            self.deny_pending_hard_approval();
-            self.should_quit = true;
-            return;
-        }
-        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-            self.deny_pending_hard_approval();
-            return;
-        }
-        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
-            let (content, viewport) = self.approval_scroll_metrics;
-            let offset = self.approval_scroll.offset();
-            self.approval_scroll
-                .set_offset(if key.code == KeyCode::PageUp {
-                    offset.saturating_sub(viewport.max(1))
-                } else {
-                    offset
-                        .saturating_add(viewport.max(1))
-                        .min(ScrollState::max_offset(content, viewport))
-                });
-            return;
-        }
-        let is_plain_character = self.approval_body_visible
-            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') if is_plain_character => {
-                if let Some(pending) = self.pending_hard_approval.take() {
-                    let _ = pending
-                        .reply
-                        .send(crate::hard_approval::ApprovalDecision::ApproveOnce);
-                    self.push_system("approved".into());
-                }
-            }
-            KeyCode::Char('a') | KeyCode::Char('A') if is_plain_character => {
-                if let Some(pending) = self.pending_hard_approval.take() {
-                    let _ = pending
-                        .reply
-                        .send(crate::hard_approval::ApprovalDecision::ApproveForSession);
-                    self.push_system("approved for this session".into());
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.deny_pending_hard_approval();
-            }
-            _ => {}
-        }
-        if self.pending_hard_approval.is_none() {
-            self.attention
-                .items
-                .retain(|notice| !notice.key.starts_with("approval:"));
-        }
-        if self.pending_hard_approval.is_none()
-            && self.busy
-            && let Some(status) = self.reports.as_mut()
-        {
-            status.working();
-        }
     }
 
     /// Keyboard handling for the composer, the surface under everything else.
@@ -2884,7 +2759,6 @@ impl App {
     fn composer_mouse(&mut self, mouse: MouseEvent) -> bool {
         if self.setup.is_some()
             || self.pending_ask.is_some()
-            || self.pending_hard_approval.is_some()
             || self.workflow.focused
             || self.background_panel_focused
         {
@@ -3077,9 +2951,6 @@ impl App {
         let mut router = Router::new(&focus, &event);
 
         router.target_fn(routing::HISTORY_SEARCH, |_| InputOutcome::Consumed);
-        // A prompt that reads single keystrokes has nowhere to put pasted text.
-        // It still owns the event, so the surface underneath never sees it.
-        router.target_fn(routing::HARD_APPROVAL, |_| InputOutcome::Consumed);
         router.target_fn(routing::WORKFLOW, |_| {
             self.workflow_paste(&pasted);
             InputOutcome::Consumed
@@ -3276,18 +3147,6 @@ impl App {
                 let _ = reply.send(answer);
             }
             self.push_system(format!("answered: {shown}"));
-        }
-    }
-
-    fn deny_pending_hard_approval(&mut self) {
-        self.attention
-            .items
-            .retain(|notice| !notice.key.starts_with("approval:"));
-        if let Some(pending) = self.pending_hard_approval.take() {
-            let _ = pending
-                .reply
-                .send(crate::hard_approval::ApprovalDecision::Deny);
-            self.push_system("denied".into());
         }
     }
 
@@ -7995,53 +7854,6 @@ flowchart TD
         }
     }
 
-    #[tokio::test]
-    async fn hard_approval_can_be_granted_for_the_session() {
-        let mut test = app_with_llmsim().await;
-        let (reply, answer) = oneshot::channel();
-        test.app.pending_hard_approval = Some(PendingHardApproval {
-            request: None,
-            reply,
-        });
-
-        test.app
-            .handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()))
-            .await;
-
-        assert_eq!(
-            answer.await.unwrap(),
-            crate::hard_approval::ApprovalDecision::ApproveForSession
-        );
-        assert!(test.app.pending_hard_approval.is_none());
-        assert!(test.app.lines.iter().any(|line| {
-            line.author == Author::System && line.text == "approved for this session"
-        }));
-    }
-
-    #[tokio::test]
-    async fn modified_a_does_not_grant_hard_approval_for_the_session() {
-        let mut test = app_with_llmsim().await;
-
-        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
-            let (reply, mut answer) = oneshot::channel();
-            test.app.pending_hard_approval = Some(PendingHardApproval {
-                request: None,
-                reply,
-            });
-
-            test.app
-                .handle_key(KeyEvent::new(KeyCode::Char('a'), modifiers))
-                .await;
-
-            assert!(test.app.pending_hard_approval.is_some());
-            assert!(matches!(
-                answer.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
-            test.app.pending_hard_approval = None;
-        }
-    }
-
     /// Seed a synthetic everruns completion signal onto the app's wake channel,
     /// standing in for the platform-store `send_message` a finished
     /// `spawn_background` run makes. Returns the sender so the caller can push
@@ -9195,43 +9007,6 @@ flowchart TD
         assert!(
             app.repo_pulse_rx.is_none(),
             "inline mode must not start repository inspection"
-        );
-    }
-
-    /// The divergence that motivated routing every event kind through one
-    /// ownership table: the approval prompt captured keys but not pastes, so
-    /// pasted text landed in the composer behind an open dialog and went out
-    /// with the next prompt the user submitted.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn paste_does_not_reach_the_composer_behind_a_hard_approval() {
-        let mut fixture = app_with_llmsim().await;
-        let app = &mut fixture.app;
-        app.setup = None;
-
-        app.handle_paste("harmless".to_string()).await;
-        assert_eq!(
-            app.input_text(),
-            "harmless",
-            "with nothing modal the composer owns the paste"
-        );
-        app.set_input_text(String::new());
-
-        let (reply, _answer_rx) = oneshot::channel();
-        app.pending_hard_approval = Some(PendingHardApproval {
-            request: None,
-            reply,
-        });
-
-        app.handle_paste("rm -rf /".to_string()).await;
-
-        assert!(
-            app.input_text().is_empty(),
-            "the approval prompt owns input, so the composer must stay empty: {:?}",
-            app.input_text()
-        );
-        assert!(
-            app.pending_hard_approval.is_some(),
-            "a paste must not answer the prompt either"
         );
     }
 

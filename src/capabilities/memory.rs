@@ -10,33 +10,24 @@
 //! - a one-time import of the earlier `MEMORY.md` (global) and
 //!   `.yolop/memories.json` (repository) files into those stores, after which
 //!   the old file is renamed to `*.imported`;
-//! - the approval gate: every memory mutation, through the memory tools or a
-//!   file tool writing under `/memory/`, asks the person first, as yolop's
-//!   memory always did. Upstream has no such gate.
+//!
+//! Memory changes have no hard gate: like every other action, they fall under
+//! soft approval (the model asks in conversation when the level calls for it).
 //!
 //! See knowledge/specs/memory.md.
 
-use crate::hard_approval::{ApprovalGate, ApprovalRequest, ApprovalScope};
 use anyhow::{Context, Result};
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use everruns_contracts::runtime::memory::{
     MemoryEntry, MemoryEntryKind, MemoryStoreKey, MemoryStoreScope, NewMemoryEntry, entry_path,
     render_entry_file,
 };
-use everruns_contracts::{ToolCall, ToolDefinition};
-use everruns_core::tool_hooks::{PreToolUseDecision, PreToolUseHook};
-use everruns_core::{Capability, CapabilityStatus, ToolContext};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 pub(crate) use everruns_core::builtins::agent_memory::{
     AGENT_MEMORY_CAPABILITY_ID, AgentMemoryCapability,
 };
 
-/// Capability id of the yolop memory approval gate.
-pub(crate) const MEMORY_APPROVAL_CAPABILITY_ID: &str = "yolop_memory_approval";
 /// The capability id earlier yolop sessions retained; upstream aliases it.
 pub(crate) const LEGACY_MEMORY_CAPABILITY_ID: &str = "memory";
 
@@ -44,10 +35,6 @@ pub(crate) const LEGACY_MEMORY_CAPABILITY_ID: &str = "memory";
 const LEGACY_GLOBAL_FILE: &str = "MEMORY.md";
 /// The earlier repository memory file, under the repository's `.yolop/`.
 const LEGACY_REPOSITORY_FILE: &str = "memories.json";
-/// Tools of `agent_memory` that change memory.
-const MUTATING_TOOLS: &[&str] = &["remember", "forget", "resolve", "accept"];
-/// Where the stores are mounted in the session filesystem.
-const MEMORY_MOUNT: &str = "/memory";
 
 /// The global (`user`) store directory, beside `settings.toml`.
 pub(crate) fn user_memory_dir(settings_path: &Path) -> PathBuf {
@@ -207,141 +194,6 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     Ok(())
-}
-
-// ---------- approval ----------
-
-/// Puts every memory mutation to the person before it runs.
-pub(crate) struct MemoryApprovalCapability {
-    pub(crate) gate: Arc<ApprovalGate>,
-}
-
-#[async_trait]
-impl Capability for MemoryApprovalCapability {
-    fn id(&self) -> &str {
-        MEMORY_APPROVAL_CAPABILITY_ID
-    }
-
-    fn name(&self) -> &str {
-        "Memory approval"
-    }
-
-    fn description(&self) -> &str {
-        "Asks the person before durable memory is written, changed or deleted."
-    }
-
-    fn status(&self) -> CapabilityStatus {
-        CapabilityStatus::Available
-    }
-
-    fn category(&self) -> Option<&str> {
-        Some("Safety")
-    }
-
-    fn is_guardrail(&self) -> bool {
-        true
-    }
-
-    fn pre_tool_use_hooks(&self) -> Vec<Arc<dyn PreToolUseHook>> {
-        vec![Arc::new(MemoryApprovalHook {
-            gate: self.gate.clone(),
-        })]
-    }
-}
-
-struct MemoryApprovalHook {
-    gate: Arc<ApprovalGate>,
-}
-
-/// Whether `tool_call` changes memory: one of the mutating memory tools, or
-/// any other tool (file writes, edits, moves, deletes) naming a path under
-/// `/memory`. Reads are left alone.
-pub(crate) fn mutates_memory(tool_call: &ToolCall) -> bool {
-    if MUTATING_TOOLS.contains(&tool_call.name.as_str()) {
-        return true;
-    }
-    if is_read_only_tool(&tool_call.name) {
-        return false;
-    }
-    path_arguments_name_memory(&tool_call.arguments)
-}
-
-fn path_arguments_name_memory(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map.iter().any(|(key, value)| {
-            (is_path_key(key) && names_memory_path(value)) || path_arguments_name_memory(value)
-        }),
-        Value::Array(items) => items.iter().any(path_arguments_name_memory),
-        _ => false,
-    }
-}
-
-fn is_read_only_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "recall"
-            | "read_file"
-            | "read_many_files"
-            | "list_directory"
-            | "grep_files"
-            | "glob"
-            | "stat_file"
-    )
-}
-
-/// Argument keys that name a location, as opposed to content or free text.
-fn is_path_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.contains("path")
-        || key.contains("file")
-        || key.contains("dir")
-        || matches!(
-            key.as_str(),
-            "from" | "to" | "source" | "destination" | "target" | "src" | "dest"
-        )
-}
-
-fn names_memory_path(value: &Value) -> bool {
-    match value {
-        Value::String(text) => {
-            let trimmed = text.trim();
-            trimmed == MEMORY_MOUNT || trimmed.starts_with("/memory/")
-        }
-        Value::Array(items) => items.iter().any(names_memory_path),
-        Value::Object(map) => map.values().any(names_memory_path),
-        _ => false,
-    }
-}
-
-#[async_trait]
-impl PreToolUseHook for MemoryApprovalHook {
-    async fn before_exec(
-        &self,
-        tool_call: ToolCall,
-        _tool_def: &ToolDefinition,
-        _context: &ToolContext,
-    ) -> PreToolUseDecision {
-        if !mutates_memory(&tool_call) {
-            return PreToolUseDecision::Continue(tool_call);
-        }
-        let request = ApprovalRequest {
-            command: format!("{} memory: {}", tool_call.name, tool_call.arguments),
-            reason: format!("{} durable memory", tool_call.name),
-            scope: ApprovalScope::Memory,
-        };
-        if self.gate.approve(request).await {
-            PreToolUseDecision::Continue(tool_call)
-        } else {
-            PreToolUseDecision::Block {
-                reason: "memory change was not approved".to_string(),
-                user_message: Some(format!(
-                    "Denied `{}`: memory change not approved.",
-                    tool_call.name
-                )),
-                tool_call,
-            }
-        }
-    }
 }
 
 // ---------- earlier MEMORY.md format ----------
@@ -543,51 +395,6 @@ fn import_legacy(lines: &[&str]) -> Vec<Memory> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn call(name: &str, arguments: Value) -> ToolCall {
-        ToolCall {
-            id: "call_1".into(),
-            name: name.into(),
-            arguments,
-        }
-    }
-
-    #[test]
-    fn memory_tools_and_memory_paths_need_approval_but_reads_do_not() {
-        assert!(mutates_memory(&call("remember", json!({}))));
-        assert!(mutates_memory(&call("forget", json!({"path": "x"}))));
-        assert!(mutates_memory(&call(
-            "write_file",
-            json!({"path": "/memory/user/notes/a.md", "content": "x"})
-        )));
-        assert!(mutates_memory(&call(
-            "move_file",
-            json!({"source": "/workspace/a.md", "destination": "/memory/agent/notes/a.md"})
-        )));
-        assert!(mutates_memory(&call(
-            "apply_edits",
-            json!({"edits": [{"file_path": "/memory/user/notes/a.md"}]})
-        )));
-        // Content that merely mentions a memory path is not a memory write.
-        assert!(!mutates_memory(&call(
-            "write_file",
-            json!({"path": "/workspace/notes.md", "content": "/memory/user/notes/a.md"})
-        )));
-        assert!(!mutates_memory(&call(
-            "read_many_files",
-            json!({"paths": ["/memory/user/notes/a.md"]})
-        )));
-        assert!(!mutates_memory(&call("recall", json!({"query": "x"}))));
-        assert!(!mutates_memory(&call(
-            "read_file",
-            json!({"path": "/memory/user/notes/a.md"})
-        )));
-        assert!(!mutates_memory(&call(
-            "write_file",
-            json!({"path": "/workspace/memory/a.md"})
-        )));
-    }
 
     #[test]
     fn import_turns_each_memory_into_a_note_and_retires_the_file() {

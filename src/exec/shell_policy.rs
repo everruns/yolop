@@ -5,17 +5,9 @@ use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 const PROCESS_CONTROL_PROGRAMS: &[&str] = &["kill", "killall", "pkill"];
-const DESTRUCTIVE_PROGRAMS: &[&str] = &[
-    "aider", "claude", "codex", "gemini", "kill", "killall", "pkill", "yolop",
-];
 const EXEC_WRAPPERS: &[&str] = &[
     "command", "env", "exec", "find", "nice", "nohup", "sudo", "time", "xargs",
 ];
-
-/// Process-control and nested agent commands are destructive shell actions.
-pub(crate) fn requires_destructive_approval(script: &str) -> bool {
-    any_command_matches(script, DESTRUCTIVE_PROGRAMS)
-}
 
 /// Refuse shell commands that visibly target the Yolop host process itself.
 ///
@@ -97,20 +89,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_direct_and_wrapped_destructive_commands() {
+    fn finds_direct_and_wrapped_process_control() {
         for command in [
             "kill 1234",
             "cd /tmp && pkill -f worker",
-            "env codex exec --full-auto task",
-            "command claude -p task",
+            "env killall worker",
             "xargs kill < pids",
             "find . -exec kill {} +",
-            "codex exec --full-auto task",
-            "claude -p task",
         ] {
             assert!(
-                requires_destructive_approval(command),
-                "expected destructive: {command}"
+                any_command_matches(command, PROCESS_CONTROL_PROGRAMS),
+                "expected process control: {command}"
             );
         }
     }
@@ -118,13 +107,13 @@ mod tests {
     #[test]
     fn ignores_program_names_used_only_as_data() {
         for command in [
-            "rg codex src",
+            "rg kill src",
             "printf '%s' 'kill 1234'",
-            "cargo test codex",
-            "echo yolop",
+            "cargo test pkill",
+            "echo killall",
         ] {
             assert!(
-                !requires_destructive_approval(command),
+                !any_command_matches(command, PROCESS_CONTROL_PROGRAMS),
                 "expected ordinary command: {command}"
             );
         }

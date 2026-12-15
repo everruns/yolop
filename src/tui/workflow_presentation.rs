@@ -83,18 +83,6 @@ pub(super) fn usage_detail(state: &PresentationState) -> String {
     )
 }
 
-pub(super) fn approval_detail(request: &crate::hard_approval::ApprovalRequest) -> String {
-    use crate::hard_approval::ApprovalScope;
-    let (scope, consequence) = match request.scope {
-        ApprovalScope::Memory => ("Durable memory", "Changes memory retained across sessions."),
-    };
-    format!(
-        "Action\n{}\n\nReason\n{}\n\nPermission scope: {scope}\n{consequence}\n\nAllow once: this request only.\nAllow for session: ALL later requests in this permission scope, until this session process exits.\nDeny: this request will not proceed.",
-        file_display(&request.command),
-        file_display(&request.reason)
-    )
-}
-
 pub(super) fn recovery_detail(error: &str) -> String {
     format!(
         "{}\n\nContinue asks the agent to inspect current state and completed work before retrying. It does not blindly replay the failed command.\nYour composer draft is preserved.\nNo automatic retry is scheduled by this view.",

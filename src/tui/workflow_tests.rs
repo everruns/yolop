@@ -835,78 +835,6 @@ async fn help_uses_the_actual_keymap_and_describes_steering_and_scrolling() {
 }
 
 #[tokio::test]
-async fn workflow_approval_shows_scope_and_never_treats_modified_keys_or_paste_as_consent() {
-    let mut test = app_with_llmsim().await;
-    test.app.set_input_text("unsent draft".into());
-    let (gate, receiver) = crate::hard_approval::ApprovalGate::channel();
-    test.app.hard_approval_rx = receiver;
-    let answer = tokio::spawn(async move {
-        gate.ask(crate::hard_approval::ApprovalRequest {
-            command: "git push origin codex/example".into(),
-            reason: "Publish this branch".into(),
-            scope: crate::hard_approval::ApprovalScope::Memory,
-        })
-        .await
-    });
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-        test.app.poll_hard_approval();
-        if test.app.pending_hard_approval.is_some() {
-            break;
-        }
-    }
-    let request = test
-        .app
-        .pending_hard_approval
-        .as_ref()
-        .and_then(|pending| pending.request.as_ref())
-        .unwrap();
-    let detail = workflow_presentation::approval_detail(request);
-    assert!(detail.contains("git push origin codex/example"));
-    assert!(detail.contains("ALL later requests"));
-    assert!(detail.contains("Durable memory"));
-    let area = Rect::new(0, 0, 80, 8);
-    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
-    terminal.draw(|frame| draw(frame, &mut test.app)).unwrap();
-    let transcript_offset = test.app.scroll.offset();
-    assert!(
-        test.app
-            .handle_workflow_mouse(mouse(MouseEventKind::ScrollDown, 1, 1), area)
-            .await
-    );
-    assert!(test.app.approval_scroll.offset() > 0);
-    assert!(
-        test.app
-            .handle_workflow_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1), area)
-            .await
-    );
-    assert!(!answer.is_finished());
-    test.app
-        .handle_workflow_mouse(mouse(MouseEventKind::ScrollUp, 1, 1), area)
-        .await;
-    assert_eq!(test.app.approval_scroll.offset(), 0);
-    test.app.handle_key(key(KeyCode::PageDown)).await;
-    assert!(test.app.approval_scroll.offset() > 0);
-    test.app.handle_key(key(KeyCode::PageUp)).await;
-    assert_eq!(test.app.approval_scroll.offset(), 0);
-    assert_eq!(test.app.scroll.offset(), transcript_offset);
-    test.app.handle_paste("a".into()).await;
-    test.app
-        .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
-        .await;
-    test.app
-        .handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))
-        .await;
-    assert!(!answer.is_finished());
-    assert_eq!(test.app.input_text(), "unsent draft");
-    test.app.handle_key(key(KeyCode::Char('y'))).await;
-    assert_eq!(
-        answer.await.unwrap(),
-        Some(crate::hard_approval::ApprovalDecision::ApproveOnce)
-    );
-}
-
-#[tokio::test]
 async fn workflow_draft_round_trip_preserves_payloads_and_empty_drafts_clear_saved_state() {
     let mut test = app_with_llmsim().await;
     test.app.set_input_text("draft ".into());
@@ -1245,55 +1173,17 @@ async fn task_inspector_reads_real_private_logs_searches_output_and_preserves_st
 }
 
 #[tokio::test]
-async fn permissions_view_revokes_a_real_session_grant_for_future_requests() {
-    use crate::hard_approval::{ApprovalRequest, ApprovalScope};
+async fn permissions_view_explains_soft_approval_and_offers_no_grants() {
     let mut test = app_with_llmsim().await;
-    let gate = test.app.session.handles().hard_approval_gate.clone();
-    let request = tokio::spawn(async move {
-        gate.approve(ApprovalRequest {
-            command: "example".into(),
-            reason: "Review scope".into(),
-            scope: ApprovalScope::Memory,
-        })
-        .await
-    });
-    for _ in 0..100 {
-        test.app.poll_hard_approval();
-        if test.app.pending_hard_approval.is_some() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(test.app.pending_hard_approval.is_some());
-    test.app.handle_key(key(KeyCode::Char('a'))).await;
-    assert!(request.await.unwrap());
     test.app.dispatch_command_for_test("permissions").await;
+    let rows = test.app.workflow_presentation().unwrap().rows;
     assert!(
-        test.app
-            .workflow_presentation()
-            .unwrap()
-            .rows
-            .iter()
-            .any(|row| row.contains("Session grant"))
-    );
-    test.app.handle_key(key(KeyCode::Down)).await;
-    test.app.handle_key(key(KeyCode::Delete)).await;
-    assert!(
-        test.app
-            .session
-            .handles()
-            .hard_approval_gate
-            .granted_scopes()
-            .is_empty()
+        rows.iter().any(|row| row.contains("Soft approval")),
+        "{rows:?}"
     );
     assert!(
-        !test
-            .app
-            .workflow_presentation()
-            .unwrap()
-            .rows
-            .iter()
-            .any(|row| row.contains("Session grant"))
+        !rows.iter().any(|row| row.contains("Session grant")),
+        "{rows:?}"
     );
 }
 
@@ -1591,38 +1481,6 @@ async fn setup_exit_chord_is_visible_and_preserves_the_underlying_draft() {
     assert!(text.contains("Ctrl+C again exits"), "{text}");
     app.handle_key(interrupt).await;
     assert!(app.should_quit);
-}
-
-#[tokio::test]
-async fn attention_after_clearing_the_transcript_keeps_new_approval_requests() {
-    let mut test = app_with_llmsim().await;
-    let (gate, receiver) = crate::hard_approval::ApprovalGate::channel();
-    test.app.hard_approval_rx = receiver;
-    for _ in 0..2 {
-        test.app.lines.clear();
-        let gate = gate.clone();
-        let answer = tokio::spawn(async move {
-            gate.ask(crate::hard_approval::ApprovalRequest {
-                command: "git push".into(),
-                reason: "Publish the branch".into(),
-                scope: crate::hard_approval::ApprovalScope::Memory,
-            })
-            .await
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !test.app.poll_hard_approval() {
-            assert!(Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            test.app.attention.items.len(),
-            1,
-            "a new request must survive transcript clearing"
-        );
-        test.app.handle_key(key(KeyCode::Esc)).await;
-        answer.await.unwrap();
-        assert!(test.app.attention.items.is_empty());
-    }
 }
 
 #[tokio::test]

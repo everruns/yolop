@@ -304,7 +304,6 @@ impl App {
     }
 
     fn refresh_permissions(&mut self) {
-        let handles = self.session.handles();
         let state = self.presentation_state();
         self.workflow.rows = vec![note(
             "Effective execution boundary",
@@ -314,15 +313,10 @@ impl App {
                 self.worktree.active_root().display(),
             ),
         )];
-        for scope in handles.hard_approval_gate.granted_scopes() {
-            self.workflow.rows.push(Row { label: format!("Session grant: {}", scope.as_str()), detail: format!("All requests in {} have been permitted for this process session. Delete revokes this grant for future requests. Already running operations continue. Source: your earlier Allow for session decision.", scope.as_str()), action: Action::Revoke(scope) });
-        }
-        if self.workflow.rows.len() == 1 {
-            self.workflow.rows.push(note(
-                "No session grants",
-                "Future consequential requests follow the active approval policy.",
-            ));
-        }
+        self.workflow.rows.push(note(
+            "Soft approval",
+            "No action is blocked by a prompt. The approval level tells the agent when to pause and ask you in the conversation; your answers are recorded for the session.",
+        ));
     }
 
     pub(super) fn inspect_task(&mut self, owner: SessionId, id: String) {

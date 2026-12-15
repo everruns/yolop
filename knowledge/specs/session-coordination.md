@@ -134,27 +134,6 @@ are owner-only from first publication, including a child's initial inbox before
 its workspace metadata exists. Publishers sync records before acknowledging
 durable transport writes; on Unix they also sync directory entries.
 
-## Hard approvals from headless threads
-
-A headless thread has no prompt surface, so its hard approval requests (durable
-memory changes) are put to its coordinator. The thread's gate files the request under the
-coordinator's `approvals/` folder and waits; the coordinator's host, on each supervision pass, asks the person
-through its own approval prompt, labelled with the thread, and writes the
-answer back. The thread's gate applies the answer, so approving "for this
-session" approves the thread's session, never the coordinator's. A coordinator
-with no prompt surface (ACP, `--print`) denies, as it does for its own
-commands. Only requests from a live host are asked. With no coordinator
-running, a request waits up to thirty minutes, then is denied; a person opening
-the thread denies it at once, so the hand-over is not stuck behind it.
-
-Approval requests preserve the complete command, reason and scope. The shared
-hard-approval contract rejects command or reason text above 32 KiB before
-prompting or persisting it. Authorization text is never truncated. Relay
-records carry a digest of the complete request, and the originating host
-accepts decisions only for that same digest. Old records
-without this integrity evidence are denied, including previously recorded
-approvals. An old host cannot obtain an approval through a new coordinator.
-
 ## Opening a thread
 
 Only one process may write a session log. A person opening a session held by a
@@ -191,9 +170,8 @@ supervising coordinator.
 
 - Coordination never widens authority: a thread has the coordinator's profile,
   and approval mode.
-- A headless thread's hard approval requests are asked by its coordinator's host
-  and denied where that host cannot ask; other headless hosts deny them, as in
-  `--print`.
+- There are no hard approvals to relay: approval is soft only (see
+  [approval](./approval.md)), so a headless thread asks in its conversation.
 - Message text is bounded (32 KiB) before storage or prompt construction.
 - Everything is local to one user-owned directory; there is no network
   listener.
@@ -217,8 +195,5 @@ exception, the coordinator not waking itself, yield-on-open, the
 `sessions live` and `sessions send` CLI, stopping a dead host's command groups
 (and never a live host's or a reused pid's), background work that outlived its
 command (and never members outside the leader's session), a thread's
-hard approval asked and answered by its coordinator (denied without a prompt
-surface, on opening the thread, and never asked for a dead host), legacy
-approval records failing closed, a thread's
 own worktree, the `THREADS` board and opening a thread from it, and a decision
 answered through an ACP form end to end.

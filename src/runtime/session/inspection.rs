@@ -368,7 +368,7 @@ fn check_entries(
     }
     checks.into_iter().rev().take(100).map(|(index, event, completed, call)| {
         let result = crate::tui::transcript::result_value(completed).unwrap_or_default();
-        let exit = result["exit_code"].as_i64();
+        let exit = crate::tui::transcript::command_exit_code(completed, Some(&result));
         let succeeded = completed.success && exit == Some(0)
             && ["timed_out", "cancelled", "output_limited"].iter().all(|flag| result[*flag].as_bool() != Some(true))
             && result["success"].as_bool() != Some(false);

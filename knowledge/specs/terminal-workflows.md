@@ -18,7 +18,7 @@ previews, and choices. Toolkit behavior stays upstream.
 `run_command`. Read-only workflow views can open during a turn without adding
 a separate queue mode. Runtime mutations remain unavailable from the palette
 until the foreground turn settles. One ownership table routes both keys and
-pastes. Setup, questions, and hard approval take priority over workflow views.
+pastes. Setup and questions take priority over workflow views.
 
 Changes dock at wide widths and become a focused sheet at narrow widths. Ctrl+X P
 returns to the intact composer. A passive narrow panel is hidden, never a
@@ -73,9 +73,8 @@ Retry/check times appear only when reported by the engine; the activity rail
 retains scheduled-work cancellation. Recovery continuation instructs the agent
 to inspect state before retrying, never automatically replays a command.
 
-Hard approval names the action, reason, and one-request versus whole-scope
-session grant. Only unmodified approval keys or Shift variants authorize.
-Pasted text never does. Context occupancy, process token usage, cost, and
+There is no hard approval prompt: approval is soft only
+([approval](approval.md)). Context occupancy, process token usage, cost, and
 subscription allowance are distinct. Unknown values are labelled unknown.
 Compaction changes the model projection while retaining authoritative history.
 
@@ -122,8 +121,8 @@ Focus reporting is suspended for terminal teardown and external editor handoff.
 Session pin, rename and archive state lives in private atomic `ui.json` files,
 not canonical history. Invalid labels do not hide other sessions. Live activity
 uses the existing exclusive lease. Archive filters and project grouping are view
-state. The permissions inspector reads the active provider and actual process
-session grants; revocation applies to future requests only.
+state. The permissions inspector shows the approval level and explains that approval
+is soft only; there are no session grants to revoke.
 
 Dialog input ownership follows visible modal priority. Optional chrome yields to
 body content at short sizes. Questions keep answer controls separate from the

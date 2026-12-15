@@ -8,15 +8,17 @@ description: Defines when Yolop requests confirmation before consequential actio
 
 Status: v2 implemented.
 
-Yolop also has a hard approval gate for durable memory changes, which fails
-closed in non-interactive hosts. Shell commands have no hard gate or
-containment (see [shell execution](./sandboxing.md)). This specification
-covers the soft-approval layer.
+Soft approval is Yolop's only approval layer, in the TUI and in ACP alike.
+Nothing blocks a tool call behind a prompt: no tool-permission gate, no
+memory gate, no session grants, and ACP never sends
+`session/request_permission` for a tool. Shell commands are not contained
+either (see [shell execution](./sandboxing.md)).
 
-ACP also composes this guidance with the upstream `everruns-core` interactive
-tool-approval capability. Yolop supplies the central `approval_mode` live on
-each call, while upstream owns tool-risk classification, permission decisions,
-and remembered allow/reject answers.
+Decision (owner, 2026-12-15): Yolop is "anti-approve". Hard gates interrupt
+safe work and train reflexive yes; consent belongs in the conversation, with a
+`record_approval` entry for each grant. Earlier gates (memory writes, the ACP
+tool gate built on upstream `tool_approval`, the shell escalation prompt) are
+removed, and sessions that retained their capability ids resume without them.
 
 ## Why
 
@@ -164,12 +166,12 @@ surfaces rather than capability behavior.
 ## Non-goals
 
 - **Not a hard sandbox.** Soft approval cannot *prevent* a tool call; it asks
-  the model to. Deterministic hooks, the destructive-command
-  classifier and the process-control guard can stop known operations; nothing
-  contains arbitrary shell execution (see [shell execution](./sandboxing.md)).
-  These controls compose with soft approval; they do not replace it.
-- **No bespoke approval UI.** Consent is spoken in chat; there is deliberately
-  no modal or button.
+  the model to. User hooks and the process-control guard (which refuses a
+  command that visibly signals the Yolop process) can stop known operations;
+  nothing contains arbitrary shell execution (see
+  [shell execution](./sandboxing.md)).
+- **No hard gates and no approval UI.** Consent is spoken in chat; there is
+  deliberately no modal, button, or editor permission request.
 
 ## Git history changes
 

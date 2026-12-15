@@ -544,6 +544,14 @@ pub(crate) fn result_value(data: &ToolCompletedData) -> Option<Value> {
     None
 }
 
+/// Exit code of a shell call. Reads the engine's `command_outcome` and falls
+/// back to the result payload only for events recorded before it existed.
+pub(crate) fn command_exit_code(data: &ToolCompletedData, result: Option<&Value>) -> Option<i64> {
+    data.command_outcome
+        .map(|outcome| i64::from(outcome.exit_code))
+        .or_else(|| result?.get("exit_code")?.as_i64())
+}
+
 pub(crate) fn extract_field(data: &ToolCompletedData, field: &str) -> Option<String> {
     let v = result_value(data)?;
     v.get(field).and_then(|s| s.as_str()).map(str::to_string)
@@ -833,9 +841,7 @@ pub fn summarize_tool_result(data: &ToolCompletedData) -> String {
             format!("{path} ({size} bytes)")
         }
         "bash" => {
-            let code = v
-                .get("exit_code")
-                .and_then(Value::as_i64)
+            let code = command_exit_code(data, Some(&v))
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "?".into());
             // The line reads "{label}  {summary}", and the shell narration is
@@ -1173,6 +1179,34 @@ mod tests {
         assert!(lines.iter().any(|line| {
             line.author == Author::Stderr && line.text.contains("Operation not permitted")
         }));
+    }
+
+    #[test]
+    fn bash_summary_reads_the_engine_command_outcome_first() {
+        let mut data = ToolCompletedData::success(
+            "call-1".into(),
+            "bash".into(),
+            vec![ContentPart::text(
+                json!({"command": "make", "exit_code": 0}).to_string(),
+            )],
+            None,
+        );
+        data.command_outcome = Some(everruns_contracts::runtime::events::CommandOutcome {
+            exit_code: 3,
+            success: false,
+        });
+        assert_eq!(
+            command_exit_code(&data, result_value(&data).as_ref()),
+            Some(3)
+        );
+        assert!(summarize_tool_result(&data).contains("exit=3"));
+
+        // Events recorded before the engine reported outcomes still read the payload.
+        data.command_outcome = None;
+        assert_eq!(
+            command_exit_code(&data, result_value(&data).as_ref()),
+            Some(0)
+        );
     }
 
     #[test]

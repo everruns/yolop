@@ -38,9 +38,8 @@ are a separate concern: they run work that cannot or should not run locally.
   ([yolop](yolop.md)). It no longer distinguishes read-only from mutating
   routes, since there is no sandbox for a mutation to cross.
 
-The hard approval gate (`hard_approval.rs`) remains for durable memory
-changes, including the coordinator relay for headless threads
-([session coordination](session-coordination.md)).
+No hard approval gate remains either: approval is soft only
+([approval](approval.md)).
 
 ## Why the sandbox was removed
 

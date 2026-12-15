@@ -50,7 +50,6 @@ v1; [Protocol v2](#protocol-v2) lists what differs.
 | `session/prompt` | client → agent | Runs one turn, or executes a recognised `/command`; streams `session/update`s, and resolves a `stopReason`. |
 | `session/cancel` | client → agent | Notification. Abandons the in-flight turn for that session and resolves the prompt with `stopReason: "cancelled"`. |
 | `session/set_mode` | client → agent | Sets the approval level (session mode). See below. |
-| `session/request_permission` | agent → client | Issued before a tool the current level gates; the turn suspends on the answer. See Permissions. |
 | `session/update` | agent → client | Notification. Streams the turn (see below), including `current_mode_update` when the level changes out of band. |
 
 `loadSession` is advertised as `true`. `session/load` uses the same canonical-history
@@ -108,7 +107,8 @@ reauthentication.
 ### Local setup page (opt-in, off by default)
 
 Stable ACP has no secure input surface: the client owns every field, and the
-only agent-initiated ask is `session/request_permission`, a fixed option list.
+only agent-initiated ask is a permission request, a fixed option list that
+Yolop does not use.
 Providers that need an API key, a base URL, or a custom model spec therefore
 have no in-conversation path. What ACP does have is agent-handled
 authentication, where `authenticate` hands control to the agent for an
@@ -208,10 +208,9 @@ vocabulary across every front end instead of an ACP-only taxonomy.
   to prefer them over `modes`, and v2 removed modes, so this is the one surface
   that works for both.
 
-The level drives both the soft-approval prompt block
-(`src/capabilities/approval.rs`) and the hard permission gate (see Permissions
-below): it selects which tools require an interactive
-`session/request_permission`.
+The level drives only the soft-approval prompt block
+(`src/capabilities/approval.rs`). There is no permission gate (see Permissions
+below).
 
 ### Streaming a turn
 
@@ -308,28 +307,14 @@ The runtime does not expose token-limit or refusal outcomes distinctly, so
 
 ### Permissions
 
-The session mode (approval level) drives a hard gate. Before a tool runs, the
-upstream `everruns-core` tool-approval capability checks whether the current
-level requires approval for that tool, classified by the runtime's own
-`ToolHints`. Yolop's thin adapter supplies the live central setting on every
-call so `session/set_mode`, `/setup approval`, and `set_approval_mode` take
-effect without rebuilding the session:
-
-- `off`, never asks; tools run autonomously (unchanged behaviour).
-- `normal`, asks before `destructive` or `open_world` (outward-facing) tools.
-- `protective`, asks before any tool that is not `readonly`.
-
-When approval is required, yolop issues `session/request_permission` with four
-options (allow once / always, reject once / always) and the turn genuinely
-suspends until the client answers, this is safe because the turn already runs
-in its own task, off the SDK event loop. "Always" answers are remembered per
-tool for the session; a rejection blocks the tool with an error the model sees.
-
-The gate only runs when the host can service an interactive prompt: the ACP
-server wires a client-backed approver, while the TUI and `--print` keep the
-soft-approval guidance alone. If the client cannot answer (no permission UI, or
-the connection is closing), the gate returns `Unavailable` and fails closed.
-Unknown permission choices also reject the operation.
+Yolop never sends `session/request_permission`. Approval is soft only, as in
+the TUI: the level shapes the `<soft_approval>` prompt block, the agent asks
+in conversation when it should, and grants are recorded with
+`record_approval` (see [approval](./approval.md)). Decision (owner,
+2026-12-15): Yolop is "anti-approve", so the earlier hard gate built on the
+upstream `tool_approval` capability is removed. A non-blocking pre-tool
+observer remains so v2 can snapshot the files an edit touches and report a
+diff.
 
 ## Protocol v2
 
@@ -355,7 +340,7 @@ mapping requests onto the shared helpers and a `Link` translating each v1
 
 Session state is reported with `state_update`: `running` when foreground work
 starts (a client prompt or a background wake turn), `requires_action` while a
-permission request or form elicitation waits on the person, and `idle` with the
+form elicitation waits on the person, and `idle` with the
 stop reason and the foreground work's token `usage` before the next held prompt
 is inserted. Failed work ends with `stopReason: error` and a JSON-RPC error object. Background wake turns therefore show up in the client as work the
 agent started on its own, which v1 could not express.
@@ -376,9 +361,6 @@ Update translation:
 - Commands and their input gain `type` discriminators; config options use
   `configId`.
 - `current_mode_update` has no v2 form; the `mode` option carries the level.
-- `session/request_permission` gets a `title`. A shell command's subject is
-  `command` (the command, the workspace as `cwd`, and its `toolCallId`, which
-  an upsert announces first); any other gated tool's subject is the tool call.
 - A guardrail replacement of the agent's text revises the message with a
   whole `agent_message` under the same id. In a `replayFrom: start` replay,
   each chunked message opens with an empty whole-message update.
@@ -551,6 +533,5 @@ not match a listed option is reported as declined, never guessed at. Decline
 and cancel map to the matching `ask_user` statuses. Without form support the
 batch declines as before, and the agent can ask in ordinary conversation.
 Coordination decisions reach an ACP person this way, since a coordinator asks
-with `ask_user`. `session/request_permission` remains an action-consent
-mechanism, not a substitute for preference or credential questions. Secret
+with `ask_user`. Secret
 questions decline the whole batch without collecting input.

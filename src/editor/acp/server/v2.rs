@@ -274,7 +274,11 @@ impl Link {
         });
         if let Some(streamed) = terminal {
             let result = tool_result_value(data);
-            let (captured, exit_code) = activity::shell_result(result.as_ref());
+            let (captured, payload_exit) = activity::shell_result(result.as_ref());
+            let exit_code = data
+                .command_outcome
+                .map(|outcome| i64::from(outcome.exit_code))
+                .or(payload_exit);
             let output = if streamed.is_empty() {
                 captured
             } else {
@@ -556,27 +560,6 @@ impl Link {
             _ => self.requires_action(session_id),
         };
         self.send(session_id, update);
-    }
-
-    pub(super) async fn request_permission(
-        &self,
-        request: v1s::RequestPermissionRequest,
-    ) -> Result<Option<String>, agent_client_protocol::Error> {
-        let session_id = request.session_id.to_string();
-        let cwd = self.root(&session_id);
-        let (upsert, request) = permission_request(request, cwd.as_deref())?;
-        if let Some(upsert) = upsert {
-            self.close_messages(&session_id);
-            self.send_json(&session_id, upsert);
-        }
-        let _waiting = UserWait::new(self, &session_id);
-        let response = self.cx.send_request(request).block_task().await;
-        Ok(match response?.outcome {
-            s::RequestPermissionOutcome::Selected(selected) => Some(selected.option_id.to_string()),
-            s::RequestPermissionOutcome::Cancelled(_) => None,
-            // Never read an unknown outcome as approval.
-            _ => Some(String::new()),
-        })
     }
 
     fn set_waiting(&self, session_id: &str, waiting: bool) {
@@ -924,59 +907,6 @@ fn available_commands(commands: Vec<v1s::AvailableCommand>) -> Vec<s::AvailableC
                 .ok()
         })
         .collect()
-}
-
-/// v1 `session/request_permission` → v2. A shell command becomes a
-/// `command` subject (what will run, and where); any other gated tool call
-/// becomes a `tool_call` subject. The tool's name is the required `title`.
-///
-/// Returns the request and, for a command, the tool call upsert to send
-/// first, so the subject's `toolCallId` names a call the client knows.
-fn permission_request(
-    request: v1s::RequestPermissionRequest,
-    cwd: Option<&Path>,
-) -> Result<(Option<Value>, s::RequestPermissionRequest), agent_client_protocol::Error> {
-    let title = request
-        .tool_call
-        .fields
-        .title
-        .clone()
-        .unwrap_or_else(|| "Run tool".to_string());
-    let mut tool_call =
-        serde_json::to_value(&request.tool_call).map_err(|e| internal_error(e.to_string()))?;
-    let options =
-        serde_json::to_value(&request.options).map_err(|e| internal_error(e.to_string()))?;
-    let command = (request.tool_call.fields.kind == Some(v1s::ToolKind::Execute))
-        .then(|| {
-            request
-                .tool_call
-                .fields
-                .raw_input
-                .as_ref()?
-                .get("command")?
-                .as_str()
-                .map(str::to_string)
-        })
-        .flatten();
-    let (upsert, subject) = match (command, cwd.filter(|cwd| cwd.is_absolute())) {
-        (Some(command), Some(cwd)) => {
-            let id = request.tool_call.tool_call_id.to_string();
-            tool_call["sessionUpdate"] = json!("tool_call_update");
-            (
-                Some(tool_call),
-                json!({ "type": "command", "command": command, "cwd": cwd, "toolCallId": id }),
-            )
-        }
-        _ => (None, json!({ "type": "tool_call", "toolCall": tool_call })),
-    };
-    let request = serde_json::from_value(json!({
-        "sessionId": request.session_id.to_string(),
-        "title": format!("Allow {title}?"),
-        "subject": subject,
-        "options": options,
-    }))
-    .map_err(|e| internal_error(e.to_string()))?;
-    Ok((upsert, request))
 }
 
 /// v2 prompt content → the v1 blocks the core reads. Same wire shape.
@@ -2033,63 +1963,6 @@ mod tests {
             client_system_prompt(&replace).unwrap(),
             ClientSystemPrompt::Override(text) if text == "only"
         ));
-    }
-
-    #[test]
-    fn shell_permission_requests_name_the_command_as_their_subject() {
-        let (upsert, request) = permission_request(
-            v1s::RequestPermissionRequest::new(
-                "session",
-                v1s::ToolCallUpdate::new(
-                    "call_1",
-                    v1s::ToolCallUpdateFields::new()
-                        .title("bash".to_string())
-                        .kind(v1s::ToolKind::Execute)
-                        .raw_input(json!({ "command": "cargo test" })),
-                ),
-                vec![v1s::PermissionOption::new(
-                    "allow_once",
-                    "Allow",
-                    v1s::PermissionOptionKind::AllowOnce,
-                )],
-            ),
-            Some(Path::new("/work")),
-        )
-        .unwrap();
-        let value = serde_json::to_value(request).unwrap();
-        assert_eq!(value["subject"]["type"], "command");
-        assert_eq!(value["subject"]["command"], "cargo test");
-        assert_eq!(value["subject"]["cwd"], "/work");
-        assert_eq!(value["subject"]["toolCallId"], "call_1");
-        let upsert = upsert.expect("the tool call is announced first");
-        assert_eq!(upsert["sessionUpdate"], "tool_call_update");
-        let _: s::SessionUpdate = serde_json::from_value(upsert).unwrap();
-    }
-
-    #[test]
-    fn permission_requests_name_the_tool_call_as_their_subject() {
-        let (upsert, request) = permission_request(
-            v1s::RequestPermissionRequest::new(
-                "session",
-                v1s::ToolCallUpdate::new(
-                    "call_1",
-                    v1s::ToolCallUpdateFields::new().title("bash".to_string()),
-                ),
-                vec![v1s::PermissionOption::new(
-                    "allow_once",
-                    "Allow",
-                    v1s::PermissionOptionKind::AllowOnce,
-                )],
-            ),
-            Some(Path::new("/work")),
-        )
-        .unwrap();
-        assert!(upsert.is_none());
-        let value = serde_json::to_value(request).unwrap();
-        assert_eq!(value["title"], "Allow bash?");
-        assert_eq!(value["subject"]["type"], "tool_call");
-        assert_eq!(value["subject"]["toolCall"]["toolCallId"], "call_1");
-        assert_eq!(value["options"][0]["optionId"], "allow_once");
     }
 
     #[test]

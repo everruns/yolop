@@ -127,13 +127,13 @@ falls through to whichever surface owns input.
 
 Routing is the same split one layer down. tuika owns *how* an event reaches a
 surface, and yolop owns *who* the surfaces are: one ordered table names them
-(reverse search, hard approval, background panel, extension ask, a running
-turn's Esc claim, setup, composer) and every event kind is delivered against it.
+(extension ask, setup, reverse search, workflow, background panel, a running
+turn's Esc claim, composer) and every event kind is delivered against it.
 Two properties are load-bearing and neither is tuika's to enforce:
 
 - **Ownership is derived once, not per event kind.** A key and a paste consult
-  the same table. When they did not, only the key chain knew about the hard
-  approval prompt, so pasted text landed in the composer behind an open dialog.
+  the same table. When they did not, only the key chain knew about a modal
+  prompt, so pasted text landed in the composer behind an open dialog.
   A new surface is added in one place or it is wrong everywhere.
 - **Reverse search outranks the global chords.** It owns the keyboard outright,
   Ctrl+C included, which cancels the search rather than arming exit. `Pre` is
