@@ -68,18 +68,6 @@ pub struct ConfigField {
 pub fn schema() -> &'static [ConfigField] {
     const FIELDS: &[ConfigField] = &[
         ConfigField {
-            key: "approval_policy",
-            aliases: &["sandbox_approval"],
-            title: "Shell approval policy",
-            description: "When shell execution pauses for a hard approval: `untrusted`, \
-                          `on-failure`, `on-request`, or `never`. Independent from the \
-                          sandbox mode and soft approval.",
-            kind: ValueKind::Text,
-            default: Some("on-request"),
-            examples: &["untrusted", "on-failure", "on-request", "never"],
-            provider_scoped: false,
-        },
-        ConfigField {
             key: "default_provider",
             aliases: &["provider"],
             title: "Default provider",
@@ -256,16 +244,6 @@ pub fn schema() -> &'static [ConfigField] {
             provider_scoped: false,
         },
         ConfigField {
-            key: "sandbox_mode",
-            aliases: &["sandbox", "containment"],
-            title: "Shell sandbox",
-            description: "Containment for every shell command: `read-only`, `workspace-write`, or `danger-full-access`. Full access is dangerous; use it only when Yolop already runs inside an isolated VM or container.",
-            kind: ValueKind::Text,
-            default: Some("danger-full-access"),
-            examples: &["read-only", "workspace-write", "danger-full-access"],
-            provider_scoped: false,
-        },
-        ConfigField {
             key: "theme",
             aliases: &[],
             title: "TUI color theme",
@@ -368,7 +346,6 @@ pub enum KeyTarget {
     DefaultProvider,
     Attribution,
     ApprovalMode,
-    ApprovalPolicy,
     ProactiveWake,
     ContinuationMaxTurns,
     ContinuationMaxTokens,
@@ -376,7 +353,6 @@ pub enum KeyTarget {
     /// Loopback provider setup page for ACP clients.
     AcpSetupPage,
     Worktrees,
-    Sandbox,
     /// Interactive TUI color theme.
     Theme,
     /// OAuth client ID for new ChatGPT (codex provider) sign-ins.
@@ -408,14 +384,12 @@ impl KeyTarget {
             KeyTarget::DefaultProvider => "default_provider",
             KeyTarget::Attribution => "attribution",
             KeyTarget::ApprovalMode => "approval_mode",
-            KeyTarget::ApprovalPolicy => "approval_policy",
             KeyTarget::ProactiveWake => "proactive_wake",
             KeyTarget::ContinuationMaxTurns => "continuation_max_turns",
             KeyTarget::ContinuationMaxTokens => "continuation_max_tokens",
             KeyTarget::ContinuationMaxSeconds => "continuation_max_seconds",
             KeyTarget::AcpSetupPage => "acp_setup_page",
             KeyTarget::Worktrees => "worktrees",
-            KeyTarget::Sandbox => "sandbox_mode",
             KeyTarget::Theme => "theme",
             KeyTarget::ChatgptClientId => "chatgpt_client_id",
             KeyTarget::ChatgptSignIn => "chatgpt_sign_in",
@@ -471,14 +445,12 @@ pub fn parse_key(input: &str) -> Result<KeyTarget, String> {
         "default_provider" | "provider" => scalar(KeyTarget::DefaultProvider),
         "attribution" => scalar(KeyTarget::Attribution),
         "approval_mode" | "approval" => scalar(KeyTarget::ApprovalMode),
-        "approval_policy" | "sandbox_approval" => scalar(KeyTarget::ApprovalPolicy),
         "proactive_wake" | "background_wake" | "wake" => scalar(KeyTarget::ProactiveWake),
         "continuation_max_turns" => scalar(KeyTarget::ContinuationMaxTurns),
         "continuation_max_tokens" => scalar(KeyTarget::ContinuationMaxTokens),
         "continuation_max_seconds" => scalar(KeyTarget::ContinuationMaxSeconds),
         "acp_setup_page" | "setup_page" => scalar(KeyTarget::AcpSetupPage),
         "worktrees" | "worktree" => scalar(KeyTarget::Worktrees),
-        "sandbox_mode" | "sandbox" | "containment" => scalar(KeyTarget::Sandbox),
         "theme" => scalar(KeyTarget::Theme),
         "chatgpt_client_id" | "chatgpt-client-id" | "codex_client_id" => {
             scalar(KeyTarget::ChatgptClientId)

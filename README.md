@@ -69,12 +69,6 @@ systems to link against their installed libc.
 The 0.23.2 Linux download accidentally requires glibc 2.43; source installs of
 that version are unaffected.
 
-On macOS, sandboxed attached administration requires the Yolop executable to
-be outside the shell's writable directories. A source build inside the active
-workspace therefore cannot run shell commands in `workspace-write` mode.
-Install or build it in a protected location, or use `read-only` when appropriate.
-See [sandbox setup requirements](docs/features/sandboxing/sandboxing.md#macos-executable-location).
-
 ## Quickstart
 
 ```bash
@@ -193,15 +187,13 @@ Sessions run on the Everruns Engine with a local SQLite authority. Sessions save
 
 ## Trust and guardrails
 
-The paradigm here is relaxed security, stated plainly: yolop trusts the agent with your machine so work flows without pop-ups. Shell commands run with full host access unless you opt into containment. What stands between that trust and regret is approvals: anything destructive, irreversible, or outward facing pauses for a yes.
+The paradigm here is relaxed security, stated plainly: yolop trusts the agent with your machine so work flows without pop-ups. Shell commands run with your account's full host access; Yolop does not contain them, so run it in a container or VM when you want isolation. What stands between that trust and regret is approvals: anything destructive, irreversible, or outward facing pauses for a yes.
 
 | Control | What it does |
 | ------- | ------------ |
-| Sandbox modes | `read-only`, `workspace-write`, or `danger-full-access` (the default). Sandboxed commands run under Seatbelt on macOS or Landlock plus seccomp on Linux. |
-| Approval policies | `untrusted`, `on-failure`, `on-request` (the default), or `never`, set independently of the sandbox mode. |
-| Soft approval | A spoken-consent layer on top, not a hard gate: `protective` pauses before any state change, `normal` only before destructive or outward facing steps, `off` runs fully autonomous. You approve in plain language. |
+| Soft approval | A spoken-consent layer, not a hard gate: `protective` pauses before any state change, `normal` only before destructive or outward facing steps, `off` runs fully autonomous. You approve in plain language. |
 
-Set the level with `/setup approval <protective|normal|off>`, or just tell yolop to be more or less careful. Details: [docs/features/sandboxing/sandboxing.md](docs/features/sandboxing/sandboxing.md) and [docs/features/approvals.md](docs/features/approvals.md).
+Set the level with `/setup approval <protective|normal|off>`, or just tell yolop to be more or less careful. Details: [docs/features/sandboxing/sandboxing.md](docs/features/sandboxing/sandboxing.md) (shell isolation) and [docs/features/approvals.md](docs/features/approvals.md).
 
 Transparent authorship: commits yolop creates keep your git identity with a `Co-Authored-By: yolop` trailer, and PRs made through `gh` get a `Produced by yolop` footer. Disable with `/setup attribution off`.
 
@@ -384,7 +376,6 @@ Run `yolop --help` for the full list. These are the flags you will reach for dai
 | `--inline` | Single-screen inline TUI instead of the alternate screen. |
 | `--no-compact-work` | Retain ordinary transcript rows instead of compact work summaries. |
 | `--acp` | Speak Agent Client Protocol over stdio. |
-| `--sandbox` | Attach the sandbox dashboard sidecar when one is provisioned for the run. |
 | `--image <path>` | Attach an image (multimodal models). Repeatable. |
 | `--trajectory-out <file>` | Export the session as one ATIF v1.7 JSON document. |
 | `--config-dir`, `--data-dir` | Override the settings home / session-plus-model home (or `YOLOP_CONFIG_DIR`, `YOLOP_DATA_DIR`). |

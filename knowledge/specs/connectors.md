@@ -10,9 +10,9 @@ Status: v1 implemented (Daytona).
 
 ## Why
 
-Yolop sandboxes arbitrary local shell commands by default. Some tasks, untrusted
-code, heavy builds, network experiments, should run in an isolated remote
-environment instead. [Daytona](https://www.daytona.io/) provides cloud Linux
+Yolop runs local shell commands on the host without containment. Some tasks,
+untrusted code, heavy builds, network experiments, or anything that cannot run
+locally, should run in an isolated remote environment instead. [Daytona](https://www.daytona.io/) provides cloud Linux
 sandboxes; upstream ships the integration as `everruns-integrations-daytona`.
 
 Connectors are yolop's generic credential layer for those backends. The same
@@ -100,6 +100,6 @@ docs for the full tool reference.
 ## See also
 
 - [`knowledge/specs/configuration.md`](./configuration.md), `[[capabilities]]` harness overrides
-- [`knowledge/specs/sandboxing.md`](./sandboxing.md), common execution-provider boundary
+- [`knowledge/specs/sandboxing.md`](./sandboxing.md), local shell execution boundary
 - [`knowledge/specs/maintenance.md`](./maintenance.md), host threat surface
 - [Everruns Daytona integration](https://everruns.com/docs/integrations/daytona/)

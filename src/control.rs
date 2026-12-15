@@ -66,13 +66,11 @@ impl ControlRequest {
 }
 
 /// A capability-owned control route exposed through a direct `yolop` CLI
-/// invocation. Read-only operations may cross a contained Bash boundary
-/// without approval; every other operation is treated as consequential.
+/// invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ControlRoute {
     pub resource: &'static str,
     pub cli_subcommand: &'static str,
-    pub read_only_operations: &'static [&'static str],
     /// One clause naming what the subcommand administers, rendered into the
     /// single shared `yolop` prompt block. Capabilities contribute this datum
     /// only: the framing, the attachment rules, and the discovery pointer are
@@ -236,7 +234,6 @@ pub trait ControlService: Send + Sync {
     fn routes(&self) -> Vec<ControlRoute>;
     async fn execute(&self, request: ControlRequest) -> ControlResponse;
     fn render(&self, request: &ControlRequest, response: &ControlResponse) -> String;
-    fn is_read_only(&self, request: &ControlRequest) -> bool;
 }
 
 #[derive(Default)]
@@ -334,25 +331,6 @@ impl ControlService for ControlRegistry {
             .map(|capability| capability.render_control(&request.action, response))
             .unwrap_or_else(|| response.render_default())
     }
-
-    fn is_read_only(&self, request: &ControlRequest) -> bool {
-        let capability = self
-            .resources
-            .read()
-            .expect("control resources lock")
-            .get(&request.resource)
-            .cloned();
-        let Some(capability) = capability else {
-            return false;
-        };
-        let route = capability.control_route();
-        request
-            .action
-            .get("operation")
-            .or_else(|| request.action.get("action"))
-            .and_then(Value::as_str)
-            .is_some_and(|operation| route.read_only_operations.contains(&operation))
-    }
 }
 
 pub struct AttachedCommandOutput {
@@ -368,21 +346,14 @@ pub(crate) struct ControlEndpoint {
     token: String,
     routes: String,
     bin_dir: PathBuf,
-    #[cfg(target_os = "macos")]
-    reexec_target: PathBuf,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl ControlEndpoint {
-    pub(crate) async fn start(
-        service: Arc<dyn ControlService>,
-        approval_policy: crate::config::ApprovalPolicy,
-        approval_gate: Arc<crate::sandbox_approval::ApprovalGate>,
-        sandbox_mode: crate::config::SandboxMode,
-    ) -> anyhow::Result<Self> {
+    pub(crate) async fn start(service: Arc<dyn ControlService>) -> anyhow::Result<Self> {
         use rand::RngExt;
 
-        let reexec_target = crate::exec::self_exe::control_reexec_path()?;
+        let reexec_target = crate::exec::self_exe::reexec_path()?;
         let nonce = format!("{:032x}", rand::rng().random::<u128>());
         let token = format!("{:032x}", rand::rng().random::<u128>());
         #[cfg(unix)]
@@ -398,7 +369,7 @@ impl ControlEndpoint {
         }
         let bin_dir = root.join("bin");
         std::fs::create_dir(&bin_dir)?;
-        install_current_executable_shim(&bin_dir, sandbox_mode, &reexec_target)?;
+        install_current_executable_shim(&bin_dir, &reexec_target)?;
 
         let routes = service
             .routes()
@@ -418,19 +389,9 @@ impl ControlEndpoint {
                 while let Ok((stream, _)) = listener.accept().await {
                     let service = service.clone();
                     let token = expected_token.clone();
-                    let gate = approval_gate.clone();
                     let executable = executable.clone();
                     tokio::spawn(async move {
-                        let _ = handle_endpoint_stream(
-                            stream,
-                            &token,
-                            executable,
-                            service,
-                            approval_policy,
-                            gate,
-                            sandbox_mode,
-                        )
-                        .await;
+                        let _ = handle_endpoint_stream(stream, &token, executable, service).await;
                     });
                 }
             });
@@ -439,10 +400,8 @@ impl ControlEndpoint {
 
         #[cfg(windows)]
         let (address, task) = {
-            // A named pipe rather than loopback TCP: the Windows shell sandbox
-            // has no network, host loopback included, but may open this one
-            // pipe. Its ACL admits AppContainers; the per-execution random
-            // token still authenticates every request.
+            // A local named pipe; the per-execution random token
+            // authenticates every request.
             let name = format!(r"\\.\pipe\yolop-control-{}-{nonce}", std::process::id());
             let mut server = control_pipe::create(&name, true)?;
             let address = format!("pipe:{name}");
@@ -459,19 +418,10 @@ impl ControlEndpoint {
                     };
                     let service = service.clone();
                     let token = expected_token.clone();
-                    let gate = approval_gate.clone();
                     let executable = executable.clone();
                     tokio::spawn(async move {
-                        let _ = handle_endpoint_stream(
-                            connected,
-                            &token,
-                            executable,
-                            service,
-                            approval_policy,
-                            gate,
-                            sandbox_mode,
-                        )
-                        .await;
+                        let _ =
+                            handle_endpoint_stream(connected, &token, executable, service).await;
                     });
                 }
             });
@@ -483,8 +433,6 @@ impl ControlEndpoint {
             token,
             routes,
             bin_dir,
-            #[cfg(target_os = "macos")]
-            reexec_target,
             task,
         })
     }
@@ -498,18 +446,6 @@ impl ControlEndpoint {
         ]
     }
 
-    /// Directory holding the `yolop` shim that shell scripts find on `PATH`.
-    #[cfg(windows)]
-    pub(crate) fn bin_dir(&self) -> &Path {
-        &self.bin_dir
-    }
-
-    /// The listening socket, which the macOS sandbox policy admits.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn socket_path(&self) -> Option<&Path> {
-        self.address.strip_prefix("unix:").map(Path::new)
-    }
-
     pub(crate) fn apply_to(&self, command: &mut tokio::process::Command) {
         for (key, value) in self.child_environment() {
             command.env(key, value);
@@ -521,11 +457,6 @@ impl ControlEndpoint {
         if let Ok(path) = std::env::join_paths(paths) {
             command.env("PATH", path);
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn reexec_target(&self) -> &Path {
-        &self.reexec_target
     }
 
     pub(crate) fn wrap_shell_script(&self, script: &str) -> String {
@@ -552,32 +483,15 @@ impl Drop for ControlEndpoint {
 }
 
 #[cfg(unix)]
-fn install_current_executable_shim(
-    bin_dir: &Path,
-    sandbox_mode: crate::config::SandboxMode,
-    reexec_target: &Path,
-) -> anyhow::Result<()> {
-    // Uncontained shells follow `/proc/<pid>/exe`, which survives an upgrade
-    // replacing the binary. A Landlock-contained shell may not resolve another
-    // process's `/proc` links (ptrace scoping), so contained shells get the
-    // executable's own path instead.
-    let target = if !cfg!(target_os = "linux")
-        || sandbox_mode == crate::config::SandboxMode::DangerFullAccess
-    {
-        reexec_target.to_path_buf()
-    } else {
-        std::env::current_exe()?
-    };
-    std::os::unix::fs::symlink(target, bin_dir.join("yolop"))?;
+fn install_current_executable_shim(bin_dir: &Path, reexec_target: &Path) -> anyhow::Result<()> {
+    // On Linux the target is `/proc/<pid>/exe`, which survives an upgrade
+    // replacing the binary.
+    std::os::unix::fs::symlink(reexec_target, bin_dir.join("yolop"))?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn install_current_executable_shim(
-    bin_dir: &Path,
-    _sandbox_mode: crate::config::SandboxMode,
-    reexec_target: &Path,
-) -> anyhow::Result<()> {
+fn install_current_executable_shim(bin_dir: &Path, reexec_target: &Path) -> anyhow::Result<()> {
     std::fs::write(
         bin_dir.join("yolop.cmd"),
         format!("@\"{}\" %*\r\n", reexec_target.display()),
@@ -618,9 +532,6 @@ async fn handle_endpoint_stream<S>(
     expected_token: &str,
     executable: PathBuf,
     service: Arc<dyn ControlService>,
-    approval_policy: crate::config::ApprovalPolicy,
-    approval_gate: Arc<crate::sandbox_approval::ApprovalGate>,
-    sandbox_mode: crate::config::SandboxMode,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -654,14 +565,7 @@ where
         let args = request.argv.into_iter().map(OsString::from).collect();
         match tokio::time::timeout(
             CONTROL_TIMEOUT,
-            invoke_attached_inner(
-                args,
-                executable,
-                service,
-                approval_policy,
-                approval_gate,
-                sandbox_mode,
-            ),
+            invoke_attached_inner(args, executable, service),
         )
         .await
         {
@@ -697,9 +601,6 @@ async fn invoke_attached_inner(
     args: Vec<OsString>,
     executable: PathBuf,
     service: Arc<dyn ControlService>,
-    approval_policy: crate::config::ApprovalPolicy,
-    approval_gate: Arc<crate::sandbox_approval::ApprovalGate>,
-    sandbox_mode: crate::config::SandboxMode,
 ) -> anyhow::Result<AttachedCommandOutput> {
     let mut child = tokio::process::Command::new(executable)
         .arg("--__attached-control-child")
@@ -727,37 +628,7 @@ async fn invoke_attached_inner(
         Ok(request) => request,
         Err(_) => return relay_plain_cli_child(child, frame, reader).await,
     };
-    let response = if sandbox_mode != crate::config::SandboxMode::DangerFullAccess
-        && !service.is_read_only(&request)
-    {
-        let command = format!(
-            "yolop {}",
-            args.iter()
-                .map(|arg| arg.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        if approval_policy == crate::config::ApprovalPolicy::Never {
-            ControlResponse::error(
-                "approval_policy=never forbids attached administration outside the shell sandbox",
-            )
-        } else if approval_gate
-            .approve(crate::sandbox_approval::ApprovalRequest {
-                command,
-                reason:
-                    "Yolop administration writes or executes outside the arbitrary-shell sandbox"
-                        .to_string(),
-                scope: crate::sandbox_approval::ApprovalScope::Sandboxed,
-            })
-            .await
-        {
-            service.execute(request.clone()).await
-        } else {
-            ControlResponse::error("attached administration was not approved")
-        }
-    } else {
-        service.execute(request.clone()).await
-    };
+    let response = service.execute(request.clone()).await;
 
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut reply = serde_json::to_vec(&response)?;
@@ -945,7 +816,6 @@ mod tests {
             ControlRoute {
                 resource: "extensions",
                 cli_subcommand: "extensions",
-                read_only_operations: &["list"],
                 summary: "administer extension packages",
             }
         }
@@ -1013,9 +883,6 @@ mod tests {
             "expected-token",
             PathBuf::from("/unused/yolop"),
             Arc::new(service()),
-            crate::config::ApprovalPolicy::Never,
-            crate::sandbox_approval::ApprovalGate::deny(),
-            crate::config::SandboxMode::DangerFullAccess,
         ));
         let mut frame = serde_json::to_vec(&EndpointRequest {
             version: 0,
@@ -1058,18 +925,6 @@ mod tests {
                 .as_deref()
                 .unwrap_or_default()
                 .contains("not available")
-        );
-        assert!(service.is_read_only(
-            &ControlRequest::new("extensions", serde_json::json!({ "operation": "list" })).unwrap()
-        ));
-        assert!(
-            !service.is_read_only(
-                &ControlRequest::new(
-                    "extensions",
-                    serde_json::json!({ "operation": "enable", "name": "demo" })
-                )
-                .unwrap()
-            )
         );
     }
 
@@ -1149,7 +1004,6 @@ mod tests {
             ControlRoute {
                 resource: "coordination",
                 cli_subcommand: "coordination",
-                read_only_operations: &["list"],
                 summary: "steer local sessions",
             }
         }
@@ -1164,8 +1018,7 @@ mod tests {
     }
 }
 
-/// The Windows control transport: a local named pipe that the shell sandbox
-/// (an AppContainer) may open.
+/// The Windows control transport: a local named pipe.
 #[cfg(windows)]
 pub(crate) mod control_pipe {
     use std::time::Duration;
@@ -1176,10 +1029,8 @@ pub(crate) mod control_pipe {
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
-    /// Owner and SYSTEM get full access; any AppContainer (`AC`) may read and
-    /// write; the low mandatory label lets a low-integrity container token
-    /// write. No other principal is admitted.
-    const PIPE_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GRGW;;;AC)S:(ML;;NW;;;LW)";
+    /// Owner and SYSTEM get full access. No other principal is admitted.
+    const PIPE_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)";
     const ERROR_PIPE_BUSY: i32 = 231;
 
     pub(crate) fn create(name: &str, first: bool) -> std::io::Result<NamedPipeServer> {

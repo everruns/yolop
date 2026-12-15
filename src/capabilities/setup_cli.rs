@@ -678,7 +678,6 @@ impl ControlCapability for SetupCliCapability {
         ControlRoute {
             resource: SETUP_CONTROL_ROUTE,
             cli_subcommand: SETUP_CONTROL_ROUTE,
-            read_only_operations: &["status"],
             summary: "provider setup and authentication",
         }
     }

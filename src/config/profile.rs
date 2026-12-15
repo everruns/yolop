@@ -1,8 +1,8 @@
 use super::mcp::McpSettings;
 use super::model_list::{ModelEntry, models_to_toml, parse_models_list};
 use super::{
-    ApprovalMode, ApprovalPolicy, CapabilityOverride, SandboxMode, Settings, WorktreesMode,
-    capabilities_to_toml, mcp_settings_to_table, parse_capabilities_table, parse_mcp_settings,
+    ApprovalMode, CapabilityOverride, Settings, WorktreesMode, capabilities_to_toml,
+    mcp_settings_to_table, parse_capabilities_table, parse_mcp_settings,
 };
 use crate::runtime::SUPPORTED_PROVIDERS;
 use anyhow::{Context, Result, bail};
@@ -16,12 +16,10 @@ const PROFILEABLE_KEYS: &[&str] = &[
     "default_models",
     "base_urls",
     "approval_mode",
-    "approval_policy",
     "continuation_max_turns",
     "continuation_max_tokens",
     "continuation_max_seconds",
     "worktrees",
-    "sandbox_mode",
     "capabilities",
     "capabilities_mode",
     "mcp",
@@ -41,12 +39,10 @@ const REWRITTEN_KEYS: &[&str] = &[
     "default_models",
     "base_urls",
     "approval_mode",
-    "approval_policy",
     "continuation_max_turns",
     "continuation_max_tokens",
     "continuation_max_seconds",
     "worktrees",
-    "sandbox_mode",
     "capabilities",
     "capabilities_mode",
     "mcp",
@@ -134,12 +130,10 @@ pub struct SettingsOverlay {
     pub default_models: BTreeMap<String, Option<String>>,
     pub base_urls: BTreeMap<String, Option<String>>,
     pub approval_mode: Option<ApprovalMode>,
-    pub approval_policy: Option<ApprovalPolicy>,
     pub continuation_max_turns: Option<u64>,
     pub continuation_max_tokens: Option<u64>,
     pub continuation_max_seconds: Option<u64>,
     pub worktrees: Option<WorktreesMode>,
-    pub sandbox: Option<SandboxMode>,
     /// Harness capability overrides applied after the global ones (or instead
     /// of them under [`ListMode::Replace`]). This is also how a profile enables
     /// or disables an installed extension, whose enablement *is* a
@@ -173,9 +167,6 @@ impl SettingsOverlay {
         if let Some(mode) = self.approval_mode {
             settings.approval_mode = mode;
         }
-        if let Some(policy) = self.approval_policy {
-            settings.approval_policy = policy;
-        }
         if let Some(value) = self.continuation_max_turns {
             settings.continuation_max_turns = value;
         }
@@ -187,9 +178,6 @@ impl SettingsOverlay {
         }
         if let Some(mode) = self.worktrees {
             settings.worktrees = mode;
-        }
-        if let Some(mode) = self.sandbox {
-            settings.sandbox = mode;
         }
         if self.capabilities_mode == ListMode::Replace {
             settings.capabilities.clear();
@@ -265,23 +253,11 @@ impl SettingsOverlay {
             ApprovalMode::parse,
             "protective, normal, or off",
         )?;
-        let approval_policy = optional_parsed(
-            table,
-            "approval_policy",
-            ApprovalPolicy::parse,
-            "untrusted, on-failure, on-request, or never",
-        )?;
         let worktrees = optional_parsed(
             table,
             "worktrees",
             WorktreesMode::parse,
             "auto, always, or off",
-        )?;
-        let sandbox = optional_parsed(
-            table,
-            "sandbox_mode",
-            SandboxMode::parse,
-            "read-only, workspace-write, or danger-full-access",
         )?;
         let capabilities = parse_capabilities_table(table);
         if table.contains_key("capabilities") && capabilities.is_empty() {
@@ -315,7 +291,6 @@ impl SettingsOverlay {
                 default_models,
                 base_urls,
                 approval_mode,
-                approval_policy,
                 continuation_max_turns: optional_positive_integer(table, "continuation_max_turns")?,
                 continuation_max_tokens: optional_positive_integer(
                     table,
@@ -326,7 +301,6 @@ impl SettingsOverlay {
                     "continuation_max_seconds",
                 )?,
                 worktrees,
-                sandbox,
                 capabilities,
                 capabilities_mode,
                 mcp,
@@ -358,12 +332,6 @@ impl SettingsOverlay {
                 Value::String(mode.as_str().to_string()),
             );
         }
-        if let Some(policy) = self.approval_policy {
-            table.insert(
-                "approval_policy".to_string(),
-                Value::String(policy.as_str().to_string()),
-            );
-        }
         if let Some(value) = self.continuation_max_turns {
             table.insert(
                 "continuation_max_turns".to_string(),
@@ -385,12 +353,6 @@ impl SettingsOverlay {
         if let Some(mode) = self.worktrees {
             table.insert(
                 "worktrees".to_string(),
-                Value::String(mode.as_str().to_string()),
-            );
-        }
-        if let Some(mode) = self.sandbox {
-            table.insert(
-                "sandbox_mode".to_string(),
                 Value::String(mode.as_str().to_string()),
             );
         }
@@ -617,20 +579,20 @@ mod tests {
     #[test]
     fn profile_is_sparse_and_rejects_global_credentials() {
         let table: Table = toml::from_str(
-            "default_provider = 'openai'\napproval_policy = 'never'\nfuture_setting = 'preserved'\n[models]\nopenai = 'gpt-5.6 high'\n",
+            "default_provider = 'openai'\napproval_mode = 'off'\nfuture_setting = 'preserved'\n[models]\nopenai = 'gpt-5.6 high'\n",
         )
         .unwrap();
         let (overlay, warnings) =
             SettingsOverlay::from_table(&table, Path::new("/nonexistent")).unwrap();
         assert_eq!(warnings, ["ignoring unknown profile key `future_setting`"]);
         assert_eq!(overlay.default_provider, Some(Some("openai".to_string())));
-        assert_eq!(overlay.approval_policy, Some(ApprovalPolicy::Never));
+        assert_eq!(overlay.approval_mode, Some(ApprovalMode::Off));
         assert_eq!(
             overlay.default_models["openai"].as_deref(),
             Some("gpt-5.6 high"),
             "a `models` table is the pre-list layout and reads as default_models"
         );
-        assert!(overlay.to_table().get("sandbox_mode").is_none());
+        assert!(overlay.to_table().get("worktrees").is_none());
         assert_eq!(
             overlay.to_table()["future_setting"].as_str(),
             Some("preserved")
@@ -824,7 +786,7 @@ mod tests {
         let config = tmp.path();
         let profiles = config.join("profiles");
         std::fs::create_dir_all(profiles.join("triage").join("skills")).unwrap();
-        std::fs::write(profiles.join("triage.toml"), "approval_policy = 'never'\n").unwrap();
+        std::fs::write(profiles.join("triage.toml"), "approval_mode = 'off'\n").unwrap();
         let active = ActiveProfile::load(&config.join("settings.toml"), "triage").unwrap();
         assert_eq!(
             active.overlay.skills_dir.as_deref(),

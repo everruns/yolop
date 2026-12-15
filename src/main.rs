@@ -13,9 +13,9 @@ mod editor;
 mod event_usage;
 mod exec;
 mod extensions;
+mod hard_approval;
 mod models;
 mod runtime;
-mod sandbox_approval;
 mod session_state;
 mod tui;
 mod utils;
@@ -111,7 +111,7 @@ struct Cli {
 
     /// Load a named profile from `profiles/<name>.toml` under the config
     /// directory (see `--config-dir`): an
-    /// overlay of provider, model, approval, sandbox, and worktree settings plus
+    /// overlay of provider, model, approval, and worktree settings plus
     /// the profile's own capabilities, extensions, MCP servers, skills, and
     /// system-prompt instructions.
     #[arg(long, value_name = "NAME")]
@@ -260,11 +260,6 @@ struct Cli {
     /// comes from settings when unset.
     #[arg(long, value_name = "NAME")]
     theme: Option<String>,
-
-    /// Enable shell sandboxing for this run. Commands may write only in the
-    /// workspace and temporary directories, and network access is blocked.
-    #[arg(long)]
-    sandbox: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -285,22 +280,6 @@ enum Commands {
     /// Deterministic local helpers for scripts and agents (`utils rg` text
     /// search, more to come). Always installed, unlike external binaries.
     Utils(UtilsArgs),
-    /// Internal Linux Landlock/seccomp worker. Not a user-facing command.
-    #[cfg(target_os = "linux")]
-    #[command(name = "__sandbox-exec", hide = true)]
-    SandboxExec {
-        #[arg(long)]
-        cwd: PathBuf,
-        #[arg(long)]
-        temp: PathBuf,
-        #[arg(long)]
-        mode: config::SandboxMode,
-        /// An additional workspace folder, writable like `cwd`.
-        #[arg(long = "root")]
-        roots: Vec<PathBuf>,
-        #[arg(long, allow_hyphen_values = true)]
-        script: String,
-    },
 }
 
 #[derive(Args, Debug)]
@@ -1158,9 +1137,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     ) {
         eprintln!("yolop: profile `{name}` loaded from {}", path.display());
     }
-    let sandbox_mode_override = cli.sandbox.then_some(config::SandboxMode::WorkspaceWrite);
-    let effective_sandbox_mode =
-        sandbox_mode_override.unwrap_or_else(|| settings.snapshot().sandbox_mode());
     let provider_was_explicit = cli.provider.is_some() || cli.model.is_some();
     let (mut provider, mut notes) = pick_provider(&cli, &settings)?;
     ensure_provider_is_built_in(&provider)?;
@@ -1198,9 +1174,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     // ACP mode builds runtimes per session (cwd arrives via `session/new`), so
     // it bypasses the up-front runtime build and the TUI.
     if cli.acp {
-        if let Some(warning) = exec::sandbox::danger_warning(effective_sandbox_mode) {
-            eprintln!("yolop: {warning}");
-        }
         if cli.trajectory_out.is_some() {
             eprintln!("yolop: --trajectory-out is ignored in --acp mode");
         }
@@ -1213,7 +1186,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
             provider_was_explicit,
             settings,
             sessions_dir,
-            sandbox_mode_override,
             setup_page,
             extra_environment_context,
             cli.coordinator,
@@ -1225,9 +1197,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     // transcript clear, quit), so only it enables `ClientCommandsCapability`.
     // `--print` is one-shot and never dispatches them.
     let interactive = cli.print.is_none() && !cli.serve;
-    if let Some(warning) = exec::sandbox::danger_warning(effective_sandbox_mode) {
-        eprintln!("yolop: {warning}");
-    }
     // Captured before `settings` is moved into the runtime build below; used to
     // resolve the TUI theme once the runtime is ready.
     let saved_theme = settings.snapshot().theme().map(str::to_string);
@@ -1281,7 +1250,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
                 runtime::session_log::SessionKind::Print
             },
             initial_prompt: cli.print.clone(),
-            sandbox_mode_override,
             extra_environment_context,
             serve_release: serve_release.clone(),
             coordinator: cli.coordinator,
@@ -1854,14 +1822,6 @@ async fn run_command(command: Commands) -> Result<()> {
         Commands::Mcp(args) => run_mcp_command(*args.command).await,
         Commands::Weights(args) => run_weights_command(args.command).await,
         Commands::Utils(args) => run_utils_command(args),
-        #[cfg(target_os = "linux")]
-        Commands::SandboxExec {
-            cwd,
-            temp,
-            mode,
-            roots,
-            script,
-        } => exec::sandbox::run_linux_worker(&cwd, &temp, mode, &roots, &script),
         Commands::Into(into) => match into.target {
             IntoTarget::Buzz(args) => {
                 let command = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yolop"));
@@ -3521,7 +3481,6 @@ mod tests {
         let args = [
             "yolop",
             "--inline",
-            "--sandbox",
             "--model",
             "gpt test",
             "--print",
@@ -3536,7 +3495,7 @@ mod tests {
 
         assert_eq!(
             continuation_command(args, "new-session"),
-            "yolop --inline --sandbox --model 'gpt test' --session new-session"
+            "yolop --inline --model 'gpt test' --session new-session"
         );
 
         let args = ["yolop", "--acp", "--session=old-session"]
@@ -3613,7 +3572,6 @@ mod tests {
             compact_work: true,
             force_compact_work: false,
             theme: None,
-            sandbox: false,
         }
     }
 
@@ -3731,7 +3689,6 @@ mod tests {
             compact_work: false,
             force_compact_work: false,
             theme: None,
-            sandbox: false,
         };
 
         let (provider, _notes) = pick_provider(&cli, &settings).unwrap();

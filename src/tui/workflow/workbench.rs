@@ -305,24 +305,16 @@ impl App {
 
     fn refresh_permissions(&mut self) {
         let handles = self.session.handles();
-        let mode = handles.sandbox.mode();
         let state = self.presentation_state();
         self.workflow.rows = vec![note(
             "Effective execution boundary",
             &format!(
-                "{}\n\nWorkspace: {}\nSandbox: {}\nNetwork: {}\nHard approval policy: {}\n\n{}\n\nSource: active process configuration; session grants below do not replace the sandbox policy.",
+                "{}\n\nWorkspace: {}\nShell: runs on the host with your OS account permissions; Yolop does not contain it. Run Yolop inside a container or VM to isolate it.\n\nSource: active process configuration.",
                 state.approval_mode,
                 self.worktree.active_root().display(),
-                mode.as_str(),
-                crate::exec::sandbox::network_access(mode),
-                handles.approval_policy.as_str(),
-                crate::exec::sandbox::access_summary(
-                    handles.sandbox.as_ref(),
-                    &self.worktree.active_root()
-                )
             ),
         )];
-        for scope in handles.sandbox_approval_gate.granted_scopes() {
+        for scope in handles.hard_approval_gate.granted_scopes() {
             self.workflow.rows.push(Row { label: format!("Session grant: {}", scope.as_str()), detail: format!("All requests in {} have been permitted for this process session. Delete revokes this grant for future requests. Already running operations continue. Source: your earlier Allow for session decision.", scope.as_str()), action: Action::Revoke(scope) });
         }
         if self.workflow.rows.len() == 1 {

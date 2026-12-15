@@ -44,7 +44,6 @@ const MAX_SEARCH_RESULT_BYTES: usize = 16 * 1024;
 pub(crate) const MODEL_LIST_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: "models",
     cli_subcommand: "config",
-    read_only_operations: &["list", "search"],
     summary: "inspect or change persistent settings and manage models",
 };
 

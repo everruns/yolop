@@ -74,5 +74,3 @@ read-only verification call may vary.
   empty ambient tool search as proof of readiness.
 - A missing browser grant is pending work, not a passing setup result.
 - Network, registry, or provider failures must be reported as failures.
-- Opt-in shell sandboxing blocks network and global writes. Setup requires the
-  normal approval path for those commands; it must not disable containment.

@@ -14,7 +14,6 @@ pub(crate) const MCP_CAPABILITY_ID: &str = "mcp";
 pub(crate) const MCP_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: MCP_CAPABILITY_ID,
     cli_subcommand: "mcp",
-    read_only_operations: &["list"],
     summary: "Inspect and manage MCP servers. Listing is served inline; every mutation runs through `yolop mcp ...`.",
 };
 
@@ -205,7 +204,6 @@ mod tests {
         let route = capability.control_route();
         assert_eq!(route.resource, "mcp");
         assert_eq!(route.cli_subcommand, "mcp");
-        assert_eq!(route.read_only_operations, &["list"]);
     }
 
     #[tokio::test]

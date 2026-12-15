@@ -8,10 +8,10 @@ description: Defines when Yolop requests confirmation before consequential actio
 
 Status: v2 implemented.
 
-Yolop also has a hard shell `approval_policy`. It composes with
-`sandbox_mode`, gates untrusted commands or full-access escalation in the TUI,
-and fails closed in non-interactive hosts. This specification remains focused
-on the separate soft-approval layer.
+Yolop also has a hard approval gate for durable memory changes, which fails
+closed in non-interactive hosts. Shell commands have no hard gate or
+containment (see [shell execution](./sandboxing.md)). This specification
+covers the soft-approval layer.
 
 ACP also composes this guidance with the upstream `everruns-core` interactive
 tool-approval capability. Yolop supplies the central `approval_mode` live on
@@ -164,10 +164,10 @@ surfaces rather than capability behavior.
 ## Non-goals
 
 - **Not a hard sandbox.** Soft approval cannot *prevent* a tool call; it asks
-  the model to. The hard shell approval policy and deterministic hooks can
-  reject known operations, while the
-  implemented [`sandboxing`](./sandboxing.md) boundary contains arbitrary shell
-  execution. These controls compose with soft approval; they do not replace it.
+  the model to. Deterministic hooks, the destructive-command
+  classifier and the process-control guard can stop known operations; nothing
+  contains arbitrary shell execution (see [shell execution](./sandboxing.md)).
+  These controls compose with soft approval; they do not replace it.
 - **No bespoke approval UI.** Consent is spoken in chat; there is deliberately
   no modal or button.
 

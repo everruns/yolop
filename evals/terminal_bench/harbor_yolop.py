@@ -45,7 +45,6 @@ from harbor.agents.installed.base import (
 from harbor.agents.options import Cli, InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
-from harbor.utils.env import parse_bool_env_value
 
 # Everything the adapter owns inside the container lives here; `/logs/agent` is
 # reserved for artifacts the harness collects (trajectory, sessions).
@@ -175,7 +174,6 @@ class Yolop(BaseInstalledAgent):
         binary_path: str | None = None,
         ca_cert_path: str | None = None,
         max_cost_usd: float | None = None,
-        sandbox: bool = False,
         poll_s: float = 2.0,
         *args,
         **kwargs,
@@ -187,9 +185,8 @@ class Yolop(BaseInstalledAgent):
         ca = ca_cert_path or os.environ.get("YOLOP_CA_CERT")
         self._ca_cert_path = Path(ca).expanduser() if ca else None
         # Harbor delivers `--ak key=value` kwargs as strings, so coerce rather
-        # than trust the annotation ("false" is a truthy str).
+        # than trust the annotation.
         self._max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
-        self._sandbox = parse_bool_env_value(sandbox, name="sandbox")
         self._poll_s = float(poll_s)
         self._session_id = session_id()
         self._stop_reason = "completed"
@@ -290,8 +287,6 @@ class Yolop(BaseInstalledAgent):
             parts += ["--provider", shlex.quote(provider)]
         if model:
             parts += ["--model", shlex.quote(model)]
-        if self._sandbox:
-            parts.append("--sandbox")
         flags = self.build_cli_flags()
         if flags:
             parts.append(flags)

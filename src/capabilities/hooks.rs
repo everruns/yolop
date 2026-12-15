@@ -54,7 +54,6 @@ impl ControlCapability for HooksCapability {
         ControlRoute {
             resource: HOOKS_CAPABILITY_ID,
             cli_subcommand: "config hooks",
-            read_only_operations: &["list", "validate"],
             summary: "global and workspace hook management",
         }
     }

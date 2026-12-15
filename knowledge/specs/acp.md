@@ -276,7 +276,7 @@ ACP keeps model-facing tools when their native protocol counterpart is an
 output or UI projection. `write_session_title` therefore remains available and
 drives `session_info_update`; `write_todos` similarly drives `plan`. Filesystem
 and shell tools also remain model-facing because ACP does not replace the
-runtime's sandboxed execution boundary.
+runtime's execution path.
 
 Secret-entry tools are different. The connector `connect` tool is omitted in
 ACP because its arguments carry credentials through the transcript. Connector
@@ -414,9 +414,8 @@ Tool activity v1 had no update for:
 **Additional folders.** `session/new` and `session/resume` take
 `additionalDirectories`, existing absolute directories (else `-32602`). They
 are workspace beside `cwd`: file tools and search reach them by absolute path
-(policy sees `/workspace/roots/<n>`), shell commands may write them under
-`workspace-write` on every platform sandbox, and the environment context
-names them. A resume's list is the session's complete list, so a live session
+(policy sees `/workspace/roots/<n>`), shell commands can use them, and the
+environment context names them. A resume's list is the session's complete list, so a live session
 opened with another environment is rebuilt. The same replacement rule applies
 to `mcpServers`, `cwd`, and `systemPrompt`; omitted client MCP servers clear
 the earlier client set. Close joins the old wake poller before reopening its
@@ -526,11 +525,10 @@ same way.
   root, so it does not route file ops back through the client.
 - Terminals (`terminal/*`): deliberately unsupported. ACP terminals have the
   **client** execute the command in its own environment, which would bypass
-  yolop's Landlock sandbox and write blocklist, the core of its shell-safety
-  model, and split execution (shell client-side, file edits agent-side). The
-  gain over the status quo is a live-terminal widget rather than the command
-  output yolop already streams as tool-call content, which does not justify the
-  loss of the sandbox. Revisit only behind an explicit opt-in that the user
+  yolop's process-control guard and output caps and split execution (shell
+  client-side, file edits agent-side). The gain over the status quo is a
+  live-terminal widget rather than the command output yolop already streams as
+  tool-call content, which does not justify the split. Revisit only behind an explicit opt-in that the user
   accepts the trade-off for.
 - Audio prompt content (`audio: false`): low value for a coding agent, and the
   runtime's `ContentPart` has no audio variant, so there is no path to forward

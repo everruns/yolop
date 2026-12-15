@@ -330,8 +330,6 @@ impl Capability for CodingCliEnvironmentCapability {
   <git_user>Git user name</git_user>
   <git_email>Git user email</git_email>
   <git_current_branch>branch or short commit</git_current_branch>
-  <sandbox_mode>workspace-write</sandbox_mode>
-  <network_access>disabled</network_access>
 </environment_context>"
                 .to_string(),
         )
@@ -505,10 +503,7 @@ pub(crate) const CODING_BASH_CAPABILITY_ID: &str = "bash";
 
 pub(crate) struct CodingBashCapability {
     pub(crate) workspace: Workspace,
-    pub(crate) sandbox: Arc<dyn crate::exec::sandbox::SandboxProvider>,
     pub(crate) expose_command: bool,
-    pub(crate) approval_policy: crate::config::ApprovalPolicy,
-    pub(crate) approval_gate: Arc<crate::sandbox_approval::ApprovalGate>,
     pub(crate) control: Option<std::sync::Weak<dyn crate::control::ControlService>>,
 }
 
@@ -540,13 +535,8 @@ impl Capability for CodingBashCapability {
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
         vec![Box::new(
-            BashTool::with_policy(
-                self.workspace.clone(),
-                self.sandbox.clone(),
-                self.approval_policy,
-                self.approval_gate.clone(),
-            )
-            .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade)),
+            BashTool::new(self.workspace.clone())
+                .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade)),
         )]
     }
     fn commands(&self) -> Vec<CommandDescriptor> {
@@ -585,15 +575,10 @@ impl Capability for CodingBashCapability {
             .ok_or_else(|| {
                 everruns_contracts::error::AgentLoopError::config("/shell requires: command")
             })?;
-        let result = BashTool::with_policy(
-            self.workspace.clone(),
-            self.sandbox.clone(),
-            self.approval_policy,
-            self.approval_gate.clone(),
-        )
-        .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade))
-        .execute(json!({ "command": command, "output": "normal" }))
-        .await;
+        let result = BashTool::new(self.workspace.clone())
+            .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade))
+            .execute(json!({ "command": command, "output": "normal" }))
+            .await;
         Ok(shell_command_result(result))
     }
 }
@@ -1895,8 +1880,8 @@ mod tests {
             git_current_branch: Some("feature<context>".to_string()),
             worktree_path: None,
             contributions: BTreeMap::from([
-                ("network_access".to_string(), "disabled".to_string()),
-                ("sandbox_mode".to_string(), "workspace-write".to_string()),
+                ("team".to_string(), "payments".to_string()),
+                ("thread".to_string(), "review".to_string()),
                 ("unsafe<name>".to_string(), "value & more".to_string()),
             ]),
         });
@@ -1919,8 +1904,8 @@ mod tests {
             rendered
                 .contains("  <git_current_branch>feature&lt;context&gt;</git_current_branch>\n")
         );
-        assert!(rendered.contains("  <sandbox_mode>workspace-write</sandbox_mode>\n"));
-        assert!(rendered.contains("  <network_access>disabled</network_access>\n"));
+        assert!(rendered.contains("  <team>payments</team>\n"));
+        assert!(rendered.contains("  <thread>review</thread>\n"));
         // Invalid element names cannot render as first-class tags, so the
         // registry entry is skipped instead of producing malformed XML.
         assert!(!rendered.contains("unsafe"));

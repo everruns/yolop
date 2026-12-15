@@ -3,7 +3,7 @@
 // Decision: ownership is resolved in exactly one place, and every event kind
 // routes through it. Before this, `handle_key` and `handle_paste` each
 // re-derived precedence with their own `if` chain, and the paste chain had
-// simply never grown the sandbox-approval branch the key chain had — so text
+// simply never grown the approval-prompt branch the key chain had — so text
 // pasted while an approval dialog owned the screen landed in the composer
 // behind it. Deriving precedence twice is what made that possible, so the fix
 // is one table, not a seventh branch.
@@ -17,8 +17,8 @@ use tuika::focus::FocusRegistry;
 
 /// Reverse-history search. Owns the keyboard outright while open.
 pub(crate) const HISTORY_SEARCH: &str = "history-search";
-/// The y/a/n sandbox approval prompt.
-pub(crate) const SANDBOX_APPROVAL: &str = "sandbox-approval";
+/// The y/a/n hard approval prompt.
+pub(crate) const HARD_APPROVAL: &str = "hard-approval";
 pub(crate) const WORKFLOW: &str = "workflow";
 /// The background-task sidebar, when the user focused it deliberately.
 pub(crate) const BACKGROUND_PANEL: &str = "background-panel";
@@ -38,7 +38,7 @@ pub(crate) const COMPOSER: &str = "composer";
 pub(crate) struct InputSurfaces {
     pub(crate) workflow_focused: bool,
     pub(crate) searching: bool,
-    pub(crate) awaiting_sandbox_approval: bool,
+    pub(crate) awaiting_hard_approval: bool,
     pub(crate) background_panel_focused: bool,
     pub(crate) asking: bool,
     pub(crate) busy: bool,
@@ -53,8 +53,8 @@ impl InputSurfaces {
     /// other key still reaches the setup wizard or the composer under it. The
     /// remaining surfaces are true modals and ignore the event entirely.
     pub(crate) fn owner(&self, event: &Event) -> &'static str {
-        if self.awaiting_sandbox_approval {
-            return SANDBOX_APPROVAL;
+        if self.awaiting_hard_approval {
+            return HARD_APPROVAL;
         }
         if self.asking {
             return ASK;
@@ -110,7 +110,7 @@ mod tests {
         InputSurfaces {
             workflow_focused: false,
             searching: false,
-            awaiting_sandbox_approval: false,
+            awaiting_hard_approval: false,
             background_panel_focused: false,
             asking: false,
             busy: false,
@@ -142,11 +142,11 @@ mod tests {
         // The divergence this module exists to prevent: ownership must not
         // depend on which kind of event arrived.
         let modal = InputSurfaces {
-            awaiting_sandbox_approval: true,
+            awaiting_hard_approval: true,
             ..surfaces()
         };
-        assert_eq!(modal.owner(&key(KeyCode::Char('y'))), SANDBOX_APPROVAL);
-        assert_eq!(modal.owner(&paste()), SANDBOX_APPROVAL);
+        assert_eq!(modal.owner(&key(KeyCode::Char('y'))), HARD_APPROVAL);
+        assert_eq!(modal.owner(&paste()), HARD_APPROVAL);
     }
 
     #[test]
@@ -154,13 +154,13 @@ mod tests {
         let all = InputSurfaces {
             workflow_focused: true,
             searching: true,
-            awaiting_sandbox_approval: true,
+            awaiting_hard_approval: true,
             background_panel_focused: true,
             asking: true,
             busy: true,
             in_setup: true,
         };
-        assert_eq!(all.owner(&key(KeyCode::Esc)), SANDBOX_APPROVAL);
+        assert_eq!(all.owner(&key(KeyCode::Esc)), HARD_APPROVAL);
     }
 
     #[test]

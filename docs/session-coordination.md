@@ -67,9 +67,9 @@ asks you. In the terminal that is a question with its options. In an editor
 that supports ACP form elicitation it is a form with the options to pick from;
 an editor without it gets the question in the conversation.
 
-A thread that needs to cross the sandbox (network access, a write outside its
-worktree) asks through its coordinator too: the coordinator's terminal shows
-the usual approval prompt, naming the thread. An approval for the session
+A thread that needs a hard approval (a durable memory change) asks through its
+coordinator too: the coordinator's terminal shows the usual approval prompt,
+naming the thread. An approval for the session
 covers the thread's session only. A coordinator in an editor or in `--print`
 mode cannot show that prompt, so it denies, as it does for its own commands.
 
@@ -130,9 +130,9 @@ finishes, so a process that dies first leaves them for its next run. Automatic
 coordination wakes are not disabled by the background-only `proactive_wake`
 preference.
 
-Coordination does not widen authority. A thread has the coordinator's profile,
-sandbox and approval policy. A headless thread cannot show approval prompts,
-so a sandbox escalation is put to its coordinator, as described under
+Coordination does not widen authority. A thread has the coordinator's profile and
+approval settings. A headless thread cannot show approval prompts, so a hard
+approval is put to its coordinator, as described under
 Decisions. A request nobody answers is denied after thirty minutes, or as soon
 as you open the thread, where you can retry it. Everything stays in one user-owned sessions database,
 with no network listener.

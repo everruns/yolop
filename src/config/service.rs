@@ -67,14 +67,12 @@ pub(crate) fn current_value(settings: &Settings, target: &KeyTarget) -> Value {
             .unwrap_or(Value::Null),
         KeyTarget::Attribution => Value::Bool(settings.attribution_enabled()),
         KeyTarget::ApprovalMode => Value::String(settings.approval_mode().as_str().to_string()),
-        KeyTarget::ApprovalPolicy => Value::String(settings.approval_policy().as_str().to_string()),
         KeyTarget::ContinuationMaxTurns => Value::from(settings.continuation_max_turns),
         KeyTarget::ContinuationMaxTokens => Value::from(settings.continuation_max_tokens),
         KeyTarget::ContinuationMaxSeconds => Value::from(settings.continuation_max_seconds),
         KeyTarget::ProactiveWake => Value::Bool(settings.proactive_wake_enabled()),
         KeyTarget::AcpSetupPage => Value::Bool(settings.acp_setup_page_enabled()),
         KeyTarget::Worktrees => Value::String(settings.worktrees_mode().as_str().to_string()),
-        KeyTarget::Sandbox => Value::String(settings.sandbox_mode().as_str().to_string()),
         KeyTarget::Theme => settings
             .theme()
             .map(|t| Value::String(t.to_string()))

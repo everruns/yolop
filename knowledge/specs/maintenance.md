@@ -209,9 +209,8 @@ weights directory is a host UX decision), `capabilities/progress_guard.rs`
 `capabilities/memory*` (host memory store and personalization policy),
 `capabilities/hooks.rs` plus `config/hooks.rs` (own settings
 store under a different capability ID), `exec/tools.rs` plus
-`exec/sandbox.rs` (bounded local execution: approval gates, timeouts,
-output caps, process groups; upstream containment shares the wire names by
-design but owns only config, not spawn), `control.rs`,
+`exec/shell.rs` (bounded local execution: timeouts, output caps, process
+groups, the self-PID guard), `control.rs`,
 `capabilities/narration.rs`, `capabilities/client_commands.rs`,
 `capabilities/worktree_cmd.rs`, `capabilities/skill_registry.rs` (skills.sh
 discovery and install loop over the host skill lifecycle tools), auth stores and login TUI, the YEP
@@ -234,7 +233,7 @@ Published upstream support is not by itself a reason to delete host policy:
   `session_state/checkpoint.rs` is not a safe mechanical replacement.
 - EVE-1340's control API lists, sends, cancels and attaches sessions. Yolop's
   `control.rs` instead parses capability-owned CLI argv inside the owning host,
-  with command-scoped credentials and sandbox routing. Keep that adapter until
+  with command-scoped credentials. Keep that adapter until
   upstream exposes capability administration, rather than duplicating session
   attachment here.
 - Upstream narration now supports tool defaults and built-in task narration.
@@ -375,10 +374,10 @@ catches what the others cannot.
 
 ## Security and Threat Posture
 
-- The sandbox spec owns the trust boundary. The pass re-checks the filesystem
-  broker and command execution mounts, the deny by default posture, and the
-  rule that sandbox shaped logic lives behind the provider trait, not in
-  callers.
+- The [shell execution](sandboxing.md) spec owns the trust boundary: shell
+  commands run uncontained on the host. The pass re-checks that no doc or
+  prompt claims containment, and that the filesystem broker still refuses
+  paths outside the workspace.
 - Shell provider changes run the provider tests on both macOS and Linux.
   Platform specific quoting, Robertson versus Bourne differences, and ACL
   versus mode behavior diverge silently.
@@ -504,6 +503,6 @@ outdated upstream versions first.
   matrix.
 - [`local-inference.md`](local-inference.md), the engine boundary and
   distribution split.
-- [`sandboxing.md`](sandboxing.md), the trust boundary and threat posture.
+- [`sandboxing.md`](sandboxing.md), shell execution: the trust boundary and threat posture.
 - [`documentation.md`](documentation.md), the public surface contract.
 - [`agent-context.md`](agent-context.md), how agent context is organized.

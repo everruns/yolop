@@ -1,5 +1,16 @@
 # Knowledge Log
 
+## 2026-12-15, Shell sandbox removed
+
+- [Shell execution](specs/sandboxing.md) replaces the sandboxing spec: shell
+  commands run on the host without containment, and `--sandbox`,
+  `sandbox_mode` and `approval_policy` are gone. The hard approval gate now
+  covers durable memory only. [Approval](specs/approval.md),
+  [configuration](specs/configuration.md), [ACP](specs/acp.md),
+  [background](specs/background.md), [session coordination](specs/session-coordination.md),
+  [system prompt](specs/system-prompt.md) and [maintenance](specs/maintenance.md)
+  drop sandbox claims.
+
 ## 2026-12-08, Memory runs on everruns agent_memory
 
 - [Memory](specs/memory.md): yolop's own `memory` capability is replaced by

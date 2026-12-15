@@ -249,8 +249,7 @@ cd evals/harness_basic
 HARNESS_BASIC_EMBER_FREE=1 mira run --preset ember-free-smoke --trials 1 --max-concurrent 1
 ```
 
-The preset uses exactly `openrouter/meta/muse-ember-1.1:free`, in workspace
-sandbox mode. It has no paid fallback; a missing key or opt-in skips the target,
+The preset uses exactly `openrouter/meta/muse-ember-1.1:free`. It has no paid fallback; a missing key or opt-in skips the target,
 and an unavailable route or exhausted quota does not switch to a different
 model. Verify the [free route](https://openrouter.ai/meta/muse-ember-1.1%3Afree)
 and [quota](https://openrouter.ai/docs/api_reference/limits) before running:

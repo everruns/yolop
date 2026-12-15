@@ -44,7 +44,7 @@ class LiveSmokePolicyTests(unittest.TestCase):
 
     def test_offline_checks_remain_automatic_and_credentials_stay_scoped(self):
         jobs = self.workflow["jobs"]
-        for name in ("lint", "test", "sandbox-contract", "windows", "local-inference",
+        for name in ("lint", "test", "windows", "local-inference",
                      "eval-rust", "eval-analyzers", "terminal-bench-study", "docs-boundary"):
             job = jobs[name]
             self.assertNotIn("workflow_dispatch", job.get("if", ""))

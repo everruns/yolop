@@ -28,7 +28,7 @@ use async_trait::async_trait;
 
 use crate::capabilities::ClientUiContext;
 use crate::capabilities::host::EditorClientIdentity;
-use crate::config::{SandboxMode, SettingsStore};
+use crate::config::SettingsStore;
 use crate::runtime::session_log::session_dir_path;
 use crate::runtime::{BuildOptions, BuiltRuntime, ProviderChoice, build_with_options};
 use agent_client_protocol::v1::schema::{AuthMethod, AuthMethodAgent};
@@ -76,7 +76,6 @@ struct ConfigRuntimeFactory {
     provider_was_explicit: bool,
     settings: Arc<SettingsStore>,
     sessions_dir: PathBuf,
-    sandbox_mode_override: Option<SandboxMode>,
     /// `None` when the setup page is off, so nothing can bind a listener.
     setup_page: Option<setup_page::SetupPageService>,
     /// Operator `--env-context` defaults, shared across sessions.
@@ -204,7 +203,6 @@ impl RuntimeFactory for ConfigRuntimeFactory {
                 tool_observer: extras.tool_observer,
                 client_system_prompt: extras.system_prompt,
                 additional_directories: extras.additional_directories,
-                sandbox_mode_override: self.sandbox_mode_override,
                 extra_environment_context: self.extra_environment_context.clone(),
                 editor_context_value,
                 coordinator: self.coordinator,
@@ -231,7 +229,6 @@ pub async fn run_stdio(
     provider_was_explicit: bool,
     settings: Arc<SettingsStore>,
     sessions_dir: PathBuf,
-    sandbox_mode_override: Option<SandboxMode>,
     setup_page: bool,
     extra_environment_context: Vec<(String, String)>,
     coordinator: bool,
@@ -242,7 +239,6 @@ pub async fn run_stdio(
         setup_page: setup_page.then(|| setup_page::SetupPageService::new(settings.clone())),
         settings,
         sessions_dir,
-        sandbox_mode_override,
         extra_environment_context,
         coordinator,
         client_identity: std::sync::Mutex::new(None),

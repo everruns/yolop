@@ -44,7 +44,7 @@ class LunaConfigurationTests(unittest.TestCase):
 class PaidCiScopeTests(unittest.TestCase):
     def test_paid_smoke_requires_opt_in_and_evals_keep_offline_checks(self):
         ci = (STUDY.parents[1] / '.github/workflows/ci.yml').read_text()
-        live = ci.split('  live-smoke:', 1)[1].split('  sandbox-contract:', 1)[0]
+        live = ci.split('  live-smoke:', 1)[1].split('  windows:', 1)[0]
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.run_live_provider_smoke", live)
         self.assertIn('cargo test --locked', ci.split('  eval-rust:', 1)[1])
 

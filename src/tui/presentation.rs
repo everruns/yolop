@@ -6,7 +6,7 @@
 //! dependency so transcript wording and status values can be tested without a
 //! terminal buffer.
 
-use crate::config::{ApprovalMode, ApprovalPolicy, SandboxMode};
+use crate::config::ApprovalMode;
 use crate::tui::session_tasks_view::BackgroundCounts;
 use crate::tui::transcript::{Author, ChatLine, StreamKind, StreamPreview};
 use crate::version::VERSION_DETAILS;
@@ -121,7 +121,6 @@ pub(crate) struct PresentationState {
 pub(crate) struct StartupPresentation {
     pub workspace: String,
     pub repository: Option<RepositoryPulse>,
-    pub safety_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,7 +196,6 @@ impl Author {
             Author::Tool => "tool",
             Author::ToolDetail => "",
             Author::Stderr => "",
-            Author::Sandbox => "sandbox",
             Author::Diff => "diff",
             Author::Help => "system",
             Author::System => "system",
@@ -285,12 +283,6 @@ impl PresentationState {
             text: format!("Ready in {}", self.startup.workspace),
             tone: StartupLineTone::Muted,
         });
-        if let Some(warning) = &self.startup.safety_warning {
-            lines.push(PresentedStartupLine {
-                text: warning.clone(),
-                tone: StartupLineTone::Warning,
-            });
-        }
         lines.push(PresentedStartupLine {
             text: "type /help for commands · Ctrl+V to paste an image · Ctrl-C twice (or Ctrl-D) to exit"
                 .to_string(),
@@ -376,26 +368,8 @@ impl PresentationState {
     }
 }
 
-pub(crate) fn safety_status_label(
-    profile: Option<&str>,
-    approval_mode: ApprovalMode,
-    sandbox: SandboxMode,
-    approval_policy: ApprovalPolicy,
-) -> String {
-    let safety = if sandbox == SandboxMode::DangerFullAccess {
-        format!(
-            "{} · {} · UNSAFE HOST",
-            approval_mode.as_str(),
-            approval_policy.as_str()
-        )
-    } else {
-        format!(
-            "{} · {} · {}",
-            approval_mode.as_str(),
-            sandbox.as_str(),
-            approval_policy.as_str()
-        )
-    };
+pub(crate) fn safety_status_label(profile: Option<&str>, approval_mode: ApprovalMode) -> String {
+    let safety = approval_mode.as_str().to_string();
     match profile {
         Some(profile) => format!("profile {profile} · {safety}"),
         None => safety,
@@ -689,7 +663,6 @@ mod tests {
             startup: StartupPresentation {
                 workspace: "/work/yolop".to_string(),
                 repository: None,
-                safety_warning: None,
             },
             stream_preview: None,
             busy: false,
@@ -833,13 +806,8 @@ mod tests {
     #[test]
     fn safety_status_identifies_the_active_profile() {
         assert_eq!(
-            safety_status_label(
-                Some("deep-review"),
-                ApprovalMode::Protective,
-                SandboxMode::WorkspaceWrite,
-                ApprovalPolicy::OnRequest,
-            ),
-            "profile deep-review · protective · workspace-write · on-request"
+            safety_status_label(Some("deep-review"), ApprovalMode::Protective,),
+            "profile deep-review · protective"
         );
     }
 
@@ -885,22 +853,6 @@ mod tests {
             plain_transcript_line(&line),
             "tool › ✓ Bash `git status --short` exit=0"
         );
-    }
-
-    #[test]
-    fn presentation_distinguishes_stderr_detail_from_sandbox_notice() {
-        let stderr = present_transcript_line(&ChatLine {
-            author: Author::Stderr,
-            text: "stderr:\nOperation not permitted".to_string(),
-        });
-        let sandbox = present_transcript_line(&ChatLine {
-            author: Author::Sandbox,
-            text: "native sandbox likely blocked this operation".to_string(),
-        });
-
-        assert_eq!(stderr.label, None);
-        assert_eq!(sandbox.label, Some("sandbox"));
-        assert_eq!(sandbox.text, "native sandbox likely blocked this operation");
     }
 
     #[test]

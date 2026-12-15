@@ -75,16 +75,10 @@ class TestCommand(unittest.TestCase):
             agent = make_agent(Path(tmp), reasoning_effort="high; echo injected")
             self.assertIn("--reasoning-effort 'high; echo injected'", agent._command("go"))
 
-    def test_sandbox_is_off_unless_asked_for(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self.assertNotIn("--sandbox", make_agent(Path(tmp))._command("go"))
-            self.assertIn("--sandbox", make_agent(Path(tmp), sandbox=True)._command("go"))
-
     def test_string_kwargs_from_harbor_are_coerced(self):
-        # `--ak sandbox=false` arrives as the string "false", which is truthy.
+        # `--ak max_cost_usd=2.5` arrives as the string "2.5".
         with tempfile.TemporaryDirectory() as tmp:
-            agent = make_agent(Path(tmp), sandbox="false", max_cost_usd="2.5")
-        self.assertNotIn("--sandbox", agent._command("go"))
+            agent = make_agent(Path(tmp), max_cost_usd="2.5")
         self.assertEqual(agent._max_cost_usd, 2.5)
 
 

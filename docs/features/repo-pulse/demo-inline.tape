@@ -26,7 +26,7 @@ Env COLORTERM "truecolor"
 Env RUST_LOG "error"
 
 Hide
-Type "cargo build -q && docs/features/repo-pulse/demo-setup.sh && alias yolop='PATH=/tmp/yolop-repo-pulse-bin:$PATH target/debug/yolop --inline --sandbox -C /tmp/yolop-repo-pulse-demo --theme dracula --provider llmsim --session-dir /tmp/yolop-repo-pulse-sessions' && clear"
+Type "cargo build -q && docs/features/repo-pulse/demo-setup.sh && alias yolop='PATH=/tmp/yolop-repo-pulse-bin:$PATH target/debug/yolop --inline -C /tmp/yolop-repo-pulse-demo --theme dracula --provider llmsim --session-dir /tmp/yolop-repo-pulse-sessions' && clear"
 Enter
 Wait+Line@5m /[>$%#]/
 Show

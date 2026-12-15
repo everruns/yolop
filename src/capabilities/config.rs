@@ -673,12 +673,10 @@ fn is_profileable_target(target: &KeyTarget) -> bool {
         target,
         KeyTarget::DefaultProvider
             | KeyTarget::ApprovalMode
-            | KeyTarget::ApprovalPolicy
             | KeyTarget::ContinuationMaxTurns
             | KeyTarget::ContinuationMaxTokens
             | KeyTarget::ContinuationMaxSeconds
             | KeyTarget::Worktrees
-            | KeyTarget::Sandbox
             | KeyTarget::Model(_)
             | KeyTarget::BaseUrl(_)
     )
@@ -964,23 +962,6 @@ impl SetConfigTool {
                     mode.as_str()
                 )))
             }
-            KeyTarget::ApprovalPolicy => {
-                if clearing {
-                    self.settings.clear_approval_policy().map_err(map_err)?;
-                    return Ok(saved(
-                        "cleared approval_policy; inherited/default value is active".to_string(),
-                    ));
-                }
-                let policy = crate::config::ApprovalPolicy::parse(value).ok_or_else(|| {
-                    "approval_policy expects untrusted, on-failure, on-request, or never"
-                        .to_string()
-                })?;
-                self.settings.set_approval_policy(policy).map_err(map_err)?;
-                Ok(saved(format!(
-                    "approval_policy = {}; applies next run",
-                    policy.as_str()
-                )))
-            }
             KeyTarget::Worktrees => {
                 if clearing {
                     self.settings.clear_worktrees_mode().map_err(map_err)?;
@@ -995,28 +976,6 @@ impl SetConfigTool {
                     "worktrees = {}; applies to new sessions and future turns",
                     mode.as_str()
                 )))
-            }
-            KeyTarget::Sandbox => {
-                if clearing {
-                    self.settings.clear_sandbox_mode().map_err(map_err)?;
-                    return Ok(saved(
-                        "cleared sandbox_mode; inherited/default value applies next run"
-                            .to_string(),
-                    ));
-                }
-                let mode = crate::config::SandboxMode::parse(value).ok_or_else(|| {
-                    "sandbox_mode expects read-only, workspace-write, or danger-full-access"
-                        .to_string()
-                })?;
-                self.settings.set_sandbox_mode(mode).map_err(map_err)?;
-                if mode == crate::config::SandboxMode::DangerFullAccess {
-                    Ok(saved("sandbox_mode = danger-full-access; DANGER: next run uses UNSAFE HOST execution with unrestricted file, process, and network access".to_string()))
-                } else {
-                    Ok(saved(format!(
-                        "sandbox_mode = {}; applies next run",
-                        mode.as_str()
-                    )))
-                }
             }
             KeyTarget::Theme => {
                 if clearing {
@@ -1677,25 +1636,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_routes_hard_approval_policy() {
-        let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
-        let result = tool
-            .execute(json!({ "key": "approval_policy", "value": "on-failure" }))
-            .await;
-        assert!(matches!(result, ToolExecutionResult::Success(_)));
-        assert_eq!(
-            settings.snapshot().approval_policy(),
-            crate::config::ApprovalPolicy::OnFailure
-        );
-
-        let bad = tool
-            .execute(json!({ "key": "approval_policy", "value": "sometimes" }))
-            .await;
-        assert!(matches!(bad, ToolExecutionResult::ToolError(_)));
-    }
-
-    #[tokio::test]
     async fn config_cli_preserves_integer_and_boolean_scalar_values() {
         let (tmp, settings) = store();
         let capability = ConfigCapability {
@@ -1790,31 +1730,6 @@ mod tests {
             .execute(json!({ "key": "proactive_wake", "value": "maybe" }))
             .await;
         assert!(matches!(bad, ToolExecutionResult::ToolError(_)));
-    }
-
-    #[tokio::test]
-    async fn set_config_requires_explicit_unsafe_sandbox_opt_out_and_warns() {
-        let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
-        let result = tool
-            .execute(json!({ "key": "sandbox", "value": "off" }))
-            .await;
-        let ToolExecutionResult::Success(message) = result else {
-            panic!("expected success");
-        };
-        assert!(message.to_string().contains("DANGER"), "{message}");
-        assert!(message.to_string().contains("UNSAFE HOST"), "{message}");
-        assert_eq!(
-            settings.snapshot().sandbox_mode(),
-            crate::config::SandboxMode::DangerFullAccess
-        );
-
-        tool.execute(json!({ "key": "containment", "value": "clear" }))
-            .await;
-        assert_eq!(
-            settings.snapshot().sandbox_mode(),
-            crate::config::SandboxMode::DangerFullAccess
-        );
     }
 
     #[tokio::test]

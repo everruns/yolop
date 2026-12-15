@@ -133,9 +133,9 @@ terminal reports that focus is elsewhere, at most one every two seconds.
 Unknown focus suppresses alerts. Notifications say what happened, such as
 "Turn completed", never prompts, commands or results. The visible inbox remains available on every terminal.
 
-`/permissions` explains the effective sandbox, network policy and write roots.
-Select a session grant and press **Delete** to revoke it for future requests.
-Already running work continues; grants do not replace the native sandbox policy.
+`/permissions` shows the approval mode, notes that shell commands run on the
+host without containment, and lists session grants. Select a grant and press
+**Delete** to revoke it for future requests. Already running work continues.
 
 ## Manage sessions and navigate dialogs
 
