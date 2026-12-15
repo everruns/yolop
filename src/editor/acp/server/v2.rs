@@ -274,7 +274,11 @@ impl Link {
         });
         if let Some(streamed) = terminal {
             let result = tool_result_value(data);
-            let (captured, exit_code) = activity::shell_result(result.as_ref());
+            let (captured, payload_exit) = activity::shell_result(result.as_ref());
+            let exit_code = data
+                .command_outcome
+                .map(|outcome| i64::from(outcome.exit_code))
+                .or(payload_exit);
             let output = if streamed.is_empty() {
                 captured
             } else {
