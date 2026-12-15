@@ -104,10 +104,6 @@ fn ember_free_target(opted_in: bool) -> Target {
     target.available(available)
 }
 
-fn requires_workspace_sandbox(target: &Target) -> bool {
-    target.provider == "openrouter" && target.model == EMBER_FREE_MODEL
-}
-
 /// The model matrix. Every target gates on its provider key env var and is
 /// skipped (not failed) when it is missing, so a keyless `mira run` is a
 /// no-op rather than a wall of failures.
@@ -3816,17 +3812,11 @@ async fn run_yolop(sample: Sample, cx: RunCx) -> Transcript {
     let management_case = sample.tags.iter().any(|tag| tag == "management");
     let global_config_dir = management_case.then(host_global_config_dir);
     let global_config_before = global_config_dir.as_deref().map(config_tree_fingerprint);
-    if management_case {
-        // Management mutations run against an isolated identity. Full access
-        // avoids an interactive approval prompt while the endpoint still owns
-        // parsing, routing, and state changes.
-        settings.push_str("sandbox_mode = \"danger-full-access\"\n");
-        if sample.id == "management-live-model-switch" {
-            settings.push_str(&format!(
-                "\n[[models]]\nprovider = {:?}\nmodel = {:?}\nlabel = \"management-current\"\n",
-                cx.target.provider, cx.target.model
-            ));
-        }
+    if sample.id == "management-live-model-switch" {
+        settings.push_str(&format!(
+            "\n[[models]]\nprovider = {:?}\nmodel = {:?}\nlabel = \"management-current\"\n",
+            cx.target.provider, cx.target.model
+        ));
     }
 
     // Isolated per-case dirs: `work` is the workspace yolop edits (seeded from
@@ -3870,9 +3860,6 @@ async fn run_yolop(sample: Sample, cx: RunCx) -> Transcript {
         .arg(work.path())
         .arg("--provider")
         .arg(&cx.target.provider);
-    if requires_workspace_sandbox(&cx.target) {
-        cmd.arg("--sandbox");
-    }
     if !cx.target.model.is_empty() {
         cmd.arg("--model").arg(cli_model_argument(&cx.target));
     }
@@ -5593,18 +5580,6 @@ mod tests {
         let target = ember_free_target(false);
         assert!(!target.available);
         assert_eq!(target.label, EMBER_FREE_LABEL);
-        assert!(requires_workspace_sandbox(&target));
-        assert!(requires_workspace_sandbox(&target.clone().label("renamed")));
-        assert!(!requires_workspace_sandbox(&Target::new(
-            EMBER_FREE_LABEL,
-            "openrouter",
-            "meta/muse-ember-1.1",
-        )));
-        assert!(!requires_workspace_sandbox(&Target::new(
-            EMBER_FREE_LABEL,
-            "meta",
-            EMBER_FREE_MODEL,
-        )));
         assert_eq!(
             cli_model_argument(&target),
             "openrouter/meta/muse-ember-1.1:free"

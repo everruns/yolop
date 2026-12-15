@@ -27,7 +27,6 @@ pub(crate) const PROFILES_CAPABILITY_ID: &str = "profiles";
 pub(crate) const PROFILES_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: PROFILES_CAPABILITY_ID,
     cli_subcommand: PROFILES_CAPABILITY_ID,
-    read_only_operations: &["list", "show"],
     summary: "list, show, create, and delete named configuration profiles",
 };
 

@@ -197,8 +197,7 @@ Workspace hooks therefore require explicit trust:
 - When a file is skipped the user is told once: a system line in the TUI, a
   stderr line in `--print`, a warning in the log for ACP and serve. The notice
   names the file and the trust command. `config hooks list` reports the skip.
-- The record lives outside every workspace: no repository can ship one, and a
-  sandboxed session cannot write it.
+- The record lives outside every workspace, so no repository can ship one.
 
 A CLI command was chosen over a startup prompt: trust must come from outside
 the session the hooks would run in, `-p` and ACP runs have no one to ask, and a
@@ -241,8 +240,8 @@ Follow-up:
 
 - Add more embedded hook recipes once the minimal tool
   surface has settled.
-- Run `session_start` hooks under the configured sandbox with a scrubbed
-  environment; trusted hooks still get the full host environment today.
+- Run `session_start` hooks with a scrubbed environment; trusted hooks still
+  get the full host environment today.
 
 ## Non-goals
 

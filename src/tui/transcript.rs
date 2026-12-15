@@ -29,7 +29,6 @@ pub enum Author {
     Tool,
     ToolDetail,
     Stderr,
-    Sandbox,
     Diff,
     Help,
     System,
@@ -345,12 +344,6 @@ fn append_bash_diagnostics(lines: &mut Vec<ChatLine>, result: &Value) {
         lines.push(ChatLine {
             author: Author::Stderr,
             text: format!("stderr:\n{stderr}"),
-        });
-    }
-    if result.get("sandbox_denial").and_then(Value::as_str) == Some("likely") {
-        lines.push(ChatLine {
-            author: Author::Sandbox,
-            text: "native sandbox likely blocked this operation".into(),
         });
     }
 }
@@ -944,12 +937,6 @@ fn shell_success_lines(value: &Value) -> Vec<ChatLine> {
             text: notice.to_string(),
         });
     }
-    if value.get("sandbox_denial").and_then(Value::as_str) == Some("likely") {
-        out.push(ChatLine {
-            author: Author::Sandbox,
-            text: "native sandbox likely blocked this operation".into(),
-        });
-    }
     if value
         .get("truncated")
         .and_then(Value::as_bool)
@@ -1175,27 +1162,21 @@ mod tests {
     }
 
     #[test]
-    fn shell_denial_distinguishes_stderr_and_explains_native_sandbox() {
+    fn shell_failure_renders_stderr_as_its_own_line() {
         let lines = shell_success_lines(&json!({
             "exit_code": 1,
             "success": false,
             "stdout": "",
-            "stderr": "touch: /outside: Operation not permitted\n",
-            "sandbox": "native",
-            "sandbox_denial": "likely"
+            "stderr": "touch: /outside: Operation not permitted\n"
         }));
 
         assert!(lines.iter().any(|line| {
             line.author == Author::Stderr && line.text.contains("Operation not permitted")
         }));
-        assert!(lines.iter().any(|line| {
-            line.author == Author::Sandbox
-                && line.text == "native sandbox likely blocked this operation"
-        }));
     }
 
     #[test]
-    fn model_bash_denial_renders_stderr_and_sandbox_explanation() {
+    fn model_bash_failure_renders_stderr() {
         let data = ToolCompletedData::success(
             "call-1".into(),
             "bash".into(),
@@ -1204,9 +1185,7 @@ mod tests {
                     "command": "touch /outside",
                     "exit_code": 1,
                     "success": false,
-                    "stderr": "touch: Operation not permitted",
-                    "sandbox": "native",
-                    "sandbox_denial": "likely"
+                    "stderr": "touch: Operation not permitted"
                 })
                 .to_string(),
             )],
@@ -1221,7 +1200,6 @@ mod tests {
         let lines = lines_for_event(&event);
 
         assert!(lines.iter().any(|line| line.author == Author::Stderr));
-        assert!(lines.iter().any(|line| line.author == Author::Sandbox));
     }
 
     #[test]

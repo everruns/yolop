@@ -150,7 +150,7 @@ approvals (`/setup approval <protective|normal|off>`), providers (`/setup`,
 
 ## Further reading
 
-- [Approvals](approvals.md) and [Sandboxing](sandboxing/sandboxing.md)
+- [Approvals](approvals.md) and [Shell isolation](sandboxing/sandboxing.md)
 - [Repo map](repo-map/repo-map.md)
 - [Parallel sub-agents](subagents/subagents.md)
 - [Hooks](hooks.md)

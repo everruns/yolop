@@ -182,9 +182,8 @@ success. Yolop adds no local outcome remapping.
 
 ## Safety
 
-`spawn_background{bash}` runs through the same sandbox provider as the `bash`
-tool, so it inherits both containment and approval policy; there is no separate
-background approval gate. The implemented [`sandboxing`](./sandboxing.md)
-boundary routes foreground, direct, and background shell execution through one
-environment so detached work cannot bypass isolation. Concurrency is bounded
+`spawn_background{bash}` runs through the same shell path as the `bash` tool,
+so it inherits the process-control guard and soft approval; there is no
+separate background approval gate. Like every Yolop shell, it runs on the host
+uncontained (see [shell execution](./sandboxing.md)). Concurrency is bounded
 by Everruns' per-worker / per-session background-run limits.

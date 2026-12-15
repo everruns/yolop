@@ -190,7 +190,7 @@ pub(super) fn draw_themed(f: &mut Frame, area: Rect, app: &mut App, theme: tuika
 
 pub(super) fn draw_approval(f: &mut Frame, area: Rect, app: &mut App) -> bool {
     let Some(request) = app
-        .pending_sandbox_approval
+        .pending_hard_approval
         .as_ref()
         .and_then(|pending| pending.request.as_ref())
     else {

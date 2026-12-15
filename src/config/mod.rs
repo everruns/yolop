@@ -77,94 +77,6 @@ impl std::fmt::Display for WorktreesMode {
     }
 }
 
-/// Filesystem and network containment used for arbitrary shell commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SandboxMode {
-    /// Host reads plus private-temp writes; workspace writes and network denied.
-    ReadOnly,
-    /// Host reads plus workspace/private-temp writes; network denied.
-    WorkspaceWrite,
-    /// Explicitly run commands directly on the host. Dangerous.
-    #[default]
-    DangerFullAccess,
-}
-
-impl SandboxMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-            Self::DangerFullAccess => "danger-full-access",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "read-only" | "readonly" => Some(Self::ReadOnly),
-            "workspace-write" | "workspace" | "native" | "on" | "default" => {
-                Some(Self::WorkspaceWrite)
-            }
-            "danger-full-access" | "full-access" | "off" | "none" | "disabled" | "unsafe-host" => {
-                Some(Self::DangerFullAccess)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl std::str::FromStr for SandboxMode {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw).ok_or_else(|| {
-            format!(
-                "unknown sandbox mode `{raw}`; expected read-only, workspace-write, or danger-full-access"
-            )
-        })
-    }
-}
-
-/// When a shell command must stop for explicit user approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ApprovalPolicy {
-    /// Ask before commands outside Yolop's conservative read-only allowlist.
-    Untrusted,
-    /// Try inside the sandbox, then ask before retrying a sandbox denial with full access.
-    OnFailure,
-    /// Work inside the sandbox and ask only when the model requests full access.
-    #[default]
-    OnRequest,
-    /// Never prompt or grant full-access escalation.
-    Never,
-}
-
-impl ApprovalPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Untrusted => "untrusted",
-            Self::OnFailure => "on-failure",
-            Self::OnRequest => "on-request",
-            Self::Never => "never",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "untrusted" => Some(Self::Untrusted),
-            "on-failure" | "on_failure" => Some(Self::OnFailure),
-            "on-request" | "on_request" | "auto" | "default" => Some(Self::OnRequest),
-            "never" => Some(Self::Never),
-            _ => None,
-        }
-    }
-}
-
-impl std::fmt::Display for ApprovalPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// running critical actions. Soft approval is prompt-engineering, not a
 /// hard gate: the chosen level is injected into the system prompt so the
 /// model itself decides when to ask, batches safe calls, and the user
@@ -247,8 +159,6 @@ pub struct Settings {
     /// Soft-approval paranoia level, injected into the system prompt each
     /// turn. Central, cross-session, surfaced in the status bar.
     pub approval_mode: ApprovalMode,
-    /// Hard shell escalation policy, independent from soft approval.
-    pub approval_policy: ApprovalPolicy,
     /// Whether the TUI auto-starts a turn when a background task finishes while
     /// idle (proactive wake). On by default; disable for a quieter session.
     pub proactive_wake: bool,
@@ -265,8 +175,6 @@ pub struct Settings {
     pub acp_setup_page: bool,
     /// Git worktree isolation for code changes (`auto`, `always`, `off`).
     pub worktrees: WorktreesMode,
-    /// Sandbox boundary for arbitrary shell commands.
-    pub sandbox: SandboxMode,
     /// Interactive-TUI color theme: `yolop` (yolop's own palette) or a bundled
     /// tuika preset name. `None` means the default (yolop's palette). The
     /// `--theme` flag overrides this for a single run.
@@ -313,14 +221,12 @@ impl Default for Settings {
             codex_auth: None,
             attribution: true,
             approval_mode: ApprovalMode::Normal,
-            approval_policy: ApprovalPolicy::OnRequest,
             proactive_wake: true,
             continuation_max_turns: 5,
             continuation_max_tokens: 256_000,
             continuation_max_seconds: 600,
             acp_setup_page: false,
             worktrees: WorktreesMode::Auto,
-            sandbox: SandboxMode::DangerFullAccess,
             theme: None,
             chatgpt_client_id: None,
             chatgpt_sign_in: None,
@@ -353,11 +259,6 @@ impl Settings {
             .and_then(Value::as_str)
             .and_then(ApprovalMode::parse)
             .unwrap_or_default();
-        let approval_policy = table
-            .get("approval_policy")
-            .and_then(Value::as_str)
-            .and_then(ApprovalPolicy::parse)
-            .unwrap_or_default();
         let proactive_wake = table
             .get("proactive_wake")
             .and_then(Value::as_bool)
@@ -370,12 +271,6 @@ impl Settings {
             .get("worktrees")
             .and_then(Value::as_str)
             .and_then(WorktreesMode::parse)
-            .unwrap_or_default();
-        let sandbox = table
-            .get("sandbox_mode")
-            .or_else(|| table.get("sandbox"))
-            .and_then(Value::as_str)
-            .and_then(SandboxMode::parse)
             .unwrap_or_default();
         let theme = table
             .get("theme")
@@ -437,7 +332,6 @@ impl Settings {
             codex_auth,
             attribution,
             approval_mode,
-            approval_policy,
             proactive_wake,
             continuation_max_turns: positive_integer(table, "continuation_max_turns")
                 .unwrap_or(Self::default().continuation_max_turns),
@@ -447,7 +341,6 @@ impl Settings {
                 .unwrap_or(Self::default().continuation_max_seconds),
             acp_setup_page,
             worktrees,
-            sandbox,
             theme,
             chatgpt_client_id,
             chatgpt_sign_in,
@@ -502,22 +395,10 @@ impl Settings {
                 Value::String(self.approval_mode.as_str().to_string()),
             );
         }
-        if self.approval_policy != ApprovalPolicy::OnRequest {
-            table.insert(
-                "approval_policy".to_string(),
-                Value::String(self.approval_policy.as_str().to_string()),
-            );
-        }
         if self.worktrees != WorktreesMode::Auto {
             table.insert(
                 "worktrees".to_string(),
                 Value::String(self.worktrees.as_str().to_string()),
-            );
-        }
-        if self.sandbox != SandboxMode::DangerFullAccess {
-            table.insert(
-                "sandbox_mode".to_string(),
-                Value::String(self.sandbox.as_str().to_string()),
             );
         }
         // Only persist a real selection; `yolop`/unset both mean the default.
@@ -641,10 +522,6 @@ impl Settings {
         self.approval_mode
     }
 
-    pub fn approval_policy(&self) -> ApprovalPolicy {
-        self.approval_policy
-    }
-
     pub fn proactive_wake_enabled(&self) -> bool {
         self.proactive_wake
     }
@@ -655,10 +532,6 @@ impl Settings {
 
     pub fn worktrees_mode(&self) -> WorktreesMode {
         self.worktrees
-    }
-
-    pub fn sandbox_mode(&self) -> SandboxMode {
-        self.sandbox
     }
 
     /// The persisted TUI theme name, if the user selected a non-default one.
@@ -1129,12 +1002,10 @@ impl SettingsStore {
         let overridden = match target {
             schema::KeyTarget::DefaultProvider => overlay.default_provider.is_some(),
             schema::KeyTarget::ApprovalMode => overlay.approval_mode.is_some(),
-            schema::KeyTarget::ApprovalPolicy => overlay.approval_policy.is_some(),
             schema::KeyTarget::ContinuationMaxTurns => overlay.continuation_max_turns.is_some(),
             schema::KeyTarget::ContinuationMaxTokens => overlay.continuation_max_tokens.is_some(),
             schema::KeyTarget::ContinuationMaxSeconds => overlay.continuation_max_seconds.is_some(),
             schema::KeyTarget::Worktrees => overlay.worktrees.is_some(),
-            schema::KeyTarget::Sandbox => overlay.sandbox.is_some(),
             schema::KeyTarget::Model(provider) => overlay.default_models.contains_key(provider),
             schema::KeyTarget::Models => !overlay.models.is_empty(),
             schema::KeyTarget::BaseUrl(provider) => overlay.base_urls.contains_key(provider),
@@ -1352,20 +1223,6 @@ impl SettingsStore {
         )
     }
 
-    pub fn set_approval_policy(&self, policy: ApprovalPolicy) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.approval_policy = policy,
-            |profile| profile.approval_policy = Some(policy),
-        )
-    }
-
-    pub fn clear_approval_policy(&self) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.approval_policy = ApprovalPolicy::OnRequest,
-            |profile| profile.approval_policy = None,
-        )
-    }
-
     pub fn set_worktrees_mode(&self, mode: WorktreesMode) -> Result<()> {
         self.update_profileable(
             |settings| settings.worktrees = mode,
@@ -1377,20 +1234,6 @@ impl SettingsStore {
         self.update_profileable(
             |settings| settings.worktrees = WorktreesMode::Auto,
             |profile| profile.worktrees = None,
-        )
-    }
-
-    pub fn set_sandbox_mode(&self, mode: SandboxMode) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.sandbox = mode,
-            |profile| profile.sandbox = Some(mode),
-        )
-    }
-
-    pub fn clear_sandbox_mode(&self) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.sandbox = SandboxMode::DangerFullAccess,
-            |profile| profile.sandbox = None,
         )
     }
 
@@ -1841,7 +1684,7 @@ mod tests {
             .set_capability_enabled("ext:notes", true)
             .expect("enable globally");
 
-        let store = store_with_profile(dir, "triage", "approval_policy = 'never'\n");
+        let store = store_with_profile(dir, "triage", "approval_mode = 'off'\n");
         assert!(
             store
                 .set_capability_enabled("ext:notes", false)
@@ -1873,7 +1716,7 @@ mod tests {
         let written = std::fs::read_to_string(dir.join("profiles").join("triage.toml"))
             .expect("read profile");
         assert!(written.contains("ext:triage"), "{written}");
-        assert!(written.contains("approval_policy"), "{written}");
+        assert!(written.contains("approval_mode"), "{written}");
     }
 
     #[test]
@@ -1953,18 +1796,18 @@ mod tests {
         let profile_path = profile_dir.join("review.toml");
         std::fs::write(
             &settings_path,
-            "default_provider = 'anthropic'\napproval_policy = 'untrusted'\n[tokens]\nopenai = 'global-secret'\n",
+            "default_provider = 'anthropic'\napproval_mode = 'protective'\n[tokens]\nopenai = 'global-secret'\n",
         )
         .unwrap();
         std::fs::write(
             &profile_path,
-            "default_provider = 'openai'\napproval_policy = 'never'\nfuture_setting = 'preserved'\n",
+            "default_provider = 'openai'\napproval_mode = 'off'\nfuture_setting = 'preserved'\n",
         )
         .unwrap();
 
         let store = SettingsStore::open_with_profile(settings_path.clone(), "review").unwrap();
         assert_eq!(store.snapshot().default_provider.as_deref(), Some("openai"));
-        assert_eq!(store.snapshot().approval_policy(), ApprovalPolicy::Never);
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Off);
         assert_eq!(
             store.source_for(&schema::KeyTarget::DefaultProvider),
             "profile:review"
@@ -1973,22 +1816,16 @@ mod tests {
         store
             .set_model("openai".to_string(), "gpt-5.6 high".to_string())
             .unwrap();
-        store.clear_approval_policy().unwrap();
-        assert_eq!(
-            store.snapshot().approval_policy(),
-            ApprovalPolicy::Untrusted
-        );
+        store.clear_approval_mode().unwrap();
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Protective);
 
         let profile = std::fs::read_to_string(&profile_path).unwrap();
         assert!(profile.contains("openai = \"gpt-5.6 high\""));
         assert!(!profile.contains("global-secret"));
         assert!(!profile.contains("tokens"));
-        assert!(!profile.contains("approval_policy"));
+        assert!(!profile.contains("approval_mode"));
         assert!(profile.contains("future_setting = \"preserved\""));
-        assert_eq!(
-            store.source_for(&schema::KeyTarget::ApprovalPolicy),
-            "global"
-        );
+        assert_eq!(store.source_for(&schema::KeyTarget::ApprovalMode), "global");
         let base = std::fs::read_to_string(settings_path).unwrap();
         assert!(base.contains("global-secret"));
         assert!(!base.contains("gpt-5.6 high"));
@@ -2082,70 +1919,6 @@ mod tests {
             SettingsStore::open(path)
                 .snapshot()
                 .acp_setup_page_enabled()
-        );
-    }
-
-    #[test]
-    fn sandbox_defaults_to_full_access_and_workspace_write_round_trips() {
-        let settings = Settings::from_table(&Table::new());
-        assert_eq!(settings.sandbox_mode(), SandboxMode::DangerFullAccess);
-        assert!(!settings.to_table().contains_key("sandbox_mode"));
-
-        let tmp = tempfile::tempdir().expect("tmp");
-        let path = tmp.path().join("settings.toml");
-        let store = SettingsStore::open(path.clone());
-        store
-            .set_sandbox_mode(SandboxMode::WorkspaceWrite)
-            .expect("save");
-        assert!(
-            std::fs::read_to_string(&path)
-                .expect("read")
-                .contains("sandbox_mode = \"workspace-write\"")
-        );
-        assert_eq!(
-            SettingsStore::open(path).snapshot().sandbox_mode(),
-            SandboxMode::WorkspaceWrite
-        );
-    }
-
-    #[test]
-    fn sandbox_and_approval_policy_parse_codex_matrix_and_legacy_aliases() {
-        assert_eq!(SandboxMode::parse("read-only"), Some(SandboxMode::ReadOnly));
-        assert_eq!(
-            SandboxMode::parse("native"),
-            Some(SandboxMode::WorkspaceWrite)
-        );
-        assert_eq!(
-            SandboxMode::parse("off"),
-            Some(SandboxMode::DangerFullAccess)
-        );
-        assert_eq!(
-            ApprovalPolicy::parse("on-failure"),
-            Some(ApprovalPolicy::OnFailure)
-        );
-        assert_eq!(ApprovalPolicy::parse("never"), Some(ApprovalPolicy::Never));
-    }
-
-    #[test]
-    fn approval_policy_defaults_to_on_request_and_round_trips() {
-        let settings = Settings::from_table(&Table::new());
-        assert_eq!(settings.approval_policy(), ApprovalPolicy::OnRequest);
-        assert!(!settings.to_table().contains_key("approval_policy"));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("settings.toml");
-        let store = SettingsStore::open(path.clone());
-        store
-            .set_approval_policy(ApprovalPolicy::OnFailure)
-            .unwrap();
-        assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("approval_policy = \"on-failure\"")
-        );
-        assert_eq!(
-            SettingsStore::open(path).snapshot().approval_policy(),
-            ApprovalPolicy::OnFailure
         );
     }
 
@@ -2723,16 +2496,13 @@ Authorization = "Bearer ${LINEAR_API_KEY}"
     #[test]
     fn hot_reload_picks_up_external_profile_edits() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let store = store_with_profile(tmp.path(), "triage", "approval_policy = 'never'\n");
-        assert_eq!(store.snapshot().approval_policy(), ApprovalPolicy::Never);
+        let store = store_with_profile(tmp.path(), "triage", "approval_mode = 'off'\n");
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Off);
         std::fs::write(
             tmp.path().join("profiles").join("triage.toml"),
-            "approval_policy = 'untrusted'\n",
+            "approval_mode = 'protective'\n",
         )
         .expect("write");
-        assert_eq!(
-            store.snapshot().approval_policy(),
-            ApprovalPolicy::Untrusted
-        );
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Protective);
     }
 }

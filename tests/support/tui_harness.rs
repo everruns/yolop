@@ -42,8 +42,6 @@ pub struct TuiSpawnOptions {
     pub compact_work: bool,
     /// Workspace passed through `-C`; useful for real-binary containment tests.
     pub workspace: Option<PathBuf>,
-    /// Enable shell sandboxing for this process.
-    pub sandbox: bool,
     /// Tracing filter passed to the spawned binary.
     pub rust_log: Option<String>,
     pub editor: Option<String>,
@@ -60,7 +58,6 @@ impl Default for TuiSpawnOptions {
             inline: true,
             compact_work: false,
             workspace: None,
-            sandbox: false,
             rust_log: None,
             editor: None,
         }
@@ -271,9 +268,6 @@ pub fn spawn_tui_llmsim_with_settings(
     }
     if !options.inline && !options.compact_work {
         cmd.arg("--no-compact-work");
-    }
-    if options.sandbox {
-        cmd.arg("--sandbox");
     }
     if let Some(workspace) = options.workspace {
         cmd.arg("-C");

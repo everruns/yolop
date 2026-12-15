@@ -134,10 +134,10 @@ are owner-only from first publication, including a child's initial inbox before
 its workspace metadata exists. Publishers sync records before acknowledging
 durable transport writes; on Unix they also sync directory entries.
 
-## Escalations from headless threads
+## Hard approvals from headless threads
 
-A headless thread has no prompt surface, so its sandbox escalations are put to
-its coordinator. The thread's gate files the request under the
+A headless thread has no prompt surface, so its hard approval requests (durable
+memory changes) are put to its coordinator. The thread's gate files the request under the
 coordinator's `approvals/` folder and waits; the coordinator's host, on each supervision pass, asks the person
 through its own approval prompt, labelled with the thread, and writes the
 answer back. The thread's gate applies the answer, so approving "for this
@@ -190,8 +190,8 @@ supervising coordinator.
 ## Safety constraints
 
 - Coordination never widens authority: a thread has the coordinator's profile,
-  sandbox, and approval policy.
-- A headless thread's sandbox escalations are asked by its coordinator's host
+  and approval mode.
+- A headless thread's hard approval requests are asked by its coordinator's host
   and denied where that host cannot ask; other headless hosts deny them, as in
   `--print`.
 - Message text is bounded (32 KiB) before storage or prompt construction.
@@ -217,7 +217,7 @@ exception, the coordinator not waking itself, yield-on-open, the
 `sessions live` and `sessions send` CLI, stopping a dead host's command groups
 (and never a live host's or a reused pid's), background work that outlived its
 command (and never members outside the leader's session), a thread's
-escalation asked and answered by its coordinator (denied without a prompt
+hard approval asked and answered by its coordinator (denied without a prompt
 surface, on opening the thread, and never asked for a dead host), legacy
 approval records failing closed, a thread's
 own worktree, the `THREADS` board and opening a thread from it, and a decision

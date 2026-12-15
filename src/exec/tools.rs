@@ -4,14 +4,11 @@
 // capability now that yolop selects `RealDiskFileStore` through its platform
 // filesystem factory. The bash tool stays custom because the built-in `virtual_bash`
 // runs commands against the VFS, not against the real workspace, and the
-// security model for real child processes needs yolop-specific containment,
-// timeout, and output policy.
+// real child processes need yolop-specific timeout, cancellation, and output
+// policy.
 
-use crate::config::{ApprovalPolicy, SandboxMode};
-use crate::exec::sandbox::SandboxProvider;
 use crate::exec::shell_policy::command_can_signal_yolop;
 use crate::exec::workspace_host::WorkspaceHost;
-use crate::sandbox_approval::{ApprovalGate, ApprovalRequest, ApprovalScope};
 use async_trait::async_trait;
 use everruns_contracts::ToolHints;
 use everruns_core::exec_tool_result::ExecToolResultPayload;
@@ -58,9 +55,6 @@ fn command_result_preview(command: &str) -> &str {
 
 pub struct BashTool {
     ws: Workspace,
-    sandbox: Arc<dyn SandboxProvider>,
-    approval_policy: ApprovalPolicy,
-    approval_gate: Arc<ApprovalGate>,
     control: Option<Arc<dyn crate::control::ControlService>>,
     foreground_timeout_secs: u64,
     background_timeout_secs: u64,
@@ -106,7 +100,6 @@ struct BashRunOutput {
     out_truncated: bool,
     err_truncated: bool,
     duration: Duration,
-    sandbox_mode: SandboxMode,
 }
 
 // Bound the encoded result, not just raw text: JSON escaping can multiply
@@ -132,14 +125,6 @@ fn bounded_exec_payload(output: &BashRunOutput, mode: &str) -> ExecToolResultPay
     payload
 }
 
-fn likely_sandbox_denial(mode: SandboxMode, exit_code: i32, stderr: &str) -> bool {
-    if mode == SandboxMode::DangerFullAccess || exit_code == 0 {
-        return false;
-    }
-    let stderr = stderr.to_ascii_lowercase();
-    stderr.contains("operation not permitted") || stderr.contains("permission denied")
-}
-
 fn command_failure_hint(exit_code: i32, stderr: &str) -> Option<&'static str> {
     (exit_code == 127 && stderr.to_ascii_lowercase().contains("command not found")).then_some(
         "Command not found. Use a built-in tool when available (for repository search, use \
@@ -150,35 +135,9 @@ fn command_failure_hint(exit_code: i32, stderr: &str) -> Option<&'static str> {
 }
 
 impl BashTool {
-    #[cfg(test)]
     pub fn new(ws: Workspace) -> Self {
-        // Linux's native provider re-execs the yolop binary. Unit tests run in
-        // the libtest harness, so its real-binary contract lives in
-        // tests/integration.rs instead.
-        let mode = if cfg!(target_os = "linux") {
-            SandboxMode::DangerFullAccess
-        } else {
-            SandboxMode::WorkspaceWrite
-        };
-        Self::with_policy(
-            ws,
-            crate::exec::sandbox::provider(mode),
-            ApprovalPolicy::Never,
-            ApprovalGate::deny(),
-        )
-    }
-
-    pub(crate) fn with_policy(
-        ws: Workspace,
-        sandbox: Arc<dyn SandboxProvider>,
-        approval_policy: ApprovalPolicy,
-        approval_gate: Arc<ApprovalGate>,
-    ) -> Self {
         Self {
             ws,
-            sandbox,
-            approval_policy,
-            approval_gate,
             control: None,
             foreground_timeout_secs: 120,
             background_timeout_secs: 24 * 60 * 60,
@@ -206,7 +165,6 @@ impl BashTool {
         &self,
         command: &str,
         sink: Option<Arc<dyn BackgroundEventSink>>,
-        sandbox: &Arc<dyn SandboxProvider>,
         cancel: Option<&CancellationToken>,
     ) -> Result<BashRunOutput, ToolExecutionResult> {
         let cwd = match self.ws.host.spawn_cwd() {
@@ -218,7 +176,6 @@ impl BashTool {
         let timeout_secs = self.timeout_secs(sink.is_some());
         let timeout = Duration::from_secs(timeout_secs);
         let max_bytes = self.max_output_bytes;
-        let sandbox_mode = sandbox.mode();
 
         if let Some(sink) = &sink {
             let _ = sink.status("Running bash command").await;
@@ -228,18 +185,13 @@ impl BashTool {
         // reaped when the owning future is dropped.
         let control_endpoint = if let Some(control) = &self.control {
             Some(
-                crate::control::ControlEndpoint::start(
-                    control.clone(),
-                    self.approval_policy,
-                    self.approval_gate.clone(),
-                    sandbox_mode,
-                )
-                .await
-                .map_err(|error| {
-                    ToolExecutionResult::tool_error(format!(
-                        "attached control setup failed: {error:#}"
-                    ))
-                })?,
+                crate::control::ControlEndpoint::start(control.clone())
+                    .await
+                    .map_err(|error| {
+                        ToolExecutionResult::tool_error(format!(
+                            "attached control setup failed: {error:#}"
+                        ))
+                    })?,
             )
         } else {
             None
@@ -247,18 +199,12 @@ impl BashTool {
         let attached_script = control_endpoint
             .as_ref()
             .map(|endpoint| endpoint.wrap_shell_script(command));
-        let mut process = sandbox
-            .command(
-                &cwd,
-                attached_script.as_deref().unwrap_or(command),
-                control_endpoint.as_ref(),
-            )
-            .map_err(|e| ToolExecutionResult::tool_error(format!("sandbox setup failed: {e:#}")))?;
-        if let (Some(endpoint), Some(host)) = (&control_endpoint, process.host_mut()) {
-            endpoint.apply_to(host);
+        let mut process =
+            crate::exec::shell::command(&cwd, attached_script.as_deref().unwrap_or(command));
+        if let Some(endpoint) = &control_endpoint {
+            endpoint.apply_to(&mut process);
         }
-        let mut child = process
-            .spawn()
+        let mut child = crate::exec::shell::spawn(process)
             .map_err(|e| ToolExecutionResult::tool_error(format!("spawn failed: {e}")))?;
         #[cfg(unix)]
         let mut group = CommandProcessGroup::new(child.id().map(|id| id as i32));
@@ -360,43 +306,13 @@ impl BashTool {
             out_truncated,
             err_truncated,
             duration: start.elapsed(),
-            sandbox_mode,
         })
     }
 
-    async fn request_approval(
-        &self,
-        command: &str,
-        reason: String,
-        full_access: bool,
-    ) -> Result<(), ToolExecutionResult> {
-        let request = ApprovalRequest {
-            command: command.to_string(),
-            reason,
-            scope: if full_access {
-                ApprovalScope::FullAccess
-            } else {
-                ApprovalScope::Sandboxed
-            },
-        };
-        request
-            .validate()
-            .map_err(|error| ToolExecutionResult::tool_error(error.to_string()))?;
-        if self.approval_gate.approve(request).await {
-            Ok(())
-        } else {
-            Err(ToolExecutionResult::tool_error(
-                "shell command was not approved",
-            ))
-        }
-    }
-
-    async fn execute_with_policy(
+    async fn execute_checked(
         &self,
         command: &str,
         sink: Option<Arc<dyn BackgroundEventSink>>,
-        request_full_access: bool,
-        justification: Option<&str>,
         cancel: Option<&CancellationToken>,
     ) -> Result<BashRunOutput, ToolExecutionResult> {
         if command_can_signal_yolop(command, std::process::id()) {
@@ -404,102 +320,7 @@ impl BashTool {
                 "refusing to signal the running Yolop host process",
             ));
         }
-        if self.sandbox.mode() == SandboxMode::DangerFullAccess {
-            if self.approval_policy == ApprovalPolicy::Untrusted && !trusted_command(command) {
-                self.request_approval(
-                    command,
-                    "command is outside the trusted read-only set".into(),
-                    false,
-                )
-                .await?;
-            }
-            return self.run_command(command, sink, &self.sandbox, cancel).await;
-        }
-
-        match self.approval_policy {
-            ApprovalPolicy::Untrusted => {
-                if !trusted_command(command) {
-                    self.request_approval(
-                        command,
-                        "command is outside the trusted read-only set".into(),
-                        false,
-                    )
-                    .await?;
-                }
-                self.run_command(command, sink, &self.sandbox, cancel).await
-            }
-            ApprovalPolicy::OnRequest if request_full_access => {
-                let reason = justification
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| {
-                        ToolExecutionResult::tool_error(
-                            "require_escalated requires a non-empty justification",
-                        )
-                    })?
-                    .to_string();
-                self.request_approval(command, reason, true).await?;
-                self.run_command(
-                    command,
-                    sink,
-                    &crate::exec::sandbox::provider(SandboxMode::DangerFullAccess),
-                    cancel,
-                )
-                .await
-            }
-            ApprovalPolicy::Never if request_full_access => Err(ToolExecutionResult::tool_error(
-                "approval_policy=never forbids danger-full-access escalation",
-            )),
-            ApprovalPolicy::OnFailure => {
-                let first = self
-                    .run_command(command, sink.clone(), &self.sandbox, cancel)
-                    .await?;
-                if !first.cancelled
-                    && likely_sandbox_denial(
-                        first.sandbox_mode,
-                        first.exit_code,
-                        &first.stderr_text,
-                    )
-                {
-                    self.request_approval(
-                        command,
-                        "command failed because the sandbox likely blocked it; retry with danger-full-access"
-                            .into(),
-                        true,
-                    )
-                    .await?;
-                    self.run_command(
-                        command,
-                        sink,
-                        &crate::exec::sandbox::provider(SandboxMode::DangerFullAccess),
-                        cancel,
-                    )
-                    .await
-                } else {
-                    Ok(first)
-                }
-            }
-            ApprovalPolicy::OnRequest | ApprovalPolicy::Never => {
-                self.run_command(command, sink, &self.sandbox, cancel).await
-            }
-        }
-    }
-}
-
-fn trusted_command(command: &str) -> bool {
-    if command.contains(['>', '<', ';', '&', '|', '`', '\n']) || command.contains("$(") {
-        return false;
-    }
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let Some(program) = words.first().copied() else {
-        return true;
-    };
-    match program {
-        "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "stat" | "file"
-        | "which" => true,
-        "git" => words
-            .get(1)
-            .is_some_and(|subcommand| *subcommand == "status"),
-        _ => false,
+        self.run_command(command, sink, cancel).await
     }
 }
 
@@ -561,12 +382,6 @@ impl Tool for BashTool {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": command_description},
-                "sandbox_permissions": {
-                    "type": "string",
-                    "enum": ["use_default", "require_escalated"],
-                    "description": "Use require_escalated only when the command must run with danger-full-access. The active approval policy decides whether Yolop may ask."
-                },
-                "justification": {"type": "string", "description": "Short user-facing reason for require_escalated."},
                 "output": everruns_core::tool_output_sanitizer::output_verbosity_schema()
             },
             "required": ["command"],
@@ -624,9 +439,6 @@ impl BashTool {
             .get("output")
             .and_then(Value::as_str)
             .unwrap_or("auto");
-        let request_full_access = arguments.get("sandbox_permissions").and_then(Value::as_str)
-            == Some("require_escalated");
-        let justification = arguments.get("justification").and_then(Value::as_str);
         let evidence_root = crate::capabilities::progress_guard::is_check_command(&command)
             .then(|| self.ws.host.active_root().ok())
             .flatten();
@@ -635,10 +447,7 @@ impl BashTool {
         } else {
             Value::Null
         };
-        let output = match self
-            .execute_with_policy(&command, None, request_full_access, justification, cancel)
-            .await
-        {
+        let output = match self.execute_checked(&command, None, cancel).await {
             Ok(output) => output,
             Err(err) => return err,
         };
@@ -664,7 +473,6 @@ impl BashTool {
             "truncated": truncated || output.out_truncated || output.err_truncated,
             "total_lines": total_lines,
             "output_limited": output.out_truncated || output.err_truncated,
-            "sandbox": output.sandbox_mode.as_str(),
         });
         if let Some(root) = evidence_root {
             let evidence_after = super::workspace_evidence::record(&root).await;
@@ -682,9 +490,6 @@ impl BashTool {
                 "command timed out after {}s; partial stdout and stderr are preserved. For long work use spawn_background, then review its completion; in one-shot mode wait_task waits for it.",
                 self.foreground_timeout_secs
             ));
-        }
-        if likely_sandbox_denial(output.sandbox_mode, exit_code, &output.stderr_text) {
-            result["sandbox_denial"] = json!("likely");
         }
         if let Some(hint) = command_failure_hint(exit_code, &output.stderr_text) {
             result["hint"] = json!(hint);
@@ -709,9 +514,6 @@ impl BackgroundExecutableTool for BashTool {
             .get("output")
             .and_then(Value::as_str)
             .unwrap_or("auto");
-        let request_full_access = arguments.get("sandbox_permissions").and_then(Value::as_str)
-            == Some("require_escalated");
-        let justification = arguments.get("justification").and_then(Value::as_str);
         let evidence_root = crate::capabilities::progress_guard::is_check_command(&command)
             .then(|| self.ws.host.active_root().ok())
             .flatten();
@@ -727,11 +529,9 @@ impl BackgroundExecutableTool for BashTool {
             everruns_core::engine::tool_cancel::shared().register(context.session_id, tool_call_id)
         });
         let output = self
-            .execute_with_policy(
+            .execute_checked(
                 &command,
                 Some(sink.clone()),
-                request_full_access,
-                justification,
                 registration
                     .as_ref()
                     .map(|registration| registration.token()),
@@ -756,8 +556,6 @@ impl BackgroundExecutableTool for BashTool {
             )));
         }
         let output_limited = output.out_truncated || output.err_truncated;
-        let sandbox_denial =
-            likely_sandbox_denial(output.sandbox_mode, exit_code, &output.stderr_text);
         let _ = sink
             .progress(BackgroundProgress {
                 current: Some(output.duration.as_millis() as u64),
@@ -778,7 +576,6 @@ impl BackgroundExecutableTool for BashTool {
             "truncated": truncated || output_limited,
             "total_lines": total_lines,
             "output_limited": output_limited,
-            "sandbox": output.sandbox_mode.as_str(),
         });
         if let Some(root) = evidence_root {
             result["workspace_evidence"] = json!({"before":evidence_before,"after":super::workspace_evidence::record(&root).await,"scope":"Git-visible workspace files"});
@@ -796,13 +593,8 @@ impl BackgroundExecutableTool for BashTool {
             let hint = command_failure_hint(exit_code, &output.stderr_text)
                 .map(|hint| format!(" {hint}"))
                 .unwrap_or_default();
-            let sandbox_hint = if sandbox_denial {
-                " Native sandbox likely blocked this operation."
-            } else {
-                ""
-            };
             Err(ToolExecutionResult::tool_error(format!(
-                "Bash command {} after {} ms.{sandbox_hint}{hint} Diagnostic result: {}. Complete output is in the task output.log artifact.",
+                "Bash command {} after {} ms.{hint} Diagnostic result: {}. Complete output is in the task output.log artifact.",
                 if output.timed_out {
                     "timed out".to_string()
                 } else {
@@ -848,23 +640,6 @@ mod tests {
         assert_eq!(before, &value["workspace_evidence"]["after"]);
     }
 
-    #[tokio::test]
-    async fn oversized_shell_approval_returns_a_length_error() {
-        let tool = BashTool::new(Workspace::from_path(std::env::current_dir().unwrap()));
-        let oversized = "x".repeat(crate::sandbox_approval::MAX_APPROVAL_TEXT_BYTES + 1);
-        for (command, reason, field) in [
-            (oversized.as_str(), "review", "command"),
-            ("dummy", oversized.as_str(), "reason"),
-        ] {
-            let error = tool
-                .request_approval(command, reason.into(), true)
-                .await
-                .unwrap_err();
-            assert!(matches!(error, ToolExecutionResult::ToolError(message)
-                if message == format!("approval {field} exceeds 32768 bytes")));
-        }
-    }
-
     /// The Bash description must stay free of control-resource vocabulary: it
     /// was hardcoded to `yolop extensions`, which named one of the session's
     /// routes and advertised administration even where none is registered.
@@ -884,14 +659,6 @@ mod tests {
     use everruns_core::builtins::ToolOutputPersistenceCapability;
     use everruns_core::host::RealDiskFileStore;
     use std::sync::Mutex;
-
-    #[cfg(target_os = "macos")]
-    fn sandbox_test_root() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("yolop-sandbox-test-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .expect("sandbox test root outside shared temp")
-    }
 
     #[test]
     fn bash_tool_requests_output_persistence() {
@@ -923,50 +690,6 @@ mod tests {
                 description.contains(guarantee),
                 "missing Bash contract guarantee: {guarantee}"
             );
-        }
-    }
-
-    #[test]
-    fn sandbox_denial_classifier_requires_native_mode_and_failed_os_denial() {
-        use crate::config::SandboxMode;
-
-        assert!(likely_sandbox_denial(
-            SandboxMode::WorkspaceWrite,
-            1,
-            "touch: Operation not permitted"
-        ));
-        assert!(likely_sandbox_denial(
-            SandboxMode::WorkspaceWrite,
-            1,
-            "open: Permission denied"
-        ));
-        assert!(!likely_sandbox_denial(
-            SandboxMode::DangerFullAccess,
-            1,
-            "touch: Operation not permitted"
-        ));
-        assert!(!likely_sandbox_denial(
-            SandboxMode::WorkspaceWrite,
-            0,
-            "Permission denied"
-        ));
-    }
-
-    #[test]
-    fn untrusted_policy_allowlist_is_conservative() {
-        for command in ["pwd", "rg sandbox src", "git status --short"] {
-            assert!(trusted_command(command), "expected trusted: {command}");
-        }
-        for command in [
-            "cargo test",
-            "git commit -m test",
-            "git diff",
-            "cat file > copy",
-            "rg foo | head",
-            "sed -i s/a/b/ file",
-            "curl example.com",
-        ] {
-            assert!(!trusted_command(command), "expected untrusted: {command}");
         }
     }
 
@@ -1050,61 +773,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn never_policy_rejects_requested_escalation() {
-        let dir = tempfile::tempdir().unwrap();
-        let tool = BashTool::with_policy(
-            Workspace::from_path(dir.path().to_path_buf()),
-            crate::exec::sandbox::provider(SandboxMode::WorkspaceWrite),
-            ApprovalPolicy::Never,
-            ApprovalGate::deny(),
-        );
-        let result = tool
-            .execute(json!({
-                "command": "pwd",
-                "sandbox_permissions": "require_escalated",
-                "justification": "test"
-            }))
-            .await;
-        assert!(
-            matches!(result, ToolExecutionResult::ToolError(message) if message.contains("forbids"))
-        );
-    }
-
-    #[tokio::test]
-    async fn on_request_policy_gates_then_runs_full_access() {
-        let dir = tempfile::tempdir().unwrap();
-        let (gate, mut approvals) = ApprovalGate::channel();
-        let tool = BashTool::with_policy(
-            Workspace::from_path(dir.path().to_path_buf()),
-            crate::exec::sandbox::provider(SandboxMode::ReadOnly),
-            ApprovalPolicy::OnRequest,
-            gate,
-        );
-        let execute = tool.execute(json!({
-            "command": "printf approved > result.txt",
-            "sandbox_permissions": "require_escalated",
-            "justification": "write the requested result"
-        }));
-        let approve = async move {
-            let (request, reply) = approvals.recv().await.unwrap();
-            assert_eq!(request.scope, ApprovalScope::FullAccess);
-            assert_eq!(request.reason, "write the requested result");
-            reply
-                .send(crate::sandbox_approval::ApprovalDecision::ApproveOnce)
-                .unwrap();
-        };
-        let (result, ()) = tokio::join!(execute, approve);
-        let ToolExecutionResult::Success(result) = result else {
-            panic!("expected approved execution");
-        };
-        assert_eq!(result["sandbox"], "danger-full-access");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("result.txt")).unwrap(),
-            "approved"
-        );
-    }
-
     // Lock the behavior the description promises: a `cd` in one call does not
     // carry into the next; every call starts at the workspace root.
     #[tokio::test]
@@ -1172,142 +840,9 @@ mod tests {
         assert_eq!(result["stdout"], "before");
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn native_sandbox_allows_workspace_writes_and_denies_outside_writes() {
-        let parent = sandbox_test_root();
-        let workspace = parent.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let outside = parent.path().join("outside.txt");
-        let tool = BashTool::new(Workspace::from_path(workspace.clone()));
-
-        let ToolExecutionResult::Success(inside) = tool
-            .execute(json!({ "command": "printf inside > allowed.txt" }))
-            .await
-        else {
-            panic!("expected structured result");
-        };
-        assert_eq!(inside["exit_code"], 0, "{inside}");
-        assert_eq!(
-            std::fs::read_to_string(workspace.join("allowed.txt")).unwrap(),
-            "inside"
-        );
-
-        let script = format!("printf escaped > '{}'", outside.display());
-        let ToolExecutionResult::Success(escaped) =
-            tool.execute(json!({ "command": script })).await
-        else {
-            panic!("expected structured result");
-        };
-        assert_ne!(escaped["exit_code"], 0, "{escaped}");
-        assert!(!outside.exists(), "sandbox wrote outside the workspace");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn read_only_sandbox_denies_workspace_writes() {
-        let parent = sandbox_test_root();
-        let workspace = parent.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let tool = BashTool::with_policy(
-            Workspace::from_path(workspace.clone()),
-            crate::exec::sandbox::provider(SandboxMode::ReadOnly),
-            ApprovalPolicy::Never,
-            ApprovalGate::deny(),
-        );
-
-        let ToolExecutionResult::Success(result) = tool
-            .execute(json!({ "command": "printf blocked > denied.txt" }))
-            .await
-        else {
-            panic!("expected structured result");
-        };
-        assert_ne!(result["exit_code"], 0, "{result}");
-        assert!(!workspace.join("denied.txt").exists());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn native_sandbox_allows_shared_slash_tmp_writes() {
-        let parent = sandbox_test_root();
-        let workspace = parent.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let shared_temp = tempfile::Builder::new()
-            .prefix("yolop-shared-tmp-test-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let target = shared_temp.path().join("allowed.txt");
-        let outside = parent.path().join("outside-via-tmp.txt");
-        std::os::unix::fs::symlink(&outside, shared_temp.path().join("escape-link")).unwrap();
-        let tool = BashTool::new(Workspace::from_path(workspace));
-
-        let ToolExecutionResult::Success(result) = tool
-            .execute(json!({
-                "command": format!(
-                    "printf shared > '{}' && ! printf escaped > '{}'",
-                    target.display(),
-                    shared_temp.path().join("escape-link").display()
-                )
-            }))
-            .await
-        else {
-            panic!("expected structured result");
-        };
-
-        assert_eq!(result["exit_code"], 0, "{result}");
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "shared");
-        assert!(
-            !outside.exists(),
-            "shared /tmp symlink escaped writable roots"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn native_sandbox_denies_git_metadata_and_path_alias_escapes() {
-        let parent = sandbox_test_root();
-        let workspace = parent.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::create_dir(workspace.join(".git")).unwrap();
-        let outside = parent.path().join("outside.txt");
-        std::fs::write(&outside, "safe").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, workspace.join("escape-link")).unwrap();
-        let tool = BashTool::new(Workspace::from_path(workspace.clone()));
-
-        let script = format!(
-            "if printf git > .git/config; then exit 91; fi; if printf symlink > escape-link; then exit 92; fi; if ln '{}' hard-link 2>/dev/null; then exit 93; fi; exit 0",
-            outside.display()
-        );
-        let ToolExecutionResult::Success(result) = tool.execute(json!({ "command": script })).await
-        else {
-            panic!("expected structured result");
-        };
-        assert_eq!(result["exit_code"], 0, "{result}");
-        assert!(!workspace.join(".git/config").exists());
-        assert!(!workspace.join("hard-link").exists());
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "safe");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn native_sandbox_denies_network_connections() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let workspace = tempfile::tempdir().unwrap();
-        let tool = BashTool::new(Workspace::from_path(workspace.path().to_path_buf()));
-        let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
-        let ToolExecutionResult::Success(result) = tool.execute(json!({ "command": script })).await
-        else {
-            panic!("expected structured result");
-        };
-        assert_ne!(result["exit_code"], 0, "{result}");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn native_sandbox_follows_active_worktree_per_command() {
-        let parent = sandbox_test_root();
+    async fn bash_follows_active_worktree_per_command() {
+        let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("root");
         let worktree = parent.path().join("worktree");
         std::fs::create_dir(&root).unwrap();
@@ -1340,17 +875,6 @@ mod tests {
             std::fs::read_to_string(worktree.join("marker")).unwrap(),
             "worktree"
         );
-
-        let ToolExecutionResult::Success(stale) = tool
-            .execute(json!({
-                "command": format!("printf stale > '{}'", root.join("stale").display())
-            }))
-            .await
-        else {
-            panic!("expected stale-root command result");
-        };
-        assert_ne!(stale["exit_code"], 0, "{stale}");
-        assert!(!root.join("stale").exists());
     }
 
     #[tokio::test]
@@ -1583,7 +1107,7 @@ mod tests {
         tool.max_output_bytes = 5;
         let sink = Arc::new(RecordingSink::default());
         let output = tool
-            .run_command("printf 1234567890", Some(sink.clone()), &tool.sandbox, None)
+            .run_command("printf 1234567890", Some(sink.clone()), None)
             .await
             .expect("background command should return capped output");
 

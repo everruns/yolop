@@ -23,7 +23,6 @@ pub(crate) const CONNECTORS_CAPABILITY_ID: &str = "connectors";
 pub(crate) const CONNECTORS_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: CONNECTORS_CAPABILITY_ID,
     cli_subcommand: "connectors",
-    read_only_operations: &["list", "get"],
     summary: "Inspect and manage external connector credentials. Reads are served inline; connect and disconnect run through `yolop connectors ...`.",
 };
 
@@ -336,7 +335,6 @@ mod tests {
         let route = capability.control_route();
         assert_eq!(route.resource, "connectors");
         assert_eq!(route.cli_subcommand, "connectors");
-        assert_eq!(route.read_only_operations, &["list", "get"]);
     }
 
     #[tokio::test]

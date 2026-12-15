@@ -28,7 +28,7 @@ impl Author {
             Author::WorkDetail => super::fullscreen::yolop_theme().muted,
             Author::Tool => super::fullscreen::yolop_theme().muted,
             Author::ToolDetail => super::fullscreen::yolop_theme().muted,
-            Author::Stderr | Author::Sandbox => ERROR_RED,
+            Author::Stderr => ERROR_RED,
             Author::Diff => ACCENT_BLUE,
             Author::Help => super::fullscreen::yolop_theme().dim,
             Author::System => super::fullscreen::yolop_theme().dim,
@@ -1755,7 +1755,6 @@ pub(crate) fn should_insert_chat_gap(current: &Author, next: Option<&Author>) ->
             | (&Author::ToolDetail, &Author::Stderr)
             | (&Author::Stderr, &Author::ToolDetail)
             | (&Author::Stderr, &Author::Stderr)
-            | (&Author::Stderr, &Author::Sandbox)
             | (&Author::Diff, &Author::Diff)
     )
 }

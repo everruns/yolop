@@ -11,8 +11,8 @@
 //! A record is keyed by the canonical workspace path and pins the SHA-256 of
 //! the file bytes, so any edit, by a `git pull` or by the agent, revokes trust
 //! until the user reviews the file again. The records live in yolop's config
-//! dir, beside the global `hooks.json`, outside every workspace: a sandboxed
-//! session cannot write there, and no repository can ship one.
+//! dir, beside the global `hooks.json`, outside every workspace, so no
+//! repository can ship one.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

@@ -24,7 +24,6 @@ pub(crate) const WORKTREE_CAPABILITY_ID: &str = "worktree";
 pub(crate) const WORKTREE_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: "worktree",
     cli_subcommand: "worktree",
-    read_only_operations: &["status", "list"],
     summary: "initialize and inspect the running session worktree",
 };
 

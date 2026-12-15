@@ -83,17 +83,9 @@ pub(super) fn usage_detail(state: &PresentationState) -> String {
     )
 }
 
-pub(super) fn approval_detail(request: &crate::sandbox_approval::ApprovalRequest) -> String {
-    use crate::sandbox_approval::ApprovalScope;
+pub(super) fn approval_detail(request: &crate::hard_approval::ApprovalRequest) -> String {
+    use crate::hard_approval::ApprovalScope;
     let (scope, consequence) = match request.scope {
-        ApprovalScope::FullAccess => (
-            "Full host access",
-            "Runs outside sandbox containment with access to your machine.",
-        ),
-        ApprovalScope::Sandboxed => (
-            "Active sandbox",
-            "Runs inside the configured sandbox boundary.",
-        ),
         ApprovalScope::Memory => ("Durable memory", "Changes memory retained across sessions."),
     };
     format!(

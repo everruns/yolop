@@ -124,7 +124,7 @@ the turn finishes. Host-owned runtime, safety, session, and workspace values
 remain authoritative and cannot be replaced by the agent contribution.
 
 When a named configuration profile is active, the safety status identifies it
-before the soft approval, sandbox, and hard approval-policy values. This keeps
+before the soft approval mode. This keeps
 the selected execution bundle visible in compact and expanded layouts without
 conflating it with the provider or model name.
 

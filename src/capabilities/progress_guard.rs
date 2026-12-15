@@ -1507,7 +1507,6 @@ fn classify_semantic_failure(result: &ToolResult) -> Option<SemanticFailureClass
     if exit_code == Some(126)
         || [
             "spawn failed",
-            "sandbox setup failed",
             "failed to execute",
             "could not execute",
             "exec format error",

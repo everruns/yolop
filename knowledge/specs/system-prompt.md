@@ -110,9 +110,8 @@ State the capability, not the instruction: whether a diagram is worth drawing is
 the model's call.
 
 Execution constraints follow the same ownership rule. The trailing
-`<environment_context>` reports the effective `sandbox_mode` and
-`network_access` as first-class tags, plus the connecting editor as `editor`
-in ACP sessions (`paseo/dev`, another client name, or `unknown`) and any
+`<environment_context>` reports the connecting editor as `editor` in ACP
+sessions (`paseo/dev`, another client name, or `unknown`) and any
 operator `--env-context KEY=VALUE` entries. Stable prompt prose must not make
 categorical claims about any of these because all vary by host, client, and
 configuration.

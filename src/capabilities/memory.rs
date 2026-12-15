@@ -16,7 +16,7 @@
 //!
 //! See knowledge/specs/memory.md.
 
-use crate::sandbox_approval::{ApprovalGate, ApprovalRequest, ApprovalScope};
+use crate::hard_approval::{ApprovalGate, ApprovalRequest, ApprovalScope};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

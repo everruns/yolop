@@ -45,7 +45,6 @@ Keys are addressed the way a human would name them:
 | `tokens.<provider>`       | secret | Provider API token (owner-only on disk; env vars override). OpenRouter PKCE browser login stores the minted key as `tokens.openrouter`. |
 | `base_urls.<provider>`    | text   | Endpoint base URL (used by the `custom` provider).             |
 | `approval_mode`           | text   | Soft-approval paranoia level (`protective` / `normal` / `off`). |
-| `approval_policy`         | text   | Hard shell approval policy (`untrusted` / `on-failure` / `on-request` / `never`). |
 | `attribution`             | bool   | Commit/PR attribution on/off.                                  |
 | `continuation_max_turns` | integer | Maximum automatic continuations, default 5. |
 | `continuation_max_tokens` | integer | Budget-weighted tokens across continuations, default 256000. Cache reads count tenfold discounted. |
@@ -53,7 +52,6 @@ Keys are addressed the way a human would name them:
 | `proactive_wake`          | bool   | Auto-start a turn when a background task finishes (TUI); on by default. |
 | `acp_setup_page`          | bool   | Offer the loopback provider setup page to ACP clients; off by default (see [ACP](acp.md)). |
 | `worktrees`               | text   | Worktree isolation (`auto` / `always` / `off`).             |
-| `sandbox_mode`            | text   | Shell containment (`read-only` / `workspace-write` / `danger-full-access`). |
 | `capabilities`            | list   | Ordered `[[capabilities]]` harness overrides; `capabilities.<ref>` for schema metadata. |
 
 `default_provider` is persisted under that name on disk; the legacy `provider`
@@ -138,7 +136,7 @@ precedence where read (credentials and `CUSTOM_BASE_URL`). ACP's standard
 session.
 
 The profileable keys are `default_provider`, `models`, `default_models`, `base_urls`,
-`approval_mode`, `approval_policy`, `sandbox_mode`, `worktrees`,
+`approval_mode`, `worktrees`,
 `continuation_max_turns`, `continuation_max_tokens`, `continuation_max_seconds`,
 `capabilities`, `capabilities_mode`, `mcp`, `mcp_mode`, `instructions`,
 `instructions_file`, and `skills_dir`. Credentials (`tokens`, `codex_auth`, and

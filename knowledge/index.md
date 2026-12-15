@@ -59,7 +59,7 @@ and [`docs/`](../docs/); it must not link back into this internal bundle.
 - [Engine-owned execution](specs/engine-execution.md), native Session APIs, application policy, and retained-session import.
 - [Crash reporting](specs/crash-reporting.md), local privacy-preserving panic diagnostics.
 - [Progress guard](specs/progress-guard.md), host-enforced trajectory transitions and evidence reuse.
-- [Sandboxing](specs/sandboxing.md), filesystem and process boundaries.
+- [Shell execution](specs/sandboxing.md), shell commands run uncontained on the host; why the sandbox was removed.
 - [Tool output](specs/tool-output.md), retained command output and bounded model-visible recovery.
 
 ## Engineering processes

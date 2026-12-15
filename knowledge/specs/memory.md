@@ -56,7 +56,7 @@ memory mutation asks the person first, through the `yolop_memory_approval`
 guardrail. It gates the mutating memory tools and any other tool call that
 names a path under `/memory` (file writes, edits, moves, deletes), since the
 stores are ordinary files in the session filesystem. Reads and `recall` do not
-prompt. The approval uses the sandbox gate's isolated memory scope, so
+prompt. The approval uses the hard approval gate's isolated memory scope, so
 approving memory never authorizes commands. Hosts without a prompt surface
 fail closed. Sessions retained before the gate existed get it added when they
 resume.

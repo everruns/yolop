@@ -60,7 +60,7 @@ pub(super) fn edited_paths(name: &str, arguments: &Value, root: &Path) -> Option
         _ => return None,
     };
     // Only files inside the workspace are read for a diff: an edit aimed
-    // elsewhere is the tool's and the sandbox's business, not the client's.
+    // elsewhere is the tool's business, not the client's.
     let root = normalize(root);
     let mut resolved: Vec<PathBuf> = paths
         .iter()

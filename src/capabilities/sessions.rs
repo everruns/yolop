@@ -30,7 +30,6 @@ const SESSIONS_CONTROL_RESOURCE: &str = "sessions";
 pub(crate) const SESSIONS_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: SESSIONS_CONTROL_RESOURCE,
     cli_subcommand: SESSIONS_COMMAND,
-    read_only_operations: &["search", "list", "live"],
     summary: "search local Yolop sessions and message one",
 };
 const DEFAULT_LIMIT: usize = 10;

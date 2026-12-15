@@ -33,7 +33,7 @@ enum Action {
     Attention(String, super::attention::Target),
     AttachReference(String),
     Task { owner: SessionId, id: String },
-    Revoke(crate::sandbox_approval::ApprovalScope),
+    Revoke(crate::hard_approval::ApprovalScope),
     Command(String),
     File(String),
     Checkpoint(String),
@@ -301,7 +301,7 @@ impl App {
             return;
         }
         if self.pending_ask.is_some()
-            || self.pending_sandbox_approval.is_some()
+            || self.pending_hard_approval.is_some()
             || self.setup.is_some()
         {
             self.push_system("Finish the open dialog before changing the comparison base.".into());
@@ -322,12 +322,12 @@ impl App {
         if self.pending_ask.is_some() || self.setup.is_some() {
             return false;
         }
-        if self.pending_sandbox_approval.is_some() {
+        if self.pending_hard_approval.is_some() {
             if matches!(
                 mouse.kind,
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
             ) {
-                self.handle_sandbox_approval_key(KeyEvent::new(
+                self.handle_hard_approval_key(KeyEvent::new(
                     if mouse.kind == MouseEventKind::ScrollUp {
                         KeyCode::PageUp
                     } else {
@@ -405,7 +405,7 @@ impl App {
 
     pub(super) fn open_workflow(&mut self, panel: WorkflowPanel) {
         if self.pending_ask.is_some()
-            || self.pending_sandbox_approval.is_some()
+            || self.pending_hard_approval.is_some()
             || self.setup.is_some()
         {
             self.push_system("Finish the open dialog before opening another view.".into());
@@ -1452,7 +1452,7 @@ impl App {
                 if let Some(Action::Revoke(scope)) =
                     self.workflow.selected_row().map(|row| row.action.clone())
                 {
-                    self.session.handles().sandbox_approval_gate.revoke(scope);
+                    self.session.handles().hard_approval_gate.revoke(scope);
                     self.open_workbench(WorkflowPanel::Permissions);
                 }
             }

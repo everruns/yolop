@@ -349,31 +349,6 @@ jobs:
           YOLOP_REQUIRE_LIVE_TESTS: "1"
         run: doppler run -- cargo test --locked --features yolop-yep/schema --test integration -- --nocapture
 
-  sandbox-contract:
-    name: Sandbox Contract (${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      # Ubuntu sandbox is covered by the test job's full-workspace nextest run; keep this leg macOS-only.
-      matrix:
-        os: [macos-latest]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "sandbox-${{ runner.os }}"
-
-      - name: Run sandbox contract suite
-        run: cargo test --locked sandbox -- --nocapture
-
   # The (comparatively scarce) Windows runner only spins up when the change
   # actually touches Rust — not on doc- or eval-only changes.
   windows:
@@ -395,11 +370,6 @@ jobs:
 
       - name: Build the yolop binary
         run: cargo build --locked -p yolop
-
-      # The DACL fallback mutates shared PATH-directory ACLs. Parallel native
-      # fixtures contend for MXC's path mutexes; keep every assertion, in sequence.
-      - name: Sandbox + shell tests
-        run: cargo test --locked -p yolop sandbox -- --nocapture --test-threads=1
 
       - name: Resume from the previous SQLite layout
         run: cargo test --locked -p yolop --test integration llmsim_resume_moves_old_database_and_reads_history_without_event_export -- --exact --nocapture

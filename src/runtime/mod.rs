@@ -55,7 +55,6 @@ use crate::connectors::{
     CONNECTORS_CAPABILITY_ID, ConnectionCatalog, ConnectionStore, ConnectorsCapability,
     YolopConnectionResolver, default_connections_path,
 };
-use crate::exec::sandbox::SandboxProvider;
 use crate::exec::tools::Workspace;
 use crate::session_state::checkpoint::CheckpointManager;
 use crate::tui::host_ui::{HostUi, TuiHandle, UiCommand, UiRequest};
@@ -3440,9 +3439,6 @@ pub struct BuiltRuntime {
     /// to resolve credentials when querying provider models APIs and to show
     /// per-provider connection status in the setup overlay.
     pub settings: Arc<SettingsStore>,
-    /// CLI-only sandbox override for this process, if present. Hosts use this
-    /// to display the runtime's effective mode without persisting it.
-    pub sandbox_mode_override: Option<crate::config::SandboxMode>,
     /// Receiver for terminal-side commands emitted by
     /// [`ClientCommandsCapability`]. The TUI drains it in its event loop;
     /// other hosts ignore it. Empty/never-written when
@@ -3451,8 +3447,8 @@ pub struct BuiltRuntime {
     /// Receiver for extension `ui/ask` requests; the TUI prompts the user and
     /// answers each via its oneshot. Empty/never-written outside the TUI.
     pub ask_rx: mpsc::UnboundedReceiver<crate::tui::host_ui::AskRequest>,
-    /// Receiver for hard shell escalation approvals. Only the TUI services it.
-    pub sandbox_approval_rx: crate::sandbox_approval::ApprovalReceiver,
+    /// Receiver for hard approvals (memory writes). Only the TUI services it.
+    pub hard_approval_rx: crate::hard_approval::ApprovalReceiver,
     /// Receiver for everruns background-task completion signals, delivered via
     /// the wake seam (`background_wake`). The host (TUI/ACP) drains it and runs
     /// a streamed turn so the agent reacts to finished `spawn_background` work.
@@ -3497,13 +3493,10 @@ pub struct RuntimeHandles {
     /// handle), so `/mcp login` uses it rather than a separate handle.
     pub connections: Arc<ConnectionStore>,
     mcp_config: Arc<crate::capabilities::mcp::McpSessionConfig>,
-    /// Shared containment provider for host-triggered shell commands.
-    pub(crate) sandbox: Arc<dyn SandboxProvider>,
-    pub(crate) sandbox_approval_gate: Arc<crate::sandbox_approval::ApprovalGate>,
+    pub(crate) hard_approval_gate: Arc<crate::hard_approval::ApprovalGate>,
     /// Whether this session coordinates threads: its profile enables the
     /// `coordination` capability and it is not itself a thread.
     pub(crate) coordinates_threads: bool,
-    pub(crate) approval_policy: crate::config::ApprovalPolicy,
     /// One-shot typed control service exposed only to conservative direct
     /// foreground Yolop CLI invocations from this session's Bash surface.
     pub(crate) control: Option<Arc<dyn crate::control::ControlService>>,
@@ -4130,9 +4123,6 @@ pub struct BuildOptions {
     pub llmsim_override: Option<LlmSimConfig>,
     pub session_kind: SessionKind,
     pub initial_prompt: Option<String>,
-    /// Per-process sandbox override. CLI flags use this instead of persisting
-    /// a settings change, so the next invocation returns to configured mode.
-    pub sandbox_mode_override: Option<crate::config::SandboxMode>,
     /// Register [`ClientCommandsCapability`], which contributes the
     /// terminal-side commands (help/tools/mcp/cwd/model/effort/clear/shell/quit)
     /// and drives them through the host UI channel. Only a host that can apply
@@ -4180,7 +4170,7 @@ pub struct BuildOptions {
     /// [`provider_recovery_config`].
     pub provider_retry_config: Option<everruns_contracts::llm_retry::LlmRetryConfig>,
     /// Operator-defined environment context entries (`--env-context
-    /// KEY=VALUE`). Applied over sandbox builtins; the ACP editor identity
+    /// KEY=VALUE`). Applied over the builtin entries; the ACP editor identity
     /// (below) wins over these on the reserved `editor` key.
     pub extra_environment_context: Vec<(String, String)>,
     /// Detected ACP editor identity, rendered as the reserved `editor`
@@ -4205,7 +4195,6 @@ impl Default for BuildOptions {
             llmsim_override: None,
             session_kind: SessionKind::Interactive,
             initial_prompt: None,
-            sandbox_mode_override: None,
             extensions_dir_override: None,
             client_commands: false,
             client_ui: ClientUiContext::None,
@@ -4398,14 +4387,6 @@ impl everruns_core::host::RuntimeProviderStore for YolopProviderStore {
     }
 }
 
-fn set_sandbox_environment_context(
-    registry: &EnvironmentContextRegistry,
-    mode: crate::config::SandboxMode,
-) {
-    registry.set("sandbox_mode", mode.as_str());
-    registry.set("network_access", crate::exec::sandbox::network_access(mode));
-}
-
 /// Environment context entry that tells a thread whose it is and where its
 /// work lands.
 const THREAD_CONTEXT_KEY: &str = "coordination_thread";
@@ -4466,7 +4447,7 @@ fn additional_workspace_folders(root: &Path, folders: &[PathBuf]) -> Result<Vec<
     Ok(resolved)
 }
 
-/// Merge operator and protocol entries over the sandbox builtins. Later
+/// Merge operator and protocol entries over the builtin entries. Later
 /// sources win: CLI `--env-context` defaults over builtins, then the
 /// protocol-detected `editor` value over both on its reserved key.
 fn apply_extra_environment_context(
@@ -4492,21 +4473,8 @@ pub async fn build_with_options(
 ) -> Result<BuiltRuntime> {
     let canonical_root = std::fs::canonicalize(&workspace_root)
         .with_context(|| format!("canonicalize workspace: {}", workspace_root.display()))?;
-    // Unit-test binaries are libtest harnesses and cannot service the Linux
-    // worker subcommand. Real-binary coverage lives in tests/integration.rs.
-    #[cfg(all(test, target_os = "linux"))]
-    let sandbox_mode = options
-        .sandbox_mode_override
-        .unwrap_or(crate::config::SandboxMode::DangerFullAccess);
-    #[cfg(not(all(test, target_os = "linux")))]
-    let sandbox_mode = options
-        .sandbox_mode_override
-        .unwrap_or_else(|| settings.snapshot().sandbox_mode());
     let additional_directories =
         additional_workspace_folders(&canonical_root, &options.additional_directories)?;
-    let sandbox =
-        crate::exec::sandbox::provider_with_roots(sandbox_mode, additional_directories.clone());
-    let approval_policy = settings.snapshot().approval_policy();
 
     // Pin the SessionId so resume can re-attach to the same session folder
     // (directory name is the session id).
@@ -4552,26 +4520,26 @@ pub async fn build_with_options(
         ),
         None => (None, false),
     };
-    // A headless thread has no prompt surface of its own: its escalations go
+    // A headless thread has no prompt surface of its own: its approvals go
     // to its coordinator's host, which asks the person (see
     // `session_coordination`). Other non-TUI hosts deny, as `--print` does.
     let relays_approvals = thread_of.is_some() && options.serve_release.is_some();
-    let (sandbox_approval_gate, sandbox_approval_rx) =
+    let (hard_approval_gate, hard_approval_rx) =
         if options.client_ui == ClientUiContext::Tui || relays_approvals {
-            crate::sandbox_approval::ApprovalGate::channel()
+            crate::hard_approval::ApprovalGate::channel()
         } else {
             (
-                crate::sandbox_approval::ApprovalGate::deny(),
-                crate::sandbox_approval::denied_receiver(),
+                crate::hard_approval::ApprovalGate::deny(),
+                crate::hard_approval::denied_receiver(),
             )
         };
-    let (sandbox_approval_rx, approval_relay) = if relays_approvals {
+    let (hard_approval_rx, approval_relay) = if relays_approvals {
         (
-            crate::sandbox_approval::denied_receiver(),
-            Some(sandbox_approval_rx),
+            crate::hard_approval::denied_receiver(),
+            Some(hard_approval_rx),
         )
     } else {
-        (sandbox_approval_rx, None)
+        (hard_approval_rx, None)
     };
     let worktrees_mode = match settings.snapshot().worktrees_mode() {
         crate::config::WorktreesMode::Auto if thread_of.is_some() => {
@@ -4891,7 +4859,7 @@ pub async fn build_with_options(
         thread_launcher,
         options.serve_release.clone(),
         crate::capabilities::session_coordination::HostApprovals {
-            gate: sandbox_approval_gate.clone(),
+            gate: hard_approval_gate.clone(),
             relay: approval_relay,
         },
     )
@@ -4936,7 +4904,6 @@ pub async fn build_with_options(
     capabilities.register(everruns_capabilities::capabilities::ThreadsCapability);
     capabilities.register(everruns_capabilities::capabilities::CoordinatorCapability);
     let environment_context = EnvironmentContextRegistry::default();
-    set_sandbox_environment_context(&environment_context, sandbox_mode);
     if let Some(coordinator) = thread_coordinator {
         environment_context.set(
             THREAD_CONTEXT_KEY,
@@ -5331,7 +5298,7 @@ pub async fn build_with_options(
     // (see `capabilities::memory`); yolop adds only the approval gate.
     capabilities.register(AgentMemoryCapability);
     capabilities.register(MemoryApprovalCapability {
-        gate: sandbox_approval_gate.clone(),
+        gate: hard_approval_gate.clone(),
     });
     // `yolop` is registered at session setup with the routes actually present,
     // so there is exactly one prompt block (framing plus administration).
@@ -5370,10 +5337,7 @@ pub async fn build_with_options(
     }
     capabilities.register(CodingBashCapability {
         workspace: workspace.clone(),
-        sandbox: sandbox.clone(),
         expose_command: !options.client_commands,
-        approval_policy,
-        approval_gate: sandbox_approval_gate.clone(),
         control: session_control.as_ref().map(Arc::downgrade),
     });
     // `background` — the `/background` command listing this session's everruns
@@ -5909,10 +5873,8 @@ pub async fn build_with_options(
             session_store,
             connections,
             mcp_config,
-            sandbox: sandbox.clone(),
-            sandbox_approval_gate,
+            hard_approval_gate,
             coordinates_threads,
-            approval_policy,
             control: session_control,
             herdr,
             extension_factory,
@@ -5944,10 +5906,9 @@ pub async fn build_with_options(
             model_driver_registry,
         ),
         settings,
-        sandbox_mode_override: options.sandbox_mode_override,
         ui_rx,
         ask_rx,
-        sandbox_approval_rx,
+        hard_approval_rx,
         background_wake: background_wake_rx,
         workspace_host,
         task_registry,
@@ -6440,8 +6401,8 @@ mod tests {
         .await
         .expect("build runtime");
         let mut approvals = std::mem::replace(
-            &mut built.sandbox_approval_rx,
-            crate::sandbox_approval::denied_receiver(),
+            &mut built.hard_approval_rx,
+            crate::hard_approval::denied_receiver(),
         );
         let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answerer = tokio::spawn({
@@ -6450,9 +6411,9 @@ mod tests {
                 while let Some((_, reply)) = approvals.recv().await {
                     asked.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = reply.send(if approve {
-                        crate::sandbox_approval::ApprovalDecision::ApproveOnce
+                        crate::hard_approval::ApprovalDecision::ApproveOnce
                     } else {
-                        crate::sandbox_approval::ApprovalDecision::Deny
+                        crate::hard_approval::ApprovalDecision::Deny
                     });
                 }
             }
@@ -12030,25 +11991,9 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_context_reports_effective_network_access() {
-        let registry = EnvironmentContextRegistry::default();
-        set_sandbox_environment_context(&registry, crate::config::SandboxMode::DangerFullAccess);
-
-        let context = registry.snapshot();
-        assert_eq!(
-            context.get("sandbox_mode").map(String::as_str),
-            Some("danger-full-access")
-        );
-        assert_eq!(
-            context.get("network_access").map(String::as_str),
-            Some("enabled")
-        );
-    }
-
-    #[test]
     fn extra_environment_context_precedence() {
         let registry = EnvironmentContextRegistry::default();
-        set_sandbox_environment_context(&registry, crate::config::SandboxMode::ReadOnly);
+        registry.set("builtin", "kept");
         apply_extra_environment_context(
             &registry,
             &[
@@ -12063,16 +12008,12 @@ mod tests {
         // Protocol detection wins on the reserved key.
         assert_eq!(context.get("editor").map(String::as_str), Some("paseo/dev"));
         // Builtins survive alongside extras.
-        assert_eq!(
-            context.get("sandbox_mode").map(String::as_str),
-            Some("read-only")
-        );
+        assert_eq!(context.get("builtin").map(String::as_str), Some("kept"));
     }
 
     #[test]
     fn extra_environment_context_without_editor_omits_entry() {
         let registry = EnvironmentContextRegistry::default();
-        set_sandbox_environment_context(&registry, crate::config::SandboxMode::ReadOnly);
         apply_extra_environment_context(&registry, &[], None);
 
         assert!(!registry.snapshot().contains_key("editor"));

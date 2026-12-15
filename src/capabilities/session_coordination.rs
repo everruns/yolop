@@ -34,7 +34,7 @@
 //!   (`yolop --session <id>`): the opener asks through the presence row, the
 //!   host exits after its current turn, and the opener takes the lock. Inbox
 //!   delivery continues in the opened session.
-//! Decision: a headless thread's sandbox escalation is put to its
+//! Decision: a headless thread's hard approval (memory writes) is put to its
 //!   coordinator's host, which asks the person in its own approval prompt and
 //!   writes the answer back; the thread's gate applies it, so "for this
 //!   session" means the thread's session. A coordinator with no prompt surface
@@ -45,10 +45,10 @@
 //!   is restarted with a note to check what survived, since its background
 //!   processes may not have.
 
-use crate::runtime::background_wake::{WakeMessage, WakeSender};
-use crate::sandbox_approval::{
+use crate::hard_approval::{
     ApprovalDecision, ApprovalGate, ApprovalReceiver, ApprovalRequest, ApprovalScope,
 };
+use crate::runtime::background_wake::{WakeMessage, WakeSender};
 use everruns_capabilities::capabilities::threads::{
     THREAD_RESOLVED_DETAIL, ThreadTurn, settle_thread_turn,
 };
@@ -86,7 +86,7 @@ const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a relayed escalation waits for an answer before it is denied.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// A thread's sandbox escalation waiting on its coordinator.
+/// A thread's hard approval waiting on its coordinator.
 #[derive(Debug)]
 struct ThreadApproval {
     approval_id: String,
@@ -94,7 +94,7 @@ struct ThreadApproval {
     request: ApprovalRequest,
 }
 
-/// Sandbox approvals a session host handles for coordination.
+/// Hard approvals a session host handles for coordination.
 pub(crate) struct HostApprovals {
     /// This host's own gate. A coordinator asks the person through it on
     /// behalf of its threads.
@@ -112,9 +112,7 @@ struct RelayedApproval {
     deadline: tokio::time::Instant,
 }
 /// Launch flags a thread host inherits from the process that started it.
-/// `--sandbox` is a containment override: without it a coordinator started
-/// with `--sandbox` (WorkspaceWrite) would spawn a DangerFullAccess child.
-const INHERITED_FLAGS: [&str; 9] = [
+const INHERITED_FLAGS: [&str; 8] = [
     "--profile",
     "--provider",
     "--model",
@@ -123,10 +121,7 @@ const INHERITED_FLAGS: [&str; 9] = [
     "--data-dir",
     "--session-dir",
     "--env-context",
-    "--sandbox",
 ];
-/// Inherited flags that take no value; `--sandbox` is a boolean override.
-const INHERITED_BOOL_FLAGS: [&str; 1] = ["--sandbox"];
 
 /// What one inbox row carries.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -761,7 +756,7 @@ impl CoordinationStore {
             matches!(presence, Some(seen) if seen.host_id == host_id && seen.release_requested_at_ms > 0),
         )
     }
-    /// Put a thread host's sandbox escalation to its coordinator.
+    /// Put a thread host's hard approval to its coordinator.
     /// Requests an earlier host of the thread left behind are dropped.
     fn request_approval(
         &self,
@@ -1405,12 +1400,7 @@ pub(crate) fn inherited_launch_args(args: impl IntoIterator<Item = String>) -> V
     while let Some(arg) = args.next() {
         if let Some((flag, _)) = arg.split_once('=')
             && INHERITED_FLAGS.contains(&flag)
-            && !INHERITED_BOOL_FLAGS.contains(&flag)
         {
-            inherited.push(arg);
-        } else if INHERITED_BOOL_FLAGS.contains(&arg.as_str()) {
-            // Boolean containment override: inherit the flag alone without
-            // consuming the following argument as its value.
             inherited.push(arg);
         } else if INHERITED_FLAGS.contains(&arg.as_str())
             && let Some(value) = args.next()
@@ -1650,7 +1640,7 @@ impl CoordinationHost {
                                 deadline: tokio::time::Instant::now() + APPROVAL_TIMEOUT,
                             }),
                             Err(error) => {
-                                tracing::warn!(%error, %session_id, "could not relay a sandbox approval");
+                                tracing::warn!(%error, %session_id, "could not relay a hard approval");
                                 let _ = reply.send(ApprovalDecision::Deny);
                             }
                         }
@@ -1748,7 +1738,7 @@ fn settle_relayed_approvals(
             Ok(None) if yielding || now >= approval.deadline => Some(ApprovalDecision::Deny),
             Ok(None) => None,
             Err(error) => {
-                tracing::warn!(%error, "could not read a relayed sandbox approval");
+                tracing::warn!(%error, "could not read a relayed hard approval");
                 None
             }
         };
@@ -2118,49 +2108,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn launch_args_inherit_sandbox_containment() {
-        // Coordinator started with `--sandbox` must propagate the WorkspaceWrite
-        // override so the child does not fall back to DangerFullAccess.
-        let args = ["yolop", "--sandbox", "--profile", "coordinator", "run"].map(String::from);
-        assert_eq!(
-            inherited_launch_args(args),
-            ["--sandbox", "--profile", "coordinator"].map(String::from)
-        );
-    }
-
-    #[test]
-    fn launch_args_without_sandbox_stays_without_it() {
-        let args = ["yolop", "--profile", "coordinator", "run"].map(String::from);
-        assert_eq!(
-            inherited_launch_args(args),
-            ["--profile", "coordinator"].map(String::from)
-        );
-    }
-
-    #[test]
-    fn launch_args_sandbox_does_not_swallow_following_value() {
-        // `--sandbox` takes no value; the next flag's value must survive.
-        let args = [
-            "yolop",
-            "--sandbox",
-            "--profile",
-            "coordinator",
-            "--provider=anthropic",
-        ]
-        .map(String::from);
-        assert_eq!(
-            inherited_launch_args(args),
-            [
-                "--sandbox",
-                "--profile",
-                "coordinator",
-                "--provider=anthropic"
-            ]
-            .map(String::from)
-        );
-    }
-
     #[tokio::test]
     async fn a_session_becomes_a_thread_only_once_its_coordinator_assigns_it() {
         let (store, tasks) = test_store();
@@ -2398,7 +2345,7 @@ mod tests {
         ApprovalRequest {
             command: command.into(),
             reason: "needs the network".into(),
-            scope: ApprovalScope::FullAccess,
+            scope: ApprovalScope::Memory,
         }
     }
 

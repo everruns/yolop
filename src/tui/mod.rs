@@ -176,7 +176,6 @@ fn compact_detail_line(line: &ChatLine) -> ChatLine {
         Author::Tool | Author::Narration => line.text.clone(),
         Author::ToolDetail => format!("  {}", line.text),
         Author::Stderr => format!("● {}", line.text),
-        Author::Sandbox => format!("sandbox  {}", line.text),
         Author::Diff => format!("diff  {}", line.text),
         Author::Help => format!("system  {}", line.text),
         Author::System => format!("system  {}", line.text),
@@ -285,8 +284,8 @@ pub struct App {
     /// The `ui/ask` prompt currently shown, if any. Owns the keyboard (even
     /// mid-turn) until the user answers or dismisses it.
     pending_ask: Option<PendingAsk>,
-    sandbox_approval_rx: crate::sandbox_approval::ApprovalReceiver,
-    pending_sandbox_approval: Option<PendingSandboxApproval>,
+    hard_approval_rx: crate::hard_approval::ApprovalReceiver,
+    pending_hard_approval: Option<PendingHardApproval>,
     approval_scroll: ScrollState,
     approval_scroll_metrics: (usize, usize),
     dialog_scroll: ScrollState,
@@ -302,8 +301,6 @@ pub struct App {
     /// provider models APIs and to show per-provider connection status in
     /// the setup overlay.
     settings: Arc<crate::config::SettingsStore>,
-    /// Per-process override, when one differs from persisted settings.
-    sandbox_mode_override: Option<crate::config::SandboxMode>,
     /// Models discovered from each provider's models API, keyed by provider
     /// name. Once populated, replaces the curated fallback list in the
     /// model picker.
@@ -548,9 +545,9 @@ pub(crate) struct PendingAsk {
     reply: Option<oneshot::Sender<crate::tui::host_ui::AskAnswer>>,
 }
 
-struct PendingSandboxApproval {
-    request: Option<crate::sandbox_approval::ApprovalRequest>,
-    reply: oneshot::Sender<crate::sandbox_approval::ApprovalDecision>,
+struct PendingHardApproval {
+    request: Option<crate::hard_approval::ApprovalRequest>,
+    reply: oneshot::Sender<crate::hard_approval::ApprovalDecision>,
 }
 
 /// Work a route stage asked for but could not run itself.
@@ -841,8 +838,8 @@ impl App {
             extension_status: std::collections::BTreeMap::new(),
             ask_rx: runtime.ask_rx,
             pending_ask: None,
-            sandbox_approval_rx: runtime.sandbox_approval_rx,
-            pending_sandbox_approval: None,
+            hard_approval_rx: runtime.hard_approval_rx,
+            pending_hard_approval: None,
             approval_scroll: {
                 let mut scroll = ScrollState::new();
                 scroll.set_offset(0);
@@ -862,7 +859,6 @@ impl App {
             dialog_manual_scroll: false,
             dialog_title: String::new(),
             settings: runtime.settings,
-            sandbox_mode_override: runtime.sandbox_mode_override,
             model_catalog: HashMap::new(),
             pending_list_model: None,
             model_fetches_in_flight: HashSet::new(),
@@ -1415,16 +1411,9 @@ impl App {
 
     pub(crate) fn presentation_state(&self) -> PresentationState {
         let settings = self.settings.snapshot();
-        let sandbox = self
-            .sandbox_mode_override
-            .unwrap_or_else(|| settings.sandbox_mode());
         let profile = self.settings.active_profile_name();
-        let approval_mode = presentation::safety_status_label(
-            profile.as_deref(),
-            settings.approval_mode(),
-            sandbox,
-            settings.approval_policy(),
-        );
+        let approval_mode =
+            presentation::safety_status_label(profile.as_deref(), settings.approval_mode());
         PresentationState {
             command_prefix: !self.keymap.pending().is_empty(),
             draft_attachments: self.composer.chips().len() + self.pending_images.len(),
@@ -1438,7 +1427,6 @@ impl App {
                 } else {
                     None
                 },
-                safety_warning: crate::exec::sandbox::danger_warning(sandbox).map(str::to_string),
             },
             stream_preview: self.stream_preview.clone(),
             busy: self.busy,
@@ -1955,7 +1943,7 @@ impl App {
                         if !self.workflow.editor_requested {
                             self.close_workflow();
                         }
-                        self.deny_pending_sandbox_approval();
+                        self.deny_pending_hard_approval();
                         self.publish_remaining_transcript(terminal);
                         return Ok(());
                     }
@@ -1977,7 +1965,7 @@ impl App {
                 if let Err(error) = self.save_draft() {
                     self.push_system(format!("Could not save draft: {error:#}"));
                 }
-                self.deny_pending_sandbox_approval();
+                self.deny_pending_hard_approval();
                 self.publish_remaining_transcript(terminal);
                 return Ok(());
             }
@@ -2232,7 +2220,7 @@ impl App {
             self.record_attention(format!("question:{}", uuid::Uuid::new_v4()), "Question needs an answer", "The conversation is waiting for your answer. Close this view to return to the question.".into(), attention::Target::Conversation);
             applied_ui_command = true;
         }
-        if self.poll_sandbox_approval() {
+        if self.poll_hard_approval() {
             return Ok(());
         }
         if applied_ui_command {
@@ -2311,7 +2299,7 @@ impl App {
                     if self.render_mode.is_fullscreen()
                         && self.pending_ask.is_none()
                         && self.setup.is_none()
-                        && self.pending_sandbox_approval.is_none()
+                        && self.pending_hard_approval.is_none()
                         && self.workflow.panel.is_none()
                         && self.handle_fullscreen_selection_key(&key)
                     {
@@ -2320,7 +2308,7 @@ impl App {
                     self.handle_key(key).await;
                 }
                 CrosstermEvent::Mouse(mouse) => {
-                    if self.pending_sandbox_approval.is_none() && self.question_mouse(mouse) {
+                    if self.pending_hard_approval.is_none() && self.question_mouse(mouse) {
                         continue;
                     }
                     let area = terminal.get_frame().area();
@@ -2558,7 +2546,7 @@ impl App {
     /// Ownership comes from [`routing::InputSurfaces`] and delivery from
     /// tuika's [`Router`], the same pair [`handle_paste`](Self::handle_paste)
     /// uses, so a surface added here cannot be missed by another event kind.
-    /// That is how a paste used to reach the composer behind the sandbox
+    /// That is how a paste used to reach the composer behind the
     /// approval prompt: two chains, and only one of them knew about it.
     async fn handle_key(&mut self, key: KeyEvent) {
         let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) else {
@@ -2592,7 +2580,7 @@ impl App {
         // this one exception is spelled out here instead of declared.
         let search_owns_keyboard = matches!(
             surfaces.owner(&event),
-            routing::HISTORY_SEARCH | routing::WORKFLOW | routing::SANDBOX_APPROVAL
+            routing::HISTORY_SEARCH | routing::WORKFLOW | routing::HARD_APPROVAL
         );
 
         if !search_owns_keyboard && self.busy && key.code != KeyCode::Esc {
@@ -2637,8 +2625,8 @@ impl App {
             self.handle_search_key(key);
             InputOutcome::Consumed
         });
-        router.target_fn(routing::SANDBOX_APPROVAL, |_| {
-            self.handle_sandbox_approval_key(key);
+        router.target_fn(routing::HARD_APPROVAL, |_| {
+            self.handle_hard_approval_key(key);
             InputOutcome::Consumed
         });
         router.target_fn(routing::WORKFLOW, |_| {
@@ -2682,7 +2670,7 @@ impl App {
         routing::InputSurfaces {
             workflow_focused: self.workflow.panel.is_some() && self.workflow.focused,
             searching: self.history.is_searching(),
-            awaiting_sandbox_approval: self.pending_sandbox_approval.is_some(),
+            awaiting_hard_approval: self.pending_hard_approval.is_some(),
             // A manually opened/focused sidebar captures task navigation keys.
             // An automatically opened sidebar is passive and leaves the
             // composer live.
@@ -2709,7 +2697,7 @@ impl App {
             }
             GlobalAction::Editor => {
                 if self.pending_ask.is_none()
-                    && self.pending_sandbox_approval.is_none()
+                    && self.pending_hard_approval.is_none()
                     && self.setup.is_none()
                 {
                     self.workflow.editor_requested = true;
@@ -2737,10 +2725,10 @@ impl App {
         None
     }
 
-    fn poll_sandbox_approval(&mut self) -> bool {
+    fn poll_hard_approval(&mut self) -> bool {
         if self.pending_ask.is_none()
-            && self.pending_sandbox_approval.is_none()
-            && let Ok((request, reply)) = self.sandbox_approval_rx.try_recv()
+            && self.pending_hard_approval.is_none()
+            && let Ok((request, reply)) = self.hard_approval_rx.try_recv()
         {
             self.push_system(format!("approval needed: {}", request.reason));
             self.lines.push(ChatLine {
@@ -2748,11 +2736,7 @@ impl App {
                 text: request.command.clone(),
             });
             let scope = match request.scope {
-                crate::sandbox_approval::ApprovalScope::FullAccess => "danger-full-access",
-                crate::sandbox_approval::ApprovalScope::Sandboxed => {
-                    "this command inside the active sandbox"
-                }
-                crate::sandbox_approval::ApprovalScope::Memory => "durable memory changes",
+                crate::hard_approval::ApprovalScope::Memory => "durable memory changes",
             };
             self.push_system(format!(
                 "press y to approve {scope} once, a to approve {scope} for this session, n or Esc to deny"
@@ -2760,7 +2744,7 @@ impl App {
             if let Some(status) = self.reports.as_mut() {
                 status.blocked_permission(&request.command);
             }
-            self.pending_sandbox_approval = Some(PendingSandboxApproval {
+            self.pending_hard_approval = Some(PendingHardApproval {
                 request: Some(request),
                 reply,
             });
@@ -2772,15 +2756,15 @@ impl App {
         false
     }
 
-    /// Keyboard handling for the y/a/n sandbox approval prompt.
-    fn handle_sandbox_approval_key(&mut self, key: KeyEvent) {
+    /// Keyboard handling for the y/a/n hard approval prompt.
+    fn handle_hard_approval_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('d') && key.modifiers == KeyModifiers::CONTROL {
-            self.deny_pending_sandbox_approval();
+            self.deny_pending_hard_approval();
             self.should_quit = true;
             return;
         }
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-            self.deny_pending_sandbox_approval();
+            self.deny_pending_hard_approval();
             return;
         }
         if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -2800,32 +2784,32 @@ impl App {
             && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') if is_plain_character => {
-                if let Some(pending) = self.pending_sandbox_approval.take() {
+                if let Some(pending) = self.pending_hard_approval.take() {
                     let _ = pending
                         .reply
-                        .send(crate::sandbox_approval::ApprovalDecision::ApproveOnce);
+                        .send(crate::hard_approval::ApprovalDecision::ApproveOnce);
                     self.push_system("approved".into());
                 }
             }
             KeyCode::Char('a') | KeyCode::Char('A') if is_plain_character => {
-                if let Some(pending) = self.pending_sandbox_approval.take() {
+                if let Some(pending) = self.pending_hard_approval.take() {
                     let _ = pending
                         .reply
-                        .send(crate::sandbox_approval::ApprovalDecision::ApproveForSession);
+                        .send(crate::hard_approval::ApprovalDecision::ApproveForSession);
                     self.push_system("approved for this session".into());
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.deny_pending_sandbox_approval();
+                self.deny_pending_hard_approval();
             }
             _ => {}
         }
-        if self.pending_sandbox_approval.is_none() {
+        if self.pending_hard_approval.is_none() {
             self.attention
                 .items
                 .retain(|notice| !notice.key.starts_with("approval:"));
         }
-        if self.pending_sandbox_approval.is_none()
+        if self.pending_hard_approval.is_none()
             && self.busy
             && let Some(status) = self.reports.as_mut()
         {
@@ -2900,7 +2884,7 @@ impl App {
     fn composer_mouse(&mut self, mouse: MouseEvent) -> bool {
         if self.setup.is_some()
             || self.pending_ask.is_some()
-            || self.pending_sandbox_approval.is_some()
+            || self.pending_hard_approval.is_some()
             || self.workflow.focused
             || self.background_panel_focused
         {
@@ -3061,7 +3045,7 @@ impl App {
     /// mirror [`handle_key`](Self::handle_key) by hand and drifted anyway,
     /// twice: an overlay-bound paste landing in the composer behind it is how a
     /// pasted credential ended up sitting in the input once an extension prompt
-    /// closed, and the chain never grew the sandbox-approval branch its
+    /// closed, and the chain never grew the approval-prompt branch its
     /// counterpart had. Both surfaces now come from one shared
     /// [`routing::InputSurfaces`] table, so there is no second copy to drift.
     async fn handle_paste(&mut self, pasted: String) {
@@ -3095,7 +3079,7 @@ impl App {
         router.target_fn(routing::HISTORY_SEARCH, |_| InputOutcome::Consumed);
         // A prompt that reads single keystrokes has nowhere to put pasted text.
         // It still owns the event, so the surface underneath never sees it.
-        router.target_fn(routing::SANDBOX_APPROVAL, |_| InputOutcome::Consumed);
+        router.target_fn(routing::HARD_APPROVAL, |_| InputOutcome::Consumed);
         router.target_fn(routing::WORKFLOW, |_| {
             self.workflow_paste(&pasted);
             InputOutcome::Consumed
@@ -3295,14 +3279,14 @@ impl App {
         }
     }
 
-    fn deny_pending_sandbox_approval(&mut self) {
+    fn deny_pending_hard_approval(&mut self) {
         self.attention
             .items
             .retain(|notice| !notice.key.starts_with("approval:"));
-        if let Some(pending) = self.pending_sandbox_approval.take() {
+        if let Some(pending) = self.pending_hard_approval.take() {
             let _ = pending
                 .reply
-                .send(crate::sandbox_approval::ApprovalDecision::Deny);
+                .send(crate::hard_approval::ApprovalDecision::Deny);
             self.push_system("denied".into());
         }
     }
@@ -6695,10 +6679,6 @@ flowchart TD
                 author: Author::Stderr,
                 text: "stderr: permission denied for a deliberately-long-path".into(),
             },
-            ChatLine {
-                author: Author::Sandbox,
-                text: "native sandbox likely blocked this operation".into(),
-            },
         ];
 
         for width in [12, 16, 24, 40, 80] {
@@ -6886,7 +6866,6 @@ flowchart TD
             startup: StartupPresentation {
                 workspace: "/work/yolop".to_string(),
                 repository: None,
-                safety_warning: None,
             },
             stream_preview: None,
             busy: false,
@@ -8017,10 +7996,10 @@ flowchart TD
     }
 
     #[tokio::test]
-    async fn sandbox_approval_can_be_granted_for_the_session() {
+    async fn hard_approval_can_be_granted_for_the_session() {
         let mut test = app_with_llmsim().await;
         let (reply, answer) = oneshot::channel();
-        test.app.pending_sandbox_approval = Some(PendingSandboxApproval {
+        test.app.pending_hard_approval = Some(PendingHardApproval {
             request: None,
             reply,
         });
@@ -8031,21 +8010,21 @@ flowchart TD
 
         assert_eq!(
             answer.await.unwrap(),
-            crate::sandbox_approval::ApprovalDecision::ApproveForSession
+            crate::hard_approval::ApprovalDecision::ApproveForSession
         );
-        assert!(test.app.pending_sandbox_approval.is_none());
+        assert!(test.app.pending_hard_approval.is_none());
         assert!(test.app.lines.iter().any(|line| {
             line.author == Author::System && line.text == "approved for this session"
         }));
     }
 
     #[tokio::test]
-    async fn modified_a_does_not_grant_sandbox_approval_for_the_session() {
+    async fn modified_a_does_not_grant_hard_approval_for_the_session() {
         let mut test = app_with_llmsim().await;
 
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
             let (reply, mut answer) = oneshot::channel();
-            test.app.pending_sandbox_approval = Some(PendingSandboxApproval {
+            test.app.pending_hard_approval = Some(PendingHardApproval {
                 request: None,
                 reply,
             });
@@ -8054,12 +8033,12 @@ flowchart TD
                 .handle_key(KeyEvent::new(KeyCode::Char('a'), modifiers))
                 .await;
 
-            assert!(test.app.pending_sandbox_approval.is_some());
+            assert!(test.app.pending_hard_approval.is_some());
             assert!(matches!(
                 answer.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
             ));
-            test.app.pending_sandbox_approval = None;
+            test.app.pending_hard_approval = None;
         }
     }
 
@@ -8611,21 +8590,14 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn presentation_state_exposes_sandbox_and_hard_approval_matrix() {
+    async fn presentation_state_exposes_the_approval_mode() {
         let test = app_with_llmsim().await;
         test.app
             .settings
-            .set_sandbox_mode(crate::config::SandboxMode::ReadOnly)
-            .unwrap();
-        test.app
-            .settings
-            .set_approval_policy(crate::config::ApprovalPolicy::Never)
+            .set_approval_mode(crate::config::ApprovalMode::Protective)
             .unwrap();
 
-        assert_eq!(
-            test.app.presentation_state().approval_mode,
-            "normal · read-only · never"
-        );
+        assert_eq!(test.app.presentation_state().approval_mode, "protective");
     }
 
     #[test]
@@ -9231,7 +9203,7 @@ flowchart TD
     /// pasted text landed in the composer behind an open dialog and went out
     /// with the next prompt the user submitted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn paste_does_not_reach_the_composer_behind_a_sandbox_approval() {
+    async fn paste_does_not_reach_the_composer_behind_a_hard_approval() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
@@ -9245,7 +9217,7 @@ flowchart TD
         app.set_input_text(String::new());
 
         let (reply, _answer_rx) = oneshot::channel();
-        app.pending_sandbox_approval = Some(PendingSandboxApproval {
+        app.pending_hard_approval = Some(PendingHardApproval {
             request: None,
             reply,
         });
@@ -9258,7 +9230,7 @@ flowchart TD
             app.input_text()
         );
         assert!(
-            app.pending_sandbox_approval.is_some(),
+            app.pending_hard_approval.is_some(),
             "a paste must not answer the prompt either"
         );
     }

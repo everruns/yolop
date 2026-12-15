@@ -43,7 +43,6 @@ const EXTENSIONS_COMMAND_NAME: &str = "extensions";
 pub(crate) const EXTENSIONS_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: EXTENSIONS_CAPABILITY_ID,
     cli_subcommand: EXTENSIONS_CAPABILITY_ID,
-    read_only_operations: &["list"],
     summary: "install, enable, configure, reload, and scaffold extension packages",
 };
 
