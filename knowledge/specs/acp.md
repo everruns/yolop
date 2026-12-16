@@ -111,7 +111,7 @@ support copy, while other API-key failures explain ACP's secure-input boundary
 and the environment/restart path. Invalid Codex credentials are cleared before
 reauthentication.
 
-### Local setup page (opt-in, off by default)
+### Local setup page (on by default)
 
 Stable ACP has no secure input surface: the client owns every field, and the
 only agent-initiated ask is a permission request, a fixed option list that
@@ -121,12 +121,15 @@ have no in-conversation path. What ACP does have is agent-handled
 authentication, where `authenticate` hands control to the agent for an
 out-of-band flow. The `acp-setup-page` feature generalises that past OAuth.
 
-Turn it on with `yolop --acp --acp-setup-page` for one run, or with the
-`acp_setup_page` setting (through `set_config`, see
+It is on by default (owner decision, 2026-12-16): without it an editor user
+with no key in the agent's environment cannot connect an API-key provider at
+all. Turn it off with `yolop --acp --no-acp-setup-page` for one run, or with
+`acp_setup_page = false` (through `set_config`, see
 `knowledge/specs/configuration.md`) for every launch. The setting is what matters
 in practice: the editor owns the spawn arguments, so a flag means editing the
-client's agent config. With the page off, nothing binds
-a listener and the method is never advertised.
+client's agent config. The listener binds only when the page is opened or
+offered; with the page off, nothing binds a listener and the method is never
+advertised.
 
 - `initialize.authMethods` gains `local_setup_page`, "Open the yolop setup
   page". `authenticate` binds a loopback listener, opens the browser at

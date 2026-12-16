@@ -196,13 +196,13 @@ struct Cli {
     #[arg(long = "env-context", global = true, value_name = "KEY=VALUE")]
     env_context: Vec<String>,
 
-    /// Offer the loopback provider setup page to ACP clients for this run: an
-    /// extra authentication method, plus a link posted when a session opens
-    /// with no provider connected. ACP has no secure way to ask for an API key,
-    /// so the page is where one can be typed. Off unless this flag or the
-    /// `acp_setup_page` setting is on. See `knowledge/specs/acp.md`.
-    #[arg(long = "acp-setup-page", requires = "acp")]
-    acp_setup_page: bool,
+    /// Do not offer the loopback provider setup page to ACP clients for this
+    /// run. The page is on by default: an extra authentication method, plus a
+    /// link posted when a session opens with no provider connected, because
+    /// ACP has no secure way to ask for an API key. The `acp_setup_page = false`
+    /// setting turns it off for every launch. See `knowledge/specs/acp.md`.
+    #[arg(long = "no-acp-setup-page", requires = "acp")]
+    no_acp_setup_page: bool,
 
     /// Resume an Engine session, importing saved legacy history when needed.
     /// Canonical history lives in the local Engine authority; JSONL remains an
@@ -1176,10 +1176,11 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         if cli.trajectory_out.is_some() {
             eprintln!("yolop: --trajectory-out is ignored in --acp mode");
         }
-        // The flag turns the page on for one run; the setting turns it on for
-        // every editor launch, which is what matters when the editor owns the
-        // spawn arguments.
-        let setup_page = cli.acp_setup_page || settings.snapshot().acp_setup_page_enabled();
+        // On by default: an editor user with no key in the agent's environment
+        // has no other way to connect an API-key provider. The flag turns it off
+        // for one run; the setting turns it off for every editor launch, which
+        // is what matters when the editor owns the spawn arguments.
+        let setup_page = !cli.no_acp_setup_page && settings.snapshot().acp_setup_page_enabled();
         return editor::acp::run_stdio(
             provider,
             provider_was_explicit,
@@ -3563,7 +3564,7 @@ mod tests {
             env_context: vec![],
             config_dir: None,
             data_dir: None,
-            acp_setup_page: false,
+            no_acp_setup_page: false,
             session: None,
             session_dir: None,
             trajectory_out: None,
@@ -3680,7 +3681,7 @@ mod tests {
             env_context: vec![],
             config_dir: None,
             data_dir: None,
-            acp_setup_page: false,
+            no_acp_setup_page: false,
             session: None,
             session_dir: None,
             trajectory_out: None,

@@ -170,8 +170,8 @@ pub struct Settings {
     pub continuation_max_seconds: u64,
     /// Whether `--acp` offers the loopback provider setup page: an extra ACP
     /// authentication method, and a link posted when a session opens with no
-    /// provider connected. Off by default; the page binds a local HTTP
-    /// listener, so it is opt-in per user rather than always live.
+    /// provider connected. On by default, since ACP has no other way to enter
+    /// an API key; the listener binds only when the page is opened or offered.
     pub acp_setup_page: bool,
     /// Git worktree isolation for code changes (`auto`, `always`, `off`).
     pub worktrees: WorktreesMode,
@@ -225,7 +225,7 @@ impl Default for Settings {
             continuation_max_turns: 5,
             continuation_max_tokens: 256_000,
             continuation_max_seconds: 600,
-            acp_setup_page: false,
+            acp_setup_page: true,
             worktrees: WorktreesMode::Auto,
             theme: None,
             chatgpt_client_id: None,
@@ -266,7 +266,7 @@ impl Settings {
         let acp_setup_page = table
             .get("acp_setup_page")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let worktrees = table
             .get("worktrees")
             .and_then(Value::as_str)
@@ -384,9 +384,9 @@ impl Settings {
                 Value::Integer(self.continuation_max_seconds as i64),
             );
         }
-        // Off by default, so only an opt-in is worth writing.
-        if self.acp_setup_page {
-            table.insert("acp_setup_page".to_string(), Value::Boolean(true));
+        // On by default, so only an opt-out is worth writing.
+        if !self.acp_setup_page {
+            table.insert("acp_setup_page".to_string(), Value::Boolean(false));
         }
         // Only persist a non-default level so settings.toml stays sparse.
         if self.approval_mode != ApprovalMode::Normal {
@@ -1903,20 +1903,20 @@ mod tests {
     }
 
     #[test]
-    fn acp_setup_page_defaults_off_and_round_trips_when_enabled() {
+    fn acp_setup_page_defaults_on_and_round_trips_when_disabled() {
         let settings = Settings::from_table(&Table::new());
-        assert!(!settings.acp_setup_page_enabled());
+        assert!(settings.acp_setup_page_enabled());
         // Default stays out of the file to keep it sparse.
         assert!(!settings.to_table().contains_key("acp_setup_page"));
 
         let tmp = tempfile::tempdir().expect("tmp");
         let path = tmp.path().join("settings.toml");
         let store = SettingsStore::open(path.clone());
-        store.set_acp_setup_page(true).expect("save");
-        assert!(store.snapshot().acp_setup_page_enabled());
+        store.set_acp_setup_page(false).expect("save");
+        assert!(!store.snapshot().acp_setup_page_enabled());
         // Survives a reopen.
         assert!(
-            SettingsStore::open(path)
+            !SettingsStore::open(path)
                 .snapshot()
                 .acp_setup_page_enabled()
         );

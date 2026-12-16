@@ -87,7 +87,7 @@ pub trait RuntimeFactory: Send + Sync + 'static {
     async fn session_exists(&self, session_id: RuntimeSessionId) -> bool;
 
     /// URL of a live loopback setup page, when this run serves one (the
-    /// `--acp-setup-page` flag or the `acp_setup_page` setting). `None`
+    /// default, unless `--no-acp-setup-page` or `acp_setup_page = false`). `None`
     /// disables the no-provider hint.
     async fn setup_page_url(&self) -> Option<String> {
         None

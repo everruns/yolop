@@ -227,7 +227,7 @@ pub fn schema() -> &'static [ConfigField] {
                           a session opens with no provider connected. Lets an editor connect an \
                           API-key provider, which ACP itself has no secure way to ask for.",
             kind: ValueKind::Bool,
-            default: Some("off"),
+            default: Some("on"),
             examples: &["on", "off"],
             provider_scoped: false,
         },

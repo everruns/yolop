@@ -6,6 +6,9 @@
   flow in the editor chat, and `/setup login <provider>` accepts a provider
   name. A Codex login rejected by access enforcement now has a recovery path
   inside ACP.
+- [ACP](specs/acp.md): the local setup page is on by default (owner decision).
+  `--no-acp-setup-page` or `acp_setup_page = false` turns it off;
+  `--acp-setup-page` is gone.
 
 ## 2026-12-15, Approval is soft only
 

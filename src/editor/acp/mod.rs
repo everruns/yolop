@@ -42,9 +42,9 @@ pub use server::{RuntimeFactory, SessionExtras, serve};
 /// generic fallback for providers with no browser login of their own.
 pub(crate) const SETUP_PAGE_AUTH_METHOD: &str = "local_setup_page";
 
-/// `setup_page` mirrors the `--acp-setup-page` flag and the `acp_setup_page`
-/// setting. With it off the method is never advertised and no listener is ever
-/// bound, so the default ACP surface is unchanged.
+/// `setup_page` is on unless `--no-acp-setup-page` or `acp_setup_page = false`
+/// turns it off. With it off the method is never advertised and no listener is
+/// ever bound.
 pub(crate) fn advertised_auth_methods(setup_page: bool) -> Vec<AuthMethod> {
     let mut methods = vec![
         AuthMethod::Agent(
