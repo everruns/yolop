@@ -77,6 +77,9 @@ pub struct SessionExtras {
     pub additional_directories: Vec<PathBuf>,
 }
 
+/// Receives `(verification_uri, user_code)` once a device sign-in starts.
+pub type DeviceCodeSink = Box<dyn FnOnce(&str, &str) + Send>;
+
 /// Builds a runtime for a freshly opened ACP session. Abstracted so tests can
 /// substitute a scripted llmsim runtime for the real provider wiring.
 #[async_trait]
@@ -102,6 +105,15 @@ pub trait RuntimeFactory: Send + Sync + 'static {
 
     async fn authenticate(&self, method_id: &str) -> Result<()> {
         anyhow::bail!("unknown authentication method `{method_id}`")
+    }
+
+    /// Codex device-code sign-in (`/setup login codex --device`), the Codex
+    /// client route that a browser sign-in on the default open-source route
+    /// cannot reach. ACP `authenticate` has nowhere to show a code, so this is
+    /// not an advertised method: only the slash command runs it, and
+    /// `on_code` posts the verification URL and code into the chat.
+    async fn codex_device_login(&self, _on_code: DeviceCodeSink) -> Result<()> {
+        anyhow::bail!("Codex device sign-in is not available in this agent")
     }
 
     /// v2 `auth/logout`: forget the credentials the advertised methods store.
@@ -1592,6 +1604,12 @@ fn select_setup_auth_method(
         .map(|method| method.id().to_string())
         .collect::<Vec<_>>();
     if let Some(id) = requested {
+        // `/setup login codex` names the provider, as the CLI does; its
+        // browser sign-in is the method that serves it.
+        let browser = format!("{id}_browser");
+        if !available.iter().any(|method| method == id) && available.contains(&browser) {
+            return Ok(Some(browser));
+        }
         return available
             .contains(&id.to_string())
             .then(|| Some(id.to_string()))
@@ -1628,11 +1646,32 @@ async fn run_setup_login<F: RuntimeFactory>(
     args: &str,
 ) -> Option<StopReason> {
     let mut parts = args.split_whitespace();
-    let requested = match parts.next() {
-        None => None,
-        Some("login" | "reauthenticate") => parts.next(),
+    let (requested, device) = match parts.next() {
+        None => (None, false),
+        Some("login" | "reauthenticate") => {
+            let rest = parts.collect::<Vec<_>>();
+            let device = rest.contains(&"--device");
+            (
+                rest.into_iter().find(|part| !part.starts_with("--")),
+                device,
+            )
+        }
         Some(_) => return None,
     };
+    if device {
+        // Same spelling as `yolop setup login codex --device`, so the hint a
+        // rejected Codex login prints works in the editor too.
+        if requested.is_some_and(|provider| provider != "codex") {
+            peer.session_update(
+                &session.acp_id,
+                SessionUpdate::AgentMessageChunk(protocol::text_chunk(
+                    "`--device` sign-in is only available for codex: `/setup login codex --device`",
+                )),
+            );
+            return Some(StopReason::EndTurn);
+        }
+        return Some(run_codex_device_login(server, peer, session).await);
+    }
     let methods = server.factory.auth_methods();
     if methods.is_empty() {
         return None;
@@ -1663,11 +1702,54 @@ async fn run_setup_login<F: RuntimeFactory>(
             }
         };
 
+    let tool_call_id = start_setup_login_call(peer, session, json!(method_id), "/setup login");
+    let result = server.factory.authenticate(&method_id).await;
+    finish_setup_login_call(server, peer, session, tool_call_id, result).await;
+    Some(StopReason::EndTurn)
+}
+
+/// `/setup login codex --device`: post the verification URL and code as soon
+/// as the device flow issues them, then wait for the person to approve it.
+async fn run_codex_device_login<F: RuntimeFactory>(
+    server: &Arc<Server<F>>,
+    peer: &Arc<Peer>,
+    session: &Arc<Session>,
+) -> StopReason {
+    let tool_call_id = start_setup_login_call(
+        peer,
+        session,
+        json!("codex_device"),
+        "/setup login codex --device",
+    );
+    let on_code: DeviceCodeSink = Box::new({
+        let peer = peer.clone();
+        let acp_id = session.acp_id.clone();
+        move |verification_uri, user_code| {
+            peer.session_update(
+                &acp_id,
+                SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
+                    "To sign in to Codex, open {verification_uri} and enter code {user_code}. \
+                     Waiting for you to approve it..."
+                ))),
+            );
+        }
+    });
+    let result = server.factory.codex_device_login(on_code).await;
+    finish_setup_login_call(server, peer, session, tool_call_id, result).await;
+    StopReason::EndTurn
+}
+
+fn start_setup_login_call(
+    peer: &Arc<Peer>,
+    session: &Arc<Session>,
+    method_id: Value,
+    title: &str,
+) -> String {
     let tool_call_id = format!("command_{}", peer.next_id.fetch_add(1, Ordering::Relaxed));
     peer.session_update(
         &session.acp_id,
         SessionUpdate::ToolCall(
-            ToolCall::new(tool_call_id.clone(), "/setup login")
+            ToolCall::new(tool_call_id.clone(), title)
                 .kind(ToolKind::Execute)
                 .status(ToolCallStatus::InProgress)
                 .raw_input(json!({
@@ -1678,8 +1760,16 @@ async fn run_setup_login<F: RuntimeFactory>(
                 })),
         ),
     );
+    tool_call_id
+}
 
-    let result = server.factory.authenticate(&method_id).await;
+async fn finish_setup_login_call<F: RuntimeFactory>(
+    server: &Arc<Server<F>>,
+    peer: &Arc<Peer>,
+    session: &Arc<Session>,
+    tool_call_id: String,
+    result: Result<()>,
+) {
     let (success, message) = match &result {
         Ok(()) => (
             true,
@@ -1706,7 +1796,6 @@ async fn run_setup_login<F: RuntimeFactory>(
             emit_config_options(peer, &open_session).await;
         }
     }
-    Some(StopReason::EndTurn)
 }
 
 /// With nothing connected, an ACP session can only run the offline `llmsim`
@@ -2278,6 +2367,20 @@ mod tests {
             select_setup_auth_method(&without_page, None, "openai").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn setup_login_accepts_a_provider_name_for_its_browser_sign_in() {
+        let methods = super::super::advertised_auth_methods(false);
+        assert_eq!(
+            select_setup_auth_method(&methods, Some("codex"), "openai").unwrap(),
+            Some("codex_browser".to_string())
+        );
+        assert_eq!(
+            select_setup_auth_method(&methods, Some("codex_browser"), "openai").unwrap(),
+            Some("codex_browser".to_string())
+        );
+        assert!(select_setup_auth_method(&methods, Some("openai"), "openai").is_err());
     }
 
     #[test]

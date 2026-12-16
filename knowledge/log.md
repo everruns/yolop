@@ -1,5 +1,12 @@
 # Knowledge Log
 
+## 2026-12-16, Codex device sign-in over ACP
+
+- [ACP](specs/acp.md): `/setup login codex --device` runs the Codex device
+  flow in the editor chat, and `/setup login <provider>` accepts a provider
+  name. A Codex login rejected by access enforcement now has a recovery path
+  inside ACP.
+
 ## 2026-12-15, Approval is soft only
 
 - [Approval](specs/approval.md): Yolop is "anti-approve" (owner decision).

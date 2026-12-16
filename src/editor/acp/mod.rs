@@ -119,6 +119,14 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         }
     }
 
+    async fn codex_device_login(&self, on_code: server::DeviceCodeSink) -> Result<()> {
+        let client_id = crate::auth::codex::device_sign_in_client_id(&self.settings.snapshot())?;
+        let pending = crate::auth::codex::start_device_login(&client_id).await?;
+        on_code(&pending.verification_uri, &pending.user_code);
+        let auth = crate::auth::codex::complete_device_login(pending).await?;
+        self.settings.set_codex_auth(auth)
+    }
+
     async fn logout(&self) -> Result<()> {
         // The two browser logins store a Codex OAuth grant and an OpenRouter
         // key; logging out forgets both. Keys from the environment stay, since
@@ -329,6 +337,12 @@ mod tests {
                 method_id == "test_connect_openai",
                 "unknown test auth method"
             );
+            self.settings
+                .set_token("openai".to_string(), "test-token".to_string())
+        }
+
+        async fn codex_device_login(&self, on_code: server::DeviceCodeSink) -> Result<()> {
+            on_code("https://auth.example/codex/device", "TEST-CODE");
             self.settings
                 .set_token("openai".to_string(), "test-token".to_string())
         }
@@ -2035,6 +2049,55 @@ mod tests {
             "authenticated provider must become selectable: {config_update:?}"
         );
         assert!(!run.assistant_text().contains("model should not run"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setup_login_codex_device_shows_the_code_in_the_chat() {
+        let run = with_sdk_client(fixed("model should not run"), |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+            SdkClient::prompt(&mut session, "/setup login codex --device").await
+        })
+        .await;
+
+        assert_eq!(run.stop_reason, StopReason::EndTurn);
+        let text = run.assistant_text();
+        assert!(
+            text.contains("https://auth.example/codex/device") && text.contains("TEST-CODE"),
+            "device code must reach the chat, got: {text}"
+        );
+        let started = run
+            .updates_of_kind("tool_call")
+            .into_iter()
+            .find(|update| update["title"] == "/setup login codex --device")
+            .expect("device login tool call");
+        assert_eq!(started["rawInput"]["authenticationMethod"], "codex_device");
+        let completed = run
+            .updates_of_kind("tool_call_update")
+            .into_iter()
+            .find(|update| update["status"] == "completed")
+            .expect("completed device login");
+        assert_eq!(completed["rawOutput"]["success"], true);
+        assert!(
+            !run.updates_of_kind("config_option_update").is_empty(),
+            "model options must refresh after a device login"
+        );
+        assert!(!text.contains("model should not run"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setup_login_device_is_codex_only() {
+        let run = with_sdk_client(fixed("model should not run"), |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+            SdkClient::prompt(&mut session, "/setup login openai --device").await
+        })
+        .await;
+
+        let text = run.assistant_text();
+        assert!(text.contains("only available for codex"), "got: {text}");
+        assert!(run.updates_of_kind("tool_call").is_empty());
+        assert!(!text.contains("model should not run"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

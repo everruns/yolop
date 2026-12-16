@@ -99,7 +99,14 @@ the supplied value. Plain `/setup` and `/setup login` run the active provider's
 advertised login, or ask the user to choose a method when the active provider
 has none. This gives failed Codex and OpenRouter sessions an in-conversation
 recovery path even when the client does not expose its own authentication
-control. Codex authentication failures point to that command instead of generic
+control. `/setup login <provider>` accepts the provider name (`codex`,
+`openrouter`) for its browser method. `/setup login codex --device` runs the
+Codex device-code sign-in and posts the verification URL and code into the
+chat; it is the only ACP path to the Codex client route when the default
+browser sign-in uses the open-source route ([ChatGPT sign-in](chatgpt-sign-in.md)),
+so the "access enforcement rejected" hint names it. It is a slash command, not
+an advertised `authenticate` method, because `authenticate` has nowhere to show
+a code. Codex authentication failures point to that command instead of generic
 support copy, while other API-key failures explain ACP's secure-input boundary
 and the environment/restart path. Invalid Codex credentials are cleared before
 reauthentication.
