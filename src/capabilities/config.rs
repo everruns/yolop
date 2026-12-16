@@ -935,10 +935,10 @@ impl SetConfigTool {
                 Ok(saved(format!("proactive_wake = {}", on_off(enabled))))
             }
             KeyTarget::AcpSetupPage => {
-                // `clear` reverts to the default (off), keeping settings.toml sparse.
+                // `clear` reverts to the default (on), keeping settings.toml sparse.
                 if clearing {
-                    self.settings.set_acp_setup_page(false).map_err(map_err)?;
-                    return Ok(saved("cleared acp_setup_page (default off)".to_string()));
+                    self.settings.set_acp_setup_page(true).map_err(map_err)?;
+                    return Ok(saved("cleared acp_setup_page (default on)".to_string()));
                 }
                 let enabled = parse_on_off(value).ok_or_else(|| {
                     "acp_setup_page expects on/off (true/false, yes/no)".to_string()

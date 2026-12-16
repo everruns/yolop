@@ -597,7 +597,8 @@ fn codex_auth_error_hint(error: &str) -> Option<String> {
         // call Codex-only models and vice versa.
         Some(
             "This Codex login cannot call that model (access enforcement rejected it): \
-            re-login with `yolop setup login codex --device` for Codex OAuth, \
+            sign in again with the Codex device code (`/setup login codex --device`, \
+            or `yolop setup login codex --device` in a terminal), \
             or switch to a model your current login can call."
                 .to_string(),
         )

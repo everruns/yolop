@@ -1,5 +1,5 @@
-//! Loopback setup page, opt-in per run (`--acp-setup-page`) or per user (the
-//! `acp_setup_page` setting).
+//! Loopback setup page, on by default; off per run (`--no-acp-setup-page`) or
+//! per user (`acp_setup_page = false`).
 //!
 //! ACP has no secure way for an agent to ask for free text, let alone a secret:
 //! the client owns every input surface, and the only agent-initiated ask is
