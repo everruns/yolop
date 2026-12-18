@@ -244,8 +244,12 @@ Published upstream support is not by itself a reason to delete host policy:
   host argument detail for yolop-owned tools; the `session_tasks` tools use
   upstream narration.
 - Tool argument validation is core's `tool_argument_validation` builtin
-  (everruns#6076, a port of yolop's guard with the same privacy and resource
-  bounds); yolop only registers and activates it.
+  (everruns#6076, a port of yolop's guard); yolop only registers and activates
+  it. It keeps the value-free diagnostics and bounded validator cache, but
+  differs from yolop's old guard: no 1 MiB argument cap, a schema that does not
+  compile blocks the tool (`invalid_tool_schema`) instead of warning, and a
+  missing required argument points at the parent schema. Those gaps are asked
+  upstream; adopt the fixes when they land.
 
 Further worktree, config and MCP simplification must preserve the host's trust,
 path, scoped-configuration and approval contracts. Compare those contracts with
