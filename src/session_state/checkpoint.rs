@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, RwLock};
 // Yolop's own traversal skip-list: which directories checkpointing and LSP
 // indexing walk past. Upstream dropped its exported constant with the
 // WorkspacePolicy move; this is deliberately a local list, not the agent's
-// write guard — that is still enforced by `WriteBlocklistFileStore` around
+// write guard, which is the engine's `WorkspacePolicy::read_write` around
 // the session file store.
 const WRITE_BLOCKLIST: &[&str] = &[
     ".git",

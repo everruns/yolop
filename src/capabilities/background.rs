@@ -79,7 +79,11 @@ impl Capability for BackgroundCapability {
         Some("Execution")
     }
 
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         let active_monitors = self
             .task_registry
             .list(self.session_id, None)
@@ -310,7 +314,7 @@ mod tests {
         let ctx = SystemPromptContext::without_file_store(SessionId::new());
 
         let prompt = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("background capability contributes a prompt");
         // Interactive hosts detach and get woken; one-shot runs must block
@@ -347,7 +351,7 @@ mod tests {
         let ctx = SystemPromptContext::without_file_store(session_id);
 
         let prompt = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("background capability contributes a prompt");
 

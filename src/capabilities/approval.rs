@@ -166,7 +166,7 @@ mod tests {
             everruns_core::capabilities::SystemPromptContext::without_file_store(SessionId::new());
 
         let prompt = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("protective contributes a block");
         assert!(prompt.contains("<soft_approval>"));
@@ -180,7 +180,10 @@ mod tests {
             .set_approval_mode(ApprovalMode::Off)
             .expect("set level");
         assert!(
-            capability.system_prompt_contribution(&ctx).await.is_none(),
+            capability
+                .system_prompt_contribution(&ctx, &serde_json::Value::Null)
+                .await
+                .is_none(),
             "off must contribute no block"
         );
     }

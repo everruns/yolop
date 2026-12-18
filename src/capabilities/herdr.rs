@@ -387,7 +387,11 @@ impl Capability for HerdrCapability {
         Some("Integrations")
     }
 
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         self.active.then(|| {
             "<capability id=\"herdr\">\nThis process is inside Herdr. A read-only `herdr` \
              skill is available; activate it only when the user explicitly asks to inspect or \

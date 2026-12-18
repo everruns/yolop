@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use everruns_contracts::typed_id::MessageId;
-use everruns_core::capabilities::{ModelViewContext, ModelViewProvider};
+use everruns_core::capabilities::{ModelInputContext, ModelInputTransform};
 use everruns_core::{Capability, CapabilityStatus};
 use everruns_core::{ContentPart, RuntimeMessage, RuntimeMessageRole};
 use serde_json::Value;
@@ -53,7 +53,7 @@ impl Capability for ModelRuntimeContextCapability {
         )
     }
 
-    fn model_view_provider(&self) -> Option<Arc<dyn ModelViewProvider>> {
+    fn model_input_transform(&self) -> Option<Arc<dyn ModelInputTransform>> {
         Some(Arc::new(ModelRuntimeContextProvider {
             provider: self.provider.clone(),
             annotations: Mutex::new(Vec::new()),
@@ -83,12 +83,12 @@ struct ModelRuntimeContextProvider {
     annotations: Mutex<Vec<(MessageId, ModelRuntimeContext)>>,
 }
 
-impl ModelViewProvider for ModelRuntimeContextProvider {
-    fn apply_model_view(
+impl ModelInputTransform for ModelRuntimeContextProvider {
+    fn transform_model_input(
         &self,
         mut messages: Vec<RuntimeMessage>,
         _config: &Value,
-        _context: &ModelViewContext<'_>,
+        _context: &ModelInputContext<'_>,
     ) -> Vec<RuntimeMessage> {
         let current = ModelRuntimeContext::from_provider(
             &self.provider.read().expect("provider lock poisoned"),
@@ -168,9 +168,9 @@ mod tests {
             reasoning_effort: Some("low".to_string()),
         }));
         let view = ModelRuntimeContextCapability::new(provider.clone())
-            .model_view_provider()
+            .model_input_transform()
             .expect("runtime context model view");
-        let context = ModelViewContext {
+        let context = ModelInputContext {
             session_id: SessionId::new(),
             prior_usage: None,
             provider_managed_reduction: false,
@@ -178,7 +178,7 @@ mod tests {
         let first = RuntimeMessage::user("first");
         let second = RuntimeMessage::user("second");
 
-        let initial = view.apply_model_view(vec![first.clone()], &Value::Null, &context);
+        let initial = view.transform_model_input(vec![first.clone()], &Value::Null, &context);
         assert!(markers(&initial[0])[0].contains("<reasoning_effort>low</reasoning_effort>"));
         assert_eq!(
             first.text(),
@@ -187,7 +187,7 @@ mod tests {
         );
 
         let unchanged =
-            view.apply_model_view(vec![first.clone(), second.clone()], &Value::Null, &context);
+            view.transform_model_input(vec![first.clone(), second.clone()], &Value::Null, &context);
         assert_eq!(markers(&unchanged[0]).len(), 1);
         assert!(markers(&unchanged[1]).is_empty());
 
@@ -196,12 +196,12 @@ mod tests {
             reasoning_effort: Some("high".to_string()),
         };
         let changed =
-            view.apply_model_view(vec![first.clone(), second.clone()], &Value::Null, &context);
+            view.transform_model_input(vec![first.clone(), second.clone()], &Value::Null, &context);
         assert!(markers(&changed[0])[0].contains("<reasoning_effort>low</reasoning_effort>"));
         assert!(markers(&changed[1])[0].contains("<reasoning_effort>high</reasoning_effort>"));
 
         let surviving = RuntimeMessage::user("surviving history");
-        let rebuilt = view.apply_model_view(vec![surviving.clone()], &Value::Null, &context);
+        let rebuilt = view.transform_model_input(vec![surviving.clone()], &Value::Null, &context);
         assert!(markers(&rebuilt[0])[0].contains("<reasoning_effort>high</reasoning_effort>"));
         assert_eq!(surviving.text(), Some("surviving history"));
     }

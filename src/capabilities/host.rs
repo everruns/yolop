@@ -313,7 +313,11 @@ impl Capability for CodingCliEnvironmentCapability {
     fn category(&self) -> Option<&str> {
         Some("Examples")
     }
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         Some(render_environment_context(&self.collect()))
     }
     fn system_prompt_preview(&self) -> Option<String> {
@@ -530,7 +534,10 @@ impl Capability for CodingBashCapability {
         // don't repeat ourselves.
         None
     }
-    fn post_tool_exec_hooks(&self) -> Vec<Arc<dyn everruns_core::tool_hooks::PostToolExecHook>> {
+    fn after_tool_hooks(
+        &self,
+        _config: &serde_json::Value,
+    ) -> Vec<Arc<dyn everruns_core::tool_hooks::AfterToolHook>> {
         vec![Arc::new(ShellOutcomeHook)]
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
@@ -586,7 +593,7 @@ impl Capability for CodingBashCapability {
 struct ShellOutcomeHook;
 
 #[async_trait]
-impl everruns_core::tool_hooks::PostToolExecHook for ShellOutcomeHook {
+impl everruns_core::tool_hooks::AfterToolHook for ShellOutcomeHook {
     async fn after_exec(
         &self,
         call: &everruns_contracts::ToolCall,
@@ -1615,7 +1622,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_failure_diagnostic_preserves_structured_stream_references() {
-        use everruns_core::tool_hooks::PostToolExecHook;
+        use everruns_core::tool_hooks::AfterToolHook;
         let directory = tempfile::tempdir().unwrap();
         let tool = BashTool::new(Workspace::from_path(directory.path().to_path_buf()));
         let call = everruns_contracts::ToolCall {
@@ -2072,7 +2079,7 @@ mod tests {
         );
 
         let contribution = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("environment context always contributes");
 
