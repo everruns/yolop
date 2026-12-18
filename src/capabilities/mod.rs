@@ -25,6 +25,7 @@ pub(crate) mod model_discovery;
 pub(crate) mod model_list;
 pub(crate) mod model_ranking;
 pub(crate) mod model_runtime_context;
+pub(crate) mod monitor_cancel;
 pub(crate) mod narration;
 pub(crate) mod profiles;
 pub(crate) mod progress_guard;
@@ -32,12 +33,10 @@ pub(crate) mod rex;
 pub(crate) mod rex_titles;
 pub(crate) mod rg;
 pub(crate) mod session_coordination;
-pub(crate) mod session_tasks_override;
 pub(crate) mod sessions;
 pub(crate) mod setup_cli;
 pub(crate) mod skill_registry;
 pub mod skills;
-pub(crate) mod tool_argument_validation;
 pub(crate) mod tool_observer;
 pub(crate) mod worktree_cmd;
 pub(crate) mod yolop;
@@ -86,9 +85,6 @@ pub(crate) use session_coordination::{
 pub(crate) use sessions::{SESSIONS_CAPABILITY_ID, SessionsCapability};
 pub(crate) use setup_cli::SetupCliCapability;
 pub(crate) use skills::{SkillDirs, SkillManagementCapability};
-pub(crate) use tool_argument_validation::{
-    TOOL_ARGUMENT_VALIDATION_CAPABILITY_ID, ToolArgumentValidationCapability,
-};
 pub(crate) use tool_observer::{TOOL_OBSERVER_CAPABILITY_ID, ToolObserver, ToolObserverCapability};
 pub(crate) use worktree_cmd::{WORKTREE_CAPABILITY_ID, WorktreeCapability};
 

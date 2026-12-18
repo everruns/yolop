@@ -107,7 +107,7 @@ A release readiness verdict covers the release path in
 - `main` CI is green, including the wire schema drift guard with
   `--features yolop-yep/schema`.
 - The `everruns-*` family and the `tuika` family are current, with exact
-  pins that still match `Cargo.lock`.
+  crates.io pins (no git source) that still match `Cargo.lock`.
 - Each independently versioned package agrees with its lockfile entry.
   Extension manifest versions agree with their own packages, and their YEP
   protocol declarations remain supported by the host.
@@ -131,8 +131,11 @@ Do not declare release-ready for surfaces the pass did not actually check.
 
 - `everruns-core` and every `everruns-*` provider crate stay on exact version
   pins. The graph is large and transitive drift is the failure mode the pins
-  prevent. No git or path source: the temporary git-main source used for
-  [Engine adoption](engine-execution.md) ended with the published 0.50.1 family.
+  prevent. Exception (owner, 2026-12-18): between everruns releases the whole
+  family may track everruns `main` as one git source, so yolop adopts requested
+  upstream features before they publish. `Cargo.lock` pins the commit; bump it
+  with `cargo update -p everruns-core`. A git source makes yolop unpublishable,
+  so the family returns to exact crates.io pins before any yolop release.
 - Reviews consider the whole published family (`everruns`,
   `everruns-core`, `everruns-contracts`, `everruns-drivers`,
   `everruns-integrations`, `everruns-capabilities`, `everruns-coding`,
@@ -238,13 +241,11 @@ Published upstream support is not by itself a reason to delete host policy:
   attachment here.
 - Upstream narration now supports tool defaults and built-in task narration.
   Yolop's narration helpers retain its stable started/completed labels and
-  host argument detail. They are presentation policy, not a missing upstream API.
-- `tool_argument_validation` protects authoritative full schemas behind deferred
-  stubs, bounds compilation and diagnostics, and removes argument values from
-  errors. Upstream `validate_tool_arguments` also checks schemas, but compiles
-  per call and returns every raw validator error, including argument-derived
-  paths and values. It does not preserve the host privacy and resource bounds.
-  Retain the pre-execution guard until those contracts are available upstream.
+  host argument detail for yolop-owned tools; the `session_tasks` tools use
+  upstream narration.
+- Tool argument validation is core's `tool_argument_validation` builtin
+  (everruns#6076, a port of yolop's guard with the same privacy and resource
+  bounds); yolop only registers and activates it.
 
 Further worktree, config and MCP simplification must preserve the host's trust,
 path, scoped-configuration and approval contracts. Compare those contracts with

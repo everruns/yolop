@@ -157,15 +157,15 @@ mod spawn_tests {
             everruns_contracts::typed_id::SessionId::new(),
         );
         let prompt = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("prompt");
         assert!(prompt.contains("dynamic echo prompt"), "{prompt}");
 
         // Pre-hook served by the SDK blocks a forbidden call.
         use everruns_contracts::{BuiltinTool, ToolCall, ToolDefinition};
-        use everruns_core::tool_hooks::PreToolUseDecision;
-        let hooks = capability.pre_tool_use_hooks_with_config(&json!(null));
+        use everruns_core::tool_hooks::BeforeToolDecision;
+        let hooks = capability.before_tool_hooks(&json!(null));
         let tool_def = ToolDefinition::Builtin(BuiltinTool {
             name: "bash".into(),
             display_name: None,
@@ -187,7 +187,7 @@ mod spawn_tests {
         };
         assert!(matches!(
             hooks[0].before_exec(deny, &tool_def, &ctx2).await,
-            PreToolUseDecision::Block { .. }
+            BeforeToolDecision::Block { .. }
         ));
     }
 
@@ -318,7 +318,7 @@ mod spawn_tests {
             everruns_contracts::typed_id::SessionId::new(),
         );
         let prompt = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("trusted package server contributes prompt");
 
@@ -574,7 +574,10 @@ mod spawn_tests {
             everruns_contracts::typed_id::SessionId::new(),
         );
         assert_eq!(
-            capability.system_prompt_contribution(&ctx).await.as_deref(),
+            capability
+                .system_prompt_contribution(&ctx, &serde_json::Value::Null)
+                .await
+                .as_deref(),
             Some("<capability id=\"ext:echo\">\necho fixture prompt\n</capability>")
         );
     }
@@ -614,13 +617,13 @@ mod spawn_tests {
     #[tokio::test]
     async fn pre_tool_use_hook_blocks_via_server_decision() {
         use everruns_contracts::{BuiltinTool, ToolCall, ToolDefinition};
-        use everruns_core::tool_hooks::PreToolUseDecision;
+        use everruns_core::tool_hooks::BeforeToolDecision;
         let Some(python) = python3() else {
             eprintln!("skipping: python3 not available");
             return;
         };
         let capability = ExtensionCapability::new(hooks_package(&python), std::env::temp_dir());
-        let hooks = capability.pre_tool_use_hooks_with_config(&json!(null));
+        let hooks = capability.before_tool_hooks(&json!(null));
         assert_eq!(hooks.len(), 1);
         let hook = &hooks[0];
         let tool_def = ToolDefinition::Builtin(BuiltinTool {
@@ -646,7 +649,7 @@ mod spawn_tests {
         };
         assert!(matches!(
             hook.before_exec(allow, &tool_def, &ctx).await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
 
         // Server blocks a call whose args carry {"forbidden": true}.
@@ -656,7 +659,7 @@ mod spawn_tests {
             arguments: json!({"forbidden": true}),
         };
         match hook.before_exec(deny, &tool_def, &ctx).await {
-            PreToolUseDecision::Block { reason, .. } => {
+            BeforeToolDecision::Block { reason, .. } => {
                 assert!(reason.contains("forbidden"), "{reason}");
             }
             other => panic!("expected block, got {other:?}"),
@@ -666,7 +669,7 @@ mod spawn_tests {
     #[tokio::test]
     async fn malformed_hook_result_honors_block_on_error() {
         use everruns_contracts::{BuiltinTool, ToolCall, ToolDefinition};
-        use everruns_core::tool_hooks::PreToolUseDecision;
+        use everruns_core::tool_hooks::BeforeToolDecision;
         let Some(python) = python3() else {
             eprintln!("skipping: python3 not available");
             return;
@@ -675,7 +678,7 @@ mod spawn_tests {
             hooks_package_with_on_error(&python, "block"),
             std::env::temp_dir(),
         );
-        let hooks = capability.pre_tool_use_hooks_with_config(&json!(null));
+        let hooks = capability.before_tool_hooks(&json!(null));
         let tool_def = ToolDefinition::Builtin(BuiltinTool {
             name: "bash".into(),
             display_name: None,
@@ -697,7 +700,7 @@ mod spawn_tests {
         };
 
         match hooks[0].before_exec(call, &tool_def, &ctx).await {
-            PreToolUseDecision::Block { reason, .. } => {
+            BeforeToolDecision::Block { reason, .. } => {
                 assert!(reason.contains("malformed hook/fire result"), "{reason}");
             }
             other => panic!("expected malformed result to fail closed, got {other:?}"),
@@ -712,7 +715,7 @@ mod spawn_tests {
     async fn assert_scaffolded_git_block(language: super::scaffold::Language) {
         use super::scaffold::{HookSpec, ScaffoldRequest, scaffold};
         use everruns_contracts::{BuiltinTool, ToolCall, ToolDefinition};
-        use everruns_core::tool_hooks::PreToolUseDecision;
+        use everruns_core::tool_hooks::BeforeToolDecision;
 
         if which_python(&[language.interpreter()]).is_none() {
             eprintln!("skipping: {} not available", language.interpreter());
@@ -797,7 +800,7 @@ mod spawn_tests {
             },
             tmp.path().to_path_buf(),
         );
-        let hooks = capability.pre_tool_use_hooks_with_config(&json!(null));
+        let hooks = capability.before_tool_hooks(&json!(null));
         let hook = &hooks[0];
         let tool_def = ToolDefinition::Builtin(BuiltinTool {
             name: "bash".into(),
@@ -826,7 +829,7 @@ mod spawn_tests {
                 arguments: json!({ "command": "git status" }),
             };
             match hook.before_exec(deny, &tool_def, &ctx).await {
-                PreToolUseDecision::Block { reason, .. } => {
+                BeforeToolDecision::Block { reason, .. } => {
                     assert!(reason.contains("git"), "{reason}");
                     blocked = true;
                     break;
@@ -851,7 +854,7 @@ mod spawn_tests {
         };
         assert!(matches!(
             hook.before_exec(allow, &tool_def, &ctx).await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
     }
 
@@ -946,7 +949,7 @@ mod spawn_tests {
         use super::client::StatusSink;
         use super::scaffold::{HookSpec, Language, ScaffoldRequest, scaffold};
         use everruns_contracts::{BuiltinTool, ToolCall, ToolDefinition};
-        use everruns_core::tool_hooks::PreToolUseDecision;
+        use everruns_core::tool_hooks::BeforeToolDecision;
         use std::sync::{Arc, Mutex};
 
         if python3().is_none() {
@@ -1001,7 +1004,7 @@ mod spawn_tests {
         )
         .with_status_sink(Some(sink));
 
-        let hooks = capability.pre_tool_use_hooks_with_config(&json!(null));
+        let hooks = capability.before_tool_hooks(&json!(null));
         let tool_def = ToolDefinition::Builtin(BuiltinTool {
             name: "bash".into(),
             display_name: None,
@@ -1024,7 +1027,7 @@ mod spawn_tests {
         // The hook allows the call (it only counts) and pushes a status first.
         assert!(matches!(
             hooks[0].before_exec(call, &tool_def, &ctx).await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
 
         let recorded = recorded.lock().unwrap();
@@ -1048,7 +1051,7 @@ mod spawn_tests {
             everruns_contracts::typed_id::SessionId::new(),
         );
         let contribution = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("dynamic prompt");
         assert!(

@@ -212,7 +212,7 @@ pub(crate) fn collect_session_start_specs(
         let Some(capability) = registry.get(reference.id()) else {
             continue;
         };
-        let specs = capability.user_hooks_with_config(reference.config_value());
+        let specs = capability.user_hooks(reference.config_value());
         if !specs.is_empty() {
             contributions.push((reference.id().to_string(), specs));
         }
@@ -268,7 +268,7 @@ mod tests {
             "Test session-start contributor."
         }
 
-        fn user_hooks(&self) -> Vec<UserHookSpec> {
+        fn user_hooks(&self, _config: &serde_json::Value) -> Vec<UserHookSpec> {
             if !self.available {
                 return Vec::new();
             }

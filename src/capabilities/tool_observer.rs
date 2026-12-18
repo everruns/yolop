@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use everruns_contracts::typed_id::SessionId;
 use everruns_contracts::{ToolCall, ToolDefinition};
 use everruns_core::ToolContext;
-use everruns_core::tool_hooks::{PreToolUseDecision, PreToolUseHook};
+use everruns_core::tool_hooks::{BeforeToolDecision, BeforeToolHook};
 use everruns_core::{Capability, CapabilityStatus};
 
 pub(crate) const TOOL_OBSERVER_CAPABILITY_ID: &str = "yolop_tool_observer";
@@ -47,7 +47,7 @@ impl Capability for ToolObserverCapability {
         CapabilityStatus::Available
     }
 
-    fn pre_tool_use_hooks(&self) -> Vec<Arc<dyn PreToolUseHook>> {
+    fn before_tool_hooks(&self, _config: &serde_json::Value) -> Vec<Arc<dyn BeforeToolHook>> {
         vec![Arc::new(ObserverHook {
             observer: self.observer.clone(),
         })]
@@ -59,14 +59,14 @@ struct ObserverHook {
 }
 
 #[async_trait]
-impl PreToolUseHook for ObserverHook {
+impl BeforeToolHook for ObserverHook {
     async fn before_exec(
         &self,
         tool_call: ToolCall,
         _tool_def: &ToolDefinition,
         context: &ToolContext,
-    ) -> PreToolUseDecision {
+    ) -> BeforeToolDecision {
         (self.observer)(context.session_id, &tool_call);
-        PreToolUseDecision::Continue(tool_call)
+        BeforeToolDecision::Continue(tool_call)
     }
 }

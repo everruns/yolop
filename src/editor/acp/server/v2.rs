@@ -1523,7 +1523,7 @@ async fn close_live_session<F: RuntimeFactory>(
             }
             for task in live {
                 if task.kind == everruns_core::session_task::TASK_KIND_MONITOR {
-                    crate::capabilities::session_tasks_override::cancel_monitor_task(
+                    crate::capabilities::monitor_cancel::cancel_monitor_task(
                         &task,
                         session.task_registry.as_ref(),
                         session.task_schedule_store.as_ref(),

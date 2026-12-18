@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use everruns_core::RuntimeMessage;
 use everruns_core::builtins::apply_cost_control_masking;
-use everruns_core::capabilities::{ModelViewContext, ModelViewProvider};
+use everruns_core::capabilities::{ModelInputContext, ModelInputTransform};
 use everruns_core::{Capability, CapabilityStatus};
 use std::sync::Arc;
 
@@ -37,11 +37,14 @@ impl Capability for ContextCostControlCapability {
         Some("Optimization")
     }
 
-    fn post_tool_exec_hooks(&self) -> Vec<Arc<dyn everruns_core::tool_hooks::PostToolExecHook>> {
+    fn after_tool_hooks(
+        &self,
+        _config: &serde_json::Value,
+    ) -> Vec<Arc<dyn everruns_core::tool_hooks::AfterToolHook>> {
         vec![Arc::new(RecoverableOutputHook)]
     }
 
-    fn model_view_provider(&self) -> Option<Arc<dyn ModelViewProvider>> {
+    fn model_input_transform(&self) -> Option<Arc<dyn ModelInputTransform>> {
         Some(Arc::new(ContextCostControlModelViewProvider))
     }
 }
@@ -50,7 +53,7 @@ impl Capability for ContextCostControlCapability {
 // half. The same full_output contract covers structured file/tool results.
 struct RecoverableOutputHook;
 #[async_trait]
-impl everruns_core::tool_hooks::PostToolExecHook for RecoverableOutputHook {
+impl everruns_core::tool_hooks::AfterToolHook for RecoverableOutputHook {
     async fn after_exec(
         &self,
         call: &everruns_contracts::ToolCall,
@@ -129,12 +132,12 @@ impl everruns_core::tool_hooks::PostToolExecHook for RecoverableOutputHook {
 
 struct ContextCostControlModelViewProvider;
 
-impl ModelViewProvider for ContextCostControlModelViewProvider {
-    fn apply_model_view(
+impl ModelInputTransform for ContextCostControlModelViewProvider {
+    fn transform_model_input(
         &self,
         messages: Vec<RuntimeMessage>,
         config: &serde_json::Value,
-        context: &ModelViewContext<'_>,
+        context: &ModelInputContext<'_>,
     ) -> Vec<RuntimeMessage> {
         let config =
             everruns_core::builtins::compaction::RuntimeCompactionConfig::from_json(config);
@@ -188,7 +191,7 @@ mod tests {
             raw_output: None,
             details: None,
         };
-        for hook in ContextCostControlCapability.post_tool_exec_hooks() {
+        for hook in ContextCostControlCapability.after_tool_hooks(&serde_json::Value::Null) {
             hook.after_exec(&call, &def, &mut result, &context).await;
         }
         let value = result.result.as_ref().unwrap();
@@ -227,14 +230,14 @@ mod tests {
             .expect("serialize messages")
             .len();
 
-        let context = ModelViewContext {
+        let context = ModelInputContext {
             session_id: SessionId::new(),
             prior_usage: None,
             provider_managed_reduction: false,
         };
         // A short history stays verbatim until the upstream masking batch fills.
         let short = messages[..8].to_vec();
-        let waiting = ContextCostControlModelViewProvider.apply_model_view(
+        let waiting = ContextCostControlModelViewProvider.transform_model_input(
             short.clone(),
             &serde_json::json!({}),
             &context,
@@ -244,7 +247,7 @@ mod tests {
             serde_json::to_value(&short).unwrap()
         );
 
-        let reduced = ContextCostControlModelViewProvider.apply_model_view(
+        let reduced = ContextCostControlModelViewProvider.transform_model_input(
             messages.clone(),
             &serde_json::json!({}),
             &context,

@@ -51,9 +51,6 @@ tar = "0.4"
 # `.worktreeinclude` matching for copying ignored local files into worktrees.
 ignore = "0.4"
 include_dir = "0.7"
-# Exact pin so jsonschema moves only through reviewed bumps; 0.66.1 (published
-# 2026-12-14) is past the maintenance patch-age floor and compiles (0.66.0 did not).
-jsonschema = { version = "=0.66.1", default-features = false }
 # Local-model weight downloads behind the `local-inference` feature.
 # The inference engine (mistralrs -> candle-core -> zip 7.2.0) is
 # temporarily removed: mistralrs 0.8.1 pins candle-core 0.10.2 which
@@ -101,20 +98,22 @@ tree-sitter-bash = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# `everruns-*` versions move together; bump the whole family at once.
-everruns-contracts = { version = "=0.55.0", default-features = false, features = ["definition"] }
-everruns-core = { version = "=0.55.0", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
-everruns-drivers = { version = "=0.55.0", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
-everruns-capabilities = { version = "=0.55.0", features = ["hosted-integration-catalog"] }
+# `everruns-*` tracks everruns main (owner, 2026-12-18) until the next release;
+# Cargo.lock pins the commit. Switch back to `version = "=X.Y.Z"` before publishing:
+# crates.io rejects git dependencies.
+everruns-contracts = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["definition"] }
+everruns-core = { git = "https://github.com/everruns/everruns", branch = "main", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
+everruns-drivers = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
+everruns-capabilities = { git = "https://github.com/everruns/everruns", branch = "main", features = ["hosted-integration-catalog"] }
 # Registered Engine hosting owns SQLite execution; legacy local stores are import-only.
 # TypeSafe supplies the Muse actionable-promise classifier.
-everruns = { version = "=0.55.0", default-features = false, features = ["local", "typesafe", "mcp-stdio"] }
+everruns = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["local", "typesafe", "mcp-stdio"] }
 # LLMSim is a user-facing offline provider, so it remains a production dependency.
-everruns-llmsim = { version = "=0.55.0", features = ["host"] }
+everruns-llmsim = { git = "https://github.com/everruns/everruns", branch = "main", features = ["host"] }
 # Language servers, structural search and repository maps. Shared with the
 # hosted coding harness; `local` works on this machine's disk.
-everruns-coding = { version = "=0.55.0", features = ["local"] }
-everruns-integrations = { version = "=0.55.0", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona", "e2b"] }
+everruns-coding = { git = "https://github.com/everruns/everruns", branch = "main", features = ["local"] }
+everruns-integrations = { git = "https://github.com/everruns/everruns", branch = "main", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona", "e2b"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
 futures = "0.3"
 html-escape = "0.3"

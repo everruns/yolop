@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use everruns_contracts::typed_id::SessionId;
 use everruns_contracts::{DeferrablePolicy, ToolCall, ToolDefinition, ToolResult};
 use everruns_core::ToolContext;
-use everruns_core::capabilities::{ModelViewContext, ModelViewProvider};
+use everruns_core::capabilities::{ModelInputContext, ModelInputTransform};
 use everruns_core::tool_hooks::{
-    PostToolExecHook, PostToolExecHookPriority, PreToolUseDecision, PreToolUseHook,
+    AfterToolHook, AfterToolHookPriority, BeforeToolDecision, BeforeToolHook,
 };
 use everruns_core::{
     Capability, CapabilityStatus, ContentPart, RuntimeMessage, SystemPromptContext,
@@ -142,7 +142,7 @@ impl Capability for ProgressGuardCapability {
         )
     }
 
-    fn post_tool_exec_hooks(&self) -> Vec<Arc<dyn PostToolExecHook>> {
+    fn after_tool_hooks(&self, _config: &serde_json::Value) -> Vec<Arc<dyn AfterToolHook>> {
         vec![Arc::new(ProgressGuardHook {
             state: self.state.clone(),
         })]
@@ -151,6 +151,7 @@ impl Capability for ProgressGuardCapability {
     async fn conversation_context_update_contribution(
         &self,
         context: &SystemPromptContext,
+        _config: &serde_json::Value,
     ) -> Option<String> {
         if !synchronize_evidence_lineage(&self.state, context.session_id).await {
             if let Some(progress) = self
@@ -171,13 +172,13 @@ impl Capability for ProgressGuardCapability {
         evidence
     }
 
-    fn model_view_provider(&self) -> Option<Arc<dyn ModelViewProvider>> {
+    fn model_input_transform(&self) -> Option<Arc<dyn ModelInputTransform>> {
         Some(Arc::new(CodingEvidenceView {
             state: self.state.clone(),
         }))
     }
 
-    fn pre_tool_use_hooks(&self) -> Vec<Arc<dyn PreToolUseHook>> {
+    fn before_tool_hooks(&self, _config: &serde_json::Value) -> Vec<Arc<dyn BeforeToolHook>> {
         vec![Arc::new(ProgressGuardGate {
             state: self.state.clone(),
         })]
@@ -1016,9 +1017,9 @@ struct ProgressGuardHook {
 }
 
 #[async_trait]
-impl PostToolExecHook for ProgressGuardHook {
-    fn priority(&self) -> PostToolExecHookPriority {
-        PostToolExecHookPriority::Normal
+impl AfterToolHook for ProgressGuardHook {
+    fn priority(&self) -> AfterToolHookPriority {
+        AfterToolHookPriority::Normal
     }
 
     async fn after_exec(
@@ -1059,12 +1060,12 @@ struct CodingEvidenceView {
     state: Arc<Mutex<ProgressGuardState>>,
 }
 
-impl ModelViewProvider for CodingEvidenceView {
-    fn apply_model_view(
+impl ModelInputTransform for CodingEvidenceView {
+    fn transform_model_input(
         &self,
         mut messages: Vec<RuntimeMessage>,
         _config: &Value,
-        context: &ModelViewContext<'_>,
+        context: &ModelInputContext<'_>,
     ) -> Vec<RuntimeMessage> {
         let evidence = self
             .state
@@ -1113,26 +1114,26 @@ struct ProgressGuardGate {
 }
 
 #[async_trait]
-impl PreToolUseHook for ProgressGuardGate {
+impl BeforeToolHook for ProgressGuardGate {
     async fn before_exec(
         &self,
         tool_call: ToolCall,
         _tool_def: &ToolDefinition,
         context: &ToolContext,
-    ) -> PreToolUseDecision {
+    ) -> BeforeToolDecision {
         if tool_call.name == PROGRESS_CHECKPOINT_TOOL {
-            return PreToolUseDecision::Continue(tool_call);
+            return BeforeToolDecision::Continue(tool_call);
         }
         let mut state = self.state.lock().expect("progress guard state poisoned");
         let Some(progress) = state.sessions.get_mut(&context.session_id.to_string()) else {
-            return PreToolUseDecision::Continue(tool_call);
+            return BeforeToolDecision::Continue(tool_call);
         };
         if let Some(failure_gate) = &progress.failure_gate {
             if failure_gate.source_tool == tool_call.name
                 && failure_gate.action
                     == serde_json::to_string(&tool_call.arguments).unwrap_or_default()
             {
-                return PreToolUseDecision::Block {
+                return BeforeToolDecision::Block {
                     reason: format!(
                         "equivalent {} failure repeated on unchanged state: use a different tool/action or call progress_checkpoint before retrying {}",
                         failure_gate.fingerprint.class.label(),
@@ -1146,7 +1147,7 @@ impl PreToolUseHook for ProgressGuardGate {
         }
         // Counts and checkpoints advise the model. They must not make a new
         // diagnostic action unreachable just because investigation was long.
-        PreToolUseDecision::Continue(tool_call)
+        BeforeToolDecision::Continue(tool_call)
     }
 }
 
@@ -2442,7 +2443,7 @@ mod tests {
                 &context,
             )
             .await;
-        assert!(matches!(blocked, PreToolUseDecision::Continue(_)));
+        assert!(matches!(blocked, BeforeToolDecision::Continue(_)));
 
         let arguments = checkpoint_arguments("owner");
         let executed = ProgressCheckpointTool.execute(arguments.clone()).await;
@@ -2464,11 +2465,11 @@ mod tests {
                 &context,
             )
             .await;
-        assert!(matches!(resumed, PreToolUseDecision::Continue(_)));
+        assert!(matches!(resumed, BeforeToolDecision::Continue(_)));
 
         let prompt_context = SystemPromptContext::without_file_store(context.session_id);
         let visible = capability
-            .tool_definition_hooks_with_context(&prompt_context, &json!({}))
+            .tool_definition_hooks(&prompt_context, &json!({}))
             .into_iter()
             .fold(
                 vec![tool_def("read_file"), tool_def(PROGRESS_CHECKPOINT_TOOL)],
@@ -2496,7 +2497,7 @@ mod tests {
         ];
 
         let visible = capability
-            .tool_definition_hooks_with_context(&prompt_context, &json!({}))
+            .tool_definition_hooks(&prompt_context, &json!({}))
             .into_iter()
             .fold(tools.clone(), |tools, hook| hook.transform(tools));
 
@@ -2540,7 +2541,7 @@ mod tests {
         .collect::<Vec<_>>();
         let prompt_context = SystemPromptContext::without_file_store(context.session_id);
         let visible = capability
-            .tool_definition_hooks_with_context(&prompt_context, &json!({}))
+            .tool_definition_hooks(&prompt_context, &json!({}))
             .into_iter()
             .fold(tools.clone(), |tools, hook| hook.transform(tools))
             .into_iter()
@@ -2558,7 +2559,7 @@ mod tests {
 
         let other_session = SystemPromptContext::without_file_store(SessionId::new());
         let other_visible = capability
-            .tool_definition_hooks_with_context(&other_session, &json!({}))
+            .tool_definition_hooks(&other_session, &json!({}))
             .into_iter()
             .fold(
                 vec![tool_def("read_file"), tool_def(PROGRESS_CHECKPOINT_TOOL)],
@@ -2580,7 +2581,10 @@ mod tests {
         let session_id = SessionId::new();
         let context = ToolContext::new(session_id);
         let first = ProgressGuardCapability::open(dir.path(), session_id, 0);
-        let post = first.post_tool_exec_hooks().pop().unwrap();
+        let post = first
+            .after_tool_hooks(&serde_json::Value::Null)
+            .pop()
+            .unwrap();
 
         for i in 0..CHECKPOINT_WITHOUT_PROGRESS_THRESHOLD {
             post.after_exec(
@@ -2598,7 +2602,10 @@ mod tests {
             session_id,
             CHECKPOINT_WITHOUT_PROGRESS_THRESHOLD,
         );
-        let gate = resumed.pre_tool_use_hooks().pop().unwrap();
+        let gate = resumed
+            .before_tool_hooks(&serde_json::Value::Null)
+            .pop()
+            .unwrap();
         assert!(matches!(
             gate.before_exec(
                 call("read_file", json!({ "path": "/src/blocked.rs" })),
@@ -2606,12 +2613,12 @@ mod tests {
                 &context,
             )
             .await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
 
         let arguments = checkpoint_arguments("resume");
         let mut checkpoint_result = result_value(json!({ "submitted": true }));
-        resumed.post_tool_exec_hooks()[0]
+        resumed.after_tool_hooks(&serde_json::Value::Null)[0]
             .after_exec(
                 &call(PROGRESS_CHECKPOINT_TOOL, arguments),
                 &tool_def(PROGRESS_CHECKPOINT_TOOL),
@@ -2626,7 +2633,10 @@ mod tests {
             session_id,
             CHECKPOINT_WITHOUT_PROGRESS_THRESHOLD + 1,
         );
-        let gate = after_checkpoint.pre_tool_use_hooks().pop().unwrap();
+        let gate = after_checkpoint
+            .before_tool_hooks(&serde_json::Value::Null)
+            .pop()
+            .unwrap();
         assert!(matches!(
             gate.before_exec(
                 call("read_file", json!({ "path": "/src/resumed.rs" })),
@@ -2634,7 +2644,7 @@ mod tests {
                 &context,
             )
             .await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
     }
 
@@ -2646,7 +2656,10 @@ mod tests {
         let session = SessionId::new();
         let context = ToolContext::new(session);
         let capability = ProgressGuardCapability::open(directory.path(), session, 0);
-        let hook = capability.post_tool_exec_hooks().pop().unwrap();
+        let hook = capability
+            .after_tool_hooks(&serde_json::Value::Null)
+            .pop()
+            .unwrap();
         for (command, mut outcome) in [
             (
                 call("bash", json!({"command": "cargo test"})),
@@ -2672,9 +2685,10 @@ mod tests {
 
         let resumed = ProgressGuardCapability::open(directory.path(), session, 3);
         let contribution = resumed
-            .conversation_context_update_contribution(&SystemPromptContext::without_file_store(
-                session,
-            ))
+            .conversation_context_update_contribution(
+                &SystemPromptContext::without_file_store(session),
+                &serde_json::Value::Null,
+            )
             .await
             .expect("recorded checks must remain visible after context replacement and restart");
         assert!(contribution.contains("cargo test"), "{contribution}");
@@ -2685,9 +2699,10 @@ mod tests {
         let rewound = ProgressGuardCapability::open(directory.path(), session, 0);
         assert!(
             rewound
-                .conversation_context_update_contribution(&SystemPromptContext::without_file_store(
-                    session
-                ),)
+                .conversation_context_update_contribution(
+                    &SystemPromptContext::without_file_store(session),
+                    &serde_json::Value::Null,
+                )
                 .await
                 .is_none(),
             "rewinding must not expose abandoned validation evidence"
@@ -2702,7 +2717,10 @@ mod tests {
         let session = SessionId::new();
         let context = ToolContext::new(session);
         let capability = ProgressGuardCapability::open(directory.path(), session, 0);
-        let hook = capability.post_tool_exec_hooks().pop().unwrap();
+        let hook = capability
+            .after_tool_hooks(&serde_json::Value::Null)
+            .pop()
+            .unwrap();
         for index in 0..CHECKPOINT_WITHOUT_PROGRESS_THRESHOLD {
             hook.after_exec(
                 &call("read_file", json!({"path": format!("src/{index}.rs")})),
@@ -2730,9 +2748,10 @@ mod tests {
             CHECKPOINT_WITHOUT_PROGRESS_THRESHOLD + 1,
         );
         let contribution = resumed
-            .conversation_context_update_contribution(&SystemPromptContext::without_file_store(
-                session,
-            ))
+            .conversation_context_update_contribution(
+                &SystemPromptContext::without_file_store(session),
+                &serde_json::Value::Null,
+            )
             .await
             .expect("accepted investigation context must be reconstructed");
         assert!(
@@ -2753,7 +2772,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let session = SessionId::new();
         let capability = ProgressGuardCapability::open(directory.path(), session, 0);
-        capability.post_tool_exec_hooks()[0]
+        capability.after_tool_hooks(&serde_json::Value::Null)[0]
             .after_exec(
                 &call("bash", json!({"command": "cargo test"})),
                 &tool_def("bash"),
@@ -2762,20 +2781,21 @@ mod tests {
             )
             .await;
         let evidence = capability
-            .conversation_context_update_contribution(&SystemPromptContext::without_file_store(
-                session,
-            ))
+            .conversation_context_update_contribution(
+                &SystemPromptContext::without_file_store(session),
+                &serde_json::Value::Null,
+            )
             .await
             .unwrap();
-        let view = capability.model_view_provider().unwrap();
-        let context = ModelViewContext {
+        let view = capability.model_input_transform().unwrap();
+        let context = ModelInputContext {
             session_id: session,
             prior_usage: None,
             provider_managed_reduction: false,
         };
         let suffix = vec![RuntimeMessage::user("Current raw suffix.")];
-        let first = view.apply_model_view(suffix.clone(), &json!({}), &context);
-        let repeated = view.apply_model_view(suffix.clone(), &json!({}), &context);
+        let first = view.transform_model_input(suffix.clone(), &json!({}), &context);
+        let repeated = view.transform_model_input(suffix.clone(), &json!({}), &context);
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].id, suffix[0].id);
         assert_eq!(first[0].text(), suffix[0].text());
@@ -2785,17 +2805,18 @@ mod tests {
         );
         assert!(first[1].text().unwrap().contains(&evidence));
         assert_eq!(
-            view.apply_model_view(first, &json!({}), &context).len(),
+            view.transform_model_input(first, &json!({}), &context)
+                .len(),
             2,
             "surviving evidence must not be duplicated"
         );
-        let other = ModelViewContext {
+        let other = ModelInputContext {
             session_id: SessionId::new(),
             prior_usage: None,
             provider_managed_reduction: false,
         };
         assert_eq!(
-            view.apply_model_view(suffix, &json!({}), &other).len(),
+            view.transform_model_input(suffix, &json!({}), &other).len(),
             1,
             "one session's evidence must not reach another"
         );
@@ -3067,7 +3088,7 @@ mod tests {
                 &context,
             )
             .await,
-            PreToolUseDecision::Block { .. }
+            BeforeToolDecision::Block { .. }
         ));
         assert!(matches!(
             gate.before_exec(
@@ -3076,7 +3097,7 @@ mod tests {
                 &context
             )
             .await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
         assert!(matches!(
             gate.before_exec(
@@ -3085,7 +3106,7 @@ mod tests {
                 &context,
             )
             .await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
     }
 
@@ -3268,7 +3289,7 @@ mod tests {
         assert!(matches!(
             gate.before_exec(test.clone(), &tool_def("bash"), &context)
                 .await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
 
         let mut edit = result_value(json!({
@@ -3363,7 +3384,7 @@ mod tests {
                 &context,
             )
             .await,
-            PreToolUseDecision::Block { .. }
+            BeforeToolDecision::Block { .. }
         ));
 
         let arguments = checkpoint_arguments("wrong path recovery");
@@ -3383,7 +3404,7 @@ mod tests {
                 &context,
             )
             .await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
     }
 
@@ -4555,7 +4576,7 @@ mod tests {
                 &context
             )
             .await,
-            PreToolUseDecision::Continue(_)
+            BeforeToolDecision::Continue(_)
         ));
     }
 
@@ -4650,7 +4671,7 @@ mod tests {
                     &context,
                 )
                 .await,
-                PreToolUseDecision::Continue(_)
+                BeforeToolDecision::Continue(_)
             ),
             "new diagnostics stay available beyond the advisory threshold"
         );
@@ -4666,7 +4687,7 @@ mod tests {
                     &context,
                 )
                 .await,
-                PreToolUseDecision::Continue(_)
+                BeforeToolDecision::Continue(_)
             ),
             "mutations must stay allowed past the budget so the agent can land progress"
         );
