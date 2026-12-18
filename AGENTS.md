@@ -155,5 +155,7 @@ example is no longer a mirror source, upstream rebuilt it as a minimal
 acceptance test for the new `everruns` facade crate and deleted its TUI, MCP,
 and provider wiring. Track the `everruns-*` library surface and upstream's
 `CHANGELOG.md` instead, and keep the crate versions in lockstep with what is
-published on crates.io. See
+published on crates.io. Exception: between everruns releases the family may
+track everruns `main` as a git source; it returns to exact crates.io pins
+before any yolop release (the publish workflow refuses git sources). See
 [`knowledge/specs/maintenance.md`](knowledge/specs/maintenance.md).
