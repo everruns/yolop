@@ -51,8 +51,8 @@ tar = "0.4"
 # `.worktreeinclude` matching for copying ignored local files into worktrees.
 ignore = "0.4"
 include_dir = "0.7"
-# Exact pin so jsonschema moves only through reviewed bumps; 0.66.1 (published
-# 2026-12-14) is past the maintenance patch-age floor and compiles (0.66.0 did not).
+# Exact pin so jsonschema moves only through reviewed bumps; 0.67.0 (published
+# 2026-12-20) is past the maintenance patch-age floor and compiles.
 jsonschema = { version = "=0.67.0", default-features = false }
 # Local-model weight downloads behind the `local-inference` feature.
 # The inference engine (mistralrs -> candle-core -> zip 7.2.0) is
