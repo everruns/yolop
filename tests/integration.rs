@@ -1332,7 +1332,10 @@ fn tui_workflow_palette_context_and_recovery_keep_the_live_draft() {
         );
         tui.write_input(b"\x1b");
         let screen = tui.wait_for_screen(Duration::from_secs(5), |lines| {
+            // A half-painted panel still shows the old draft row. Typing on
+            // then joins Esc and Ctrl-C into one Alt+Ctrl-C key.
             lines.iter().any(|line| line.contains("unsent draft"))
+                && !lines.iter().any(|line| line.contains("Context and usage"))
         });
         assert!(
             screen.iter().any(|line| line.contains("unsent draft")),
