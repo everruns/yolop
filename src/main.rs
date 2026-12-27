@@ -1939,9 +1939,16 @@ fn detached_cli_registry(sessions_dir: Option<PathBuf>) -> Result<control::CliRe
         connections_path.clone(),
     )));
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let capability = Arc::new(
+    let sessions_dir = sessions_dir
+        .or_else(|| runtime::session_log::default_sessions_dir().ok())
+        .unwrap_or_else(|| workspace.join(".yolop").join("sessions"));
+    let coordination_store = match capabilities::CoordinationStore::open(&sessions_dir) {
+        Ok(store) => store,
+        Err(_) => capabilities::CoordinationStore::ephemeral()?,
+    };
+    let extensions = Arc::new(
         extensions::ExtensionsCapability::new(
-            extensions_dir,
+            extensions_dir.clone(),
             workspace.clone(),
             settings.clone(),
             extensions::LiveProcessRegistry::default(),
@@ -1950,51 +1957,56 @@ fn detached_cli_registry(sessions_dir: Option<PathBuf>) -> Result<control::CliRe
         .with_secrets(secrets)
         .with_ask_sink(Some(terminal_extension_ask_sink())),
     );
-    let mut registry = control::CliRegistry::default();
-    registry.register(capability)?;
-    let model_list = Arc::new(capabilities::ModelListCapability::new(
-        settings.clone(),
-        None,
+    let profiles = Arc::new(capabilities::ProfilesCapability::new(settings.clone()));
+    let model_cli = Arc::new(capabilities::ModelCliCapability::detached(settings.clone()));
+    let setup_cli = Arc::new(capabilities::SetupCliCapability::detached(settings.clone()));
+    let worktree = Arc::new(capabilities::WorktreeCapability::detached());
+    let sessions = Arc::new(capabilities::SessionsCapability::detached(
+        sessions_dir,
+        coordination_store,
     ));
-    let mut catalog = config::capability_settings::CapabilityCatalog::new();
-    catalog.register_arc(Arc::new(everruns_core::builtins::MessageMetadataCapability));
+    let connectors = Arc::new(connectors::ConnectorsCapability::new(
+        Arc::new(connectors::ConnectionCatalog::with_defaults()),
+        Arc::new(connectors::ConnectionStore::open(connections_path)),
+    ));
+    let catalog = runtime::catalog::detached_catalog(
+        &settings,
+        &workspace,
+        &extensions_dir,
+        vec![
+            extensions.clone(),
+            profiles.clone(),
+            model_cli.clone(),
+            setup_cli.clone(),
+            worktree.clone(),
+            sessions.clone(),
+            connectors.clone(),
+        ],
+    );
+
+    let mut registry = control::CliRegistry::default();
+    registry.register(extensions)?;
     registry.register(Arc::new(capabilities::ConfigCapability {
         settings: settings.clone(),
         catalog: Arc::new(catalog),
-        model_list: model_list.clone(),
+        model_list: Arc::new(capabilities::ModelListCapability::new(
+            settings.clone(),
+            None,
+        )),
         hooks_store: Arc::new(config::hooks::HooksStore::beside_settings(
             &settings,
             workspace.clone(),
         )),
     }))?;
-    registry.register(Arc::new(capabilities::ProfilesCapability::new(
-        settings.clone(),
-    )))?;
-    registry.register(Arc::new(capabilities::ModelCliCapability::detached(
-        settings.clone(),
-    )))?;
-    registry.register(Arc::new(capabilities::SetupCliCapability::detached(
-        settings.clone(),
-    )))?;
-    registry.register(Arc::new(capabilities::WorktreeCapability::detached()))?;
-    let sessions_dir = sessions_dir
-        .or_else(|| runtime::session_log::default_sessions_dir().ok())
-        .unwrap_or_else(|| workspace.join(".yolop").join("sessions"));
-    let coordination_store = match capabilities::CoordinationStore::open(&sessions_dir) {
-        Ok(store) => store,
-        Err(_) => capabilities::CoordinationStore::ephemeral()?,
-    };
+    registry.register(profiles)?;
+    registry.register(model_cli)?;
+    registry.register(setup_cli)?;
+    registry.register(worktree)?;
     registry.register(Arc::new(capabilities::SkillManagementCapability::new(
         capabilities::SkillDirs::resolve(&workspace, None),
     )))?;
-    registry.register(Arc::new(capabilities::SessionsCapability::detached(
-        sessions_dir,
-        coordination_store,
-    )))?;
-    registry.register(Arc::new(connectors::ConnectorsCapability::new(
-        Arc::new(connectors::ConnectionCatalog::with_defaults()),
-        Arc::new(connectors::ConnectionStore::open(connections_path)),
-    )))?;
+    registry.register(sessions)?;
+    registry.register(connectors)?;
     Ok(registry)
 }
 
@@ -3240,6 +3252,74 @@ mod tests {
             .await
             .expect_err("a missing server is not a working connection");
         assert!(error.to_string().contains("was not found"), "{error:#}");
+    }
+
+    /// A plain terminal must accept every capability ref a session does, with
+    /// the same description and config schema.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detached_catalog_matches_a_live_session() {
+        fn entries(value: &serde_json::Value) -> std::collections::BTreeMap<String, String> {
+            value["catalog"]
+                .as_array()
+                .expect("catalog array")
+                .iter()
+                .map(|entry| (entry["id"].as_str().unwrap().to_string(), entry.to_string()))
+                .collect()
+        }
+
+        let sessions = tempfile::tempdir().expect("sessions");
+        let registry = detached_cli_registry(Some(sessions.path().to_path_buf()))
+            .expect("build detached CLI registry");
+        let matches = registry
+            .augment(Cli::command())
+            .expect("augment root command")
+            .try_get_matches_from(["yolop", "config", "get", "capabilities"])
+            .expect("parse command");
+        let invocation = registry
+            .invocation(&matches)
+            .expect("route detached command")
+            .expect("config command");
+        let request = invocation.request.clone();
+        let everruns_core::ToolExecutionResult::Success(detached) =
+            invocation.execute_control().await
+        else {
+            panic!("detached config get failed");
+        };
+
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let built = runtime::build_with_options(
+            std::env::current_dir().expect("workspace"),
+            runtime::ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            settings,
+            runtime::BuildOptions {
+                client_commands: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("build runtime");
+        let live = built
+            .handles
+            .control
+            .as_ref()
+            .expect("session control")
+            .execute(request)
+            .await
+            .value
+            .expect("live config get");
+
+        let detached = entries(&detached);
+        assert_eq!(detached, entries(&live));
+        // `config` cannot list itself, and overriding it would drop this command.
+        for capability in runtime::coding_harness_defaults(true) {
+            let id = capability.capability_id();
+            assert!(
+                id == capabilities::CONFIG_CAPABILITY_ID || detached.contains_key(id),
+                "default capability `{id}` cannot be configured"
+            );
+        }
     }
 
     #[tokio::test]

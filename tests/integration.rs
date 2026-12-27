@@ -3773,6 +3773,30 @@ fn config_entry_point_get_set_json_and_clear() {
     assert_eq!(overrides[0]["ref"], "message_metadata");
     assert_eq!(overrides[0]["enabled"], false);
 
+    // The examples from the command help, run from a plain terminal.
+    let output = run(&[
+        "config",
+        "set",
+        "capabilities",
+        "--json",
+        r#"{"ref":"web_fetch","enabled":false}"#,
+    ]);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run(&["config", "get", "capabilities.web_fetch"]);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let web_fetch =
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("web_fetch JSON");
+    assert_eq!(web_fetch["capability"]["id"], "web_fetch");
+    assert_eq!(web_fetch["stored_overrides"][0]["enabled"], false);
+
     let output = run(&["config", "clear", "default_provider"]);
     assert!(output.status.success());
     let output = run(&["config", "get", "default_provider"]);

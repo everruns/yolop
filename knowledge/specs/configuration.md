@@ -80,6 +80,8 @@ field, `set <key> <value>` applies scalar and provider-scoped values, and
 `set capabilities --json '<object>'`; this keeps object input distinct from
 scalar values and appends through the same schema and settings service used by
 the other forms. `clear capabilities` removes all stored overrides.
+Detached execution validates refs against the same capability catalog a session
+exposes, assembled without starting an engine.
 
 The same command also owns `model show|set|clear` and the `models` list editor.
 It replaces the former `get_config` and `set_config` agent tools, which are no
