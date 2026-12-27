@@ -139,6 +139,13 @@ fn validate(req: &ScaffoldRequest) -> Result<(), String> {
                 hook.event
             ));
         }
+        // An empty glob matches every tool, the opposite of a scoped guard.
+        if hook.tool_name_glob.trim().is_empty() {
+            return Err(format!(
+                "hook `{}:` has an empty tool glob: name a tool, or drop the `:` to match all",
+                hook.event
+            ));
+        }
     }
     Ok(())
 }

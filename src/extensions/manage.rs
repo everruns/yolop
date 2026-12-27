@@ -2081,6 +2081,16 @@ mod tests {
         assert_eq!(hooks[0]["tool_name_glob"], "bash");
         assert_eq!(hooks[1]["event"], "post_tool_use");
         assert_eq!(hooks[1]["tool_name_glob"], "*");
+
+        let matches = cap
+            .cli_command()
+            .try_get_matches_from(["extensions", "scaffold", "open", "--hook", "pre_tool_use:"])
+            .unwrap();
+        let request = cap.control_request_from_cli(&matches).unwrap();
+        match cap.execute_control(&request.action).await {
+            ToolExecutionResult::ToolError(m) => assert!(m.contains("empty tool glob"), "{m}"),
+            other => panic!("an empty glob must not become match-all: {other:?}"),
+        }
     }
 
     #[tokio::test]
