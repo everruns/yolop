@@ -146,7 +146,7 @@ pub(crate) fn current_value(settings: &Settings, target: &KeyTarget) -> Value {
 
 /// Full current state of a provider-scoped table (secrets redacted). Only
 /// supported providers are listed, so reads stay consistent with the providers
-/// `set_config` can address — tolerant loading may leave unknown provider
+/// `yolop config set` can address — tolerant loading may leave unknown provider
 /// entries in the file, but they are not manageable here.
 pub(crate) fn scoped_current(settings: &Settings, key: &str) -> Value {
     let mut map = serde_json::Map::new();

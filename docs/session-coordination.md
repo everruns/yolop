@@ -1,8 +1,8 @@
 # Session coordination
 
 A coordinator session hands independent pieces of work to threads and follows
-them to completion. The model is the everruns `coordination` capability, the
-same one Everruns Platform Chat runs. Yolop's part is where a thread runs: each
+them to completion. The model is the everruns `threads` and `coordinator`
+capabilities, the same ones Everruns Platform Chat runs. Yolop's part is where a thread runs: each
 thread is its own headless Yolop process, so threads keep working while the
 coordinator is closed, and you can open any of them like an ordinary session.
 
@@ -62,7 +62,7 @@ quitting the thread brings you back to the coordinator.
 
 ## Decisions
 
-A thread that hits a real choice calls `ask_decision`, and its coordinator
+A thread that hits a real choice calls `ask_parent`, and its coordinator
 asks you. In the terminal that is a question with its options. In an editor
 that supports ACP form elicitation it is a form with the options to pick from;
 an editor without it gets the question in the conversation.
@@ -120,11 +120,9 @@ coordination wakes are not disabled by the background-only `proactive_wake`
 preference.
 
 Coordination does not widen authority. A thread has the coordinator's profile and
-approval settings. A headless thread cannot show approval prompts, so a hard
-approval is put to its coordinator, as described under
-Decisions. A request nobody answers is denied after thirty minutes, or as soon
-as you open the thread, where you can retry it. Everything stays in one user-owned sessions database,
-with no network listener.
+approval settings. Approval is soft: a headless thread that needs your yes asks
+its coordinator, as described under Decisions. Everything stays in one
+user-owned sessions directory, with no network listener.
 
 On Linux, running sessions start threads and control calls through
 `/proc/<pid>/exe`, so upgrading Yolop under them keeps them on the binary they

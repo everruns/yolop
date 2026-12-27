@@ -2,11 +2,9 @@
 //
 // It delegates model-list actions to `ModelListCapability`, which keeps the
 // shared control route and persistence behavior without registering a separate
-// top-level CLI command. The legacy configuration tool implementations remain
-// internal for focused tests, but this capability advertises no agent tools.
+// top-level CLI command. This capability advertises no agent tools.
 
 use crate::capabilities::model_list::{ModelListAction, ModelListCapability, ModelsCliCommand};
-use crate::capabilities::narration::{narrate_get_config, narrate_set_config};
 use crate::config::capability_settings::{
     CapabilityCatalog, apply_capability_settings, build_capability_override,
     capability_catalog_json, capability_catalog_list, effective_harness_json, overrides_to_json,
@@ -22,8 +20,6 @@ use crate::control::{
 use crate::runtime::{SUPPORTED_PROVIDERS, coding_harness_defaults, resolve_for_settings};
 use async_trait::async_trait;
 use clap::{Args, Command, FromArgMatches, Subcommand, ValueEnum};
-use everruns_contracts::ToolCall;
-use everruns_core::tool_narration::ToolNarrationPhase;
 use everruns_core::{Capability, CapabilityStatus, SystemPromptContext};
 use everruns_core::{Tool, ToolExecutionResult};
 use serde::{Deserialize, Serialize};
@@ -51,7 +47,7 @@ fn profile_target(action: &Value) -> Option<String> {
 enum ConfigCommand {
     /// Show settings with their schema, or one key when given.
     #[command(
-        after_help = "Examples:\n  List every setting and its current value:\n    yolop config get\n\n  Check the approval policy:\n    yolop config get approval_mode"
+        after_help = "Examples:\n  List every setting and its current value:\n    yolop config get\n\n  Check the approval level:\n    yolop config get approval_mode"
     )]
     Get { key: Option<String> },
     /// Set a setting to a scalar value or a JSON object.
@@ -90,7 +86,7 @@ enum ConfigCommand {
     },
     /// Manage lifecycle hooks in global or workspace settings.
     #[command(
-        after_help = "Examples:\n  Run a check script before every tool call in this workspace:\n    yolop config hooks set protect-env PreToolUse --command ./scripts/reject-env-edits.sh --scope workspace\n\n  Disable a global hook for this workspace without deleting its global definition:\n    yolop config hooks set release-check PreToolUse --command true --scope workspace --disabled"
+        after_help = "Examples:\n  Run a check script before every tool call in this workspace:\n    yolop config hooks set protect-env pre_tool_use --command ./scripts/reject-env-edits.sh --scope workspace\n\n  Disable a global hook for this workspace without deleting its global definition:\n    yolop config hooks set release-check pre_tool_use --command true --scope workspace --disabled"
     )]
     Hooks {
         #[command(subcommand)]
@@ -127,7 +123,7 @@ enum HooksCommand {
     },
     /// Add or replace a hook that runs a command on a lifecycle event.
     #[command(
-        after_help = "Examples:\n  Run a script before every tool call:\n    yolop config hooks set protect-env PreToolUse --command ./scripts/check.sh"
+        after_help = "Examples:\n  Run a script before every tool call:\n    yolop config hooks set protect-env pre_tool_use --command ./scripts/check.sh"
     )]
     Set {
         id: String,
@@ -385,20 +381,6 @@ impl Capability for ConfigCapability {
 }
 
 impl ConfigCapability {
-    #[allow(dead_code)]
-    fn legacy_tools(&self) -> Vec<Box<dyn Tool>> {
-        vec![
-            Box::new(GetConfigTool {
-                settings: self.settings.clone(),
-                catalog: self.catalog.clone(),
-            }),
-            Box::new(SetConfigTool {
-                settings: self.settings.clone(),
-                catalog: self.catalog.clone(),
-            }),
-        ]
-    }
-
     async fn execute_config_action(
         &self,
         action: ConfigAction,
@@ -417,7 +399,7 @@ impl ConfigCapability {
         };
         match action {
             ConfigAction::Get { key } => {
-                GetConfigTool {
+                ConfigReader {
                     settings: settings.clone(),
                     catalog: self.catalog.clone(),
                 }
@@ -432,7 +414,7 @@ impl ConfigCapability {
                 if let Some(json) = json {
                     arguments["json"] = json;
                 }
-                SetConfigTool {
+                ConfigWriter {
                     settings: settings.clone(),
                     catalog: self.catalog.clone(),
                 }
@@ -440,7 +422,7 @@ impl ConfigCapability {
                 .await
             }
             ConfigAction::Clear { key } => {
-                SetConfigTool {
+                ConfigWriter {
                     settings: settings.clone(),
                     catalog: self.catalog.clone(),
                 }
@@ -514,51 +496,14 @@ fn field_json(settings: &Settings, field: &crate::config::schema::ConfigField) -
     })
 }
 
-// ---------- get_config ----------
+// ---------- config get ----------
 
-struct GetConfigTool {
+struct ConfigReader {
     settings: Arc<SettingsStore>,
     catalog: Arc<CapabilityCatalog>,
 }
 
-#[async_trait]
-impl Tool for GetConfigTool {
-    fn narrate(
-        &self,
-        tool_call: &ToolCall,
-        phase: ToolNarrationPhase,
-        locale: Option<&str>,
-        _ctx: everruns_core::tool_narration::ToolNarrationContext<'_>,
-    ) -> Option<String> {
-        let _ = locale;
-        Some(narrate_get_config(tool_call, phase))
-    }
-
-    fn name(&self) -> &str {
-        "get_config"
-    }
-    fn display_name(&self) -> Option<&str> {
-        Some("Get config")
-    }
-    fn description(&self) -> &str {
-        "Inspect yolop configuration. With no `key`, returns every configuration key with its \
-         title, description, type, default, examples, and current value (secrets redacted). \
-         With a `key`, returns just that entry. Use `key=capabilities` for the full \
-         registered catalog plus stored overrides, or `key=capabilities.<ref>` for one \
-         capability's schema metadata."
-    }
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "string",
-                    "description": "Optional single key to describe, e.g. `default_provider` or `models.anthropic`."
-                }
-            },
-            "additionalProperties": false
-        })
-    }
+impl ConfigReader {
     async fn execute(&self, arguments: Value) -> ToolExecutionResult {
         let settings = self.settings.snapshot();
         let path = self.settings.path().display().to_string();
@@ -590,7 +535,7 @@ impl Tool for GetConfigTool {
                             "effective_harness": effective_harness_json(&effective),
                             "note": "Use `catalog` for registered refs and schema metadata; \
                                      `capabilities.<ref>` narrows to one entry. Append with \
-                                     `set_config key=capabilities json=…`; `value=clear` drops all overrides.",
+                                     `yolop config set capabilities --json '{…}'`; `yolop config clear capabilities` drops all overrides.",
                         }))
                     }
                     KeyTarget::CapabilityRef(cap_ref) => {
@@ -659,15 +604,15 @@ impl Tool for GetConfigTool {
             "active_profile": active_profile,
             "profile_path": profile_path,
             "fields": fields,
-            "note": "Set any key with `set_config`. Harness overrides: `set_config key=capabilities json=…`. \
+            "note": "Set any key with `yolop config set <key> <value>`. Harness overrides: `yolop config set capabilities --json '{…}'`. \
                      Provider/model edits apply on the next run; use /setup to switch the live model now.",
         }))
     }
 }
 
-// ---------- set_config ----------
+// ---------- config set ----------
 
-struct SetConfigTool {
+struct ConfigWriter {
     settings: Arc<SettingsStore>,
     catalog: Arc<CapabilityCatalog>,
 }
@@ -686,52 +631,7 @@ fn is_profileable_target(target: &KeyTarget) -> bool {
     )
 }
 
-#[async_trait]
-impl Tool for SetConfigTool {
-    fn narrate(
-        &self,
-        tool_call: &ToolCall,
-        phase: ToolNarrationPhase,
-        locale: Option<&str>,
-        _ctx: everruns_core::tool_narration::ToolNarrationContext<'_>,
-    ) -> Option<String> {
-        let _ = locale;
-        Some(narrate_set_config(tool_call, phase))
-    }
-
-    fn name(&self) -> &str {
-        "set_config"
-    }
-    fn display_name(&self) -> Option<&str> {
-        Some("Set config")
-    }
-    fn description(&self) -> &str {
-        "Set or clear a yolop configuration value, validated against the schema and persisted to \
-         the settings file. Scalar keys use `value` (pass `clear` to unset). Harness capability \
-         overrides use `key=capabilities` with a `json` override object (or `value=clear` to drop \
-         all overrides). Run `get_config` first to see valid keys."
-    }
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "string",
-                    "description": "Schema key, e.g. `default_provider`, `tokens.openai`, or `capabilities`."
-                },
-                "value": {
-                    "type": "string",
-                    "description": "New scalar value, or `clear` to unset."
-                },
-                "json": {
-                    "type": "object",
-                    "description": "For `key=capabilities`: append one `[[capabilities]]` entry with `ref`, optional `enabled`, `append`, and config fields."
-                }
-            },
-            "required": ["key"],
-            "additionalProperties": false
-        })
-    }
+impl ConfigWriter {
     async fn execute(&self, arguments: Value) -> ToolExecutionResult {
         let key = match arguments.get("key").and_then(Value::as_str) {
             Some(k) if !k.trim().is_empty() => k.trim(),
@@ -754,7 +654,7 @@ impl Tool for SetConfigTool {
 
         if matches!(target, KeyTarget::CapabilityRef(_)) {
             return ToolExecutionResult::tool_error(
-                "capabilities.<ref> is read-only; append overrides with `set_config key=capabilities json=…`"
+                "capabilities.<ref> is read-only; append overrides with `yolop config set capabilities --json '{…}'`"
                     .to_string(),
             );
         }
@@ -808,7 +708,7 @@ impl Tool for SetConfigTool {
                 }));
             }
             return ToolExecutionResult::tool_error(
-                "capabilities expects `json` (append one override) or `value=clear`".to_string(),
+                "capabilities expects --json OBJECT (append one override); `yolop config clear capabilities` drops them all".to_string(),
             );
         }
 
@@ -844,7 +744,7 @@ impl Tool for SetConfigTool {
     }
 }
 
-impl SetConfigTool {
+impl ConfigWriter {
     fn apply(&self, target: &KeyTarget, value: &str, clearing: bool) -> Result<String, String> {
         let path = if is_profileable_target(target) {
             self.settings.active_config_path()
@@ -1056,7 +956,7 @@ impl SetConfigTool {
             // provider/model pairs and owns ordering. A key/value setter here
             // would be a second, weaker write path for the same file.
             KeyTarget::Models => Err(
-                "the model list is edited with `yolop config models add|rm|move` or configured with `yolop config model set MODEL`, not `set_config`; \
+                "the model list is edited with `yolop config models add|rm|move` or configured with `yolop config model set MODEL`; \
                  run `yolop config models list` to see it"
                     .to_string(),
             ),
@@ -1109,7 +1009,7 @@ impl SetConfigTool {
                 Ok(saved(format!("base_urls.{provider} = {value}")))
             }
             KeyTarget::Capabilities | KeyTarget::CapabilityRef(_) => {
-                Err("capabilities are configured via set_config with key=capabilities".to_string())
+                Err("capabilities are configured with `yolop config set capabilities --json`".to_string())
             }
             KeyTarget::Mcp => Err(
                 "mcp servers are configured in settings.toml under [mcp.servers.<name>]"
@@ -1249,9 +1149,7 @@ fn with_trust_after_write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use everruns_contracts::ToolCall;
     use everruns_core::builtins::{MESSAGE_METADATA_CAPABILITY_ID, MessageMetadataCapability};
-    use everruns_core::tool_narration::ToolNarrationPhase;
 
     fn cli_request(args: &[&str]) -> ControlRequest {
         let command = ConfigCommandLine::augment_args(Command::new("config"));
@@ -1480,15 +1378,15 @@ mod tests {
         Arc::new(catalog)
     }
 
-    fn get_config_tool(settings: Arc<SettingsStore>) -> GetConfigTool {
-        GetConfigTool {
+    fn config_reader(settings: Arc<SettingsStore>) -> ConfigReader {
+        ConfigReader {
             settings,
             catalog: catalog(),
         }
     }
 
-    fn set_config_tool(settings: Arc<SettingsStore>) -> SetConfigTool {
-        SetConfigTool {
+    fn config_writer(settings: Arc<SettingsStore>) -> ConfigWriter {
+        ConfigWriter {
             settings,
             catalog: catalog(),
         }
@@ -1507,46 +1405,10 @@ mod tests {
         assert!(capability.tools().is_empty());
     }
 
-    #[test]
-    fn set_config_narration_shows_key_and_bool_value() {
-        let (_tmp, settings) = store();
-        let tool = set_config_tool(settings);
-        let call = ToolCall {
-            id: "call-1".to_owned(),
-            name: "set_config".to_owned(),
-            arguments: json!({ "key": "attribution", "value": "on" }),
-        };
-        let narration = tool.narrate(
-            &call,
-            ToolNarrationPhase::Completed,
-            None,
-            everruns_core::tool_narration::ToolNarrationContext::default(),
-        );
-        assert_eq!(narration.as_deref(), Some("Set config: attribution=true"));
-    }
-
-    #[test]
-    fn get_config_narration_uses_bare_verb_without_key() {
-        let (_tmp, settings) = store();
-        let tool = get_config_tool(settings);
-        let call = ToolCall {
-            id: "call-1".to_owned(),
-            name: "get_config".to_owned(),
-            arguments: json!({}),
-        };
-        let narration = tool.narrate(
-            &call,
-            ToolNarrationPhase::Completed,
-            None,
-            everruns_core::tool_narration::ToolNarrationContext::default(),
-        );
-        assert_eq!(narration.as_deref(), Some("Get config"));
-    }
-
     #[tokio::test]
-    async fn set_config_persists_default_provider_and_per_provider_model() {
+    async fn config_set_persists_default_provider_and_per_provider_model() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
 
         let r = tool
             .execute(json!({ "key": "default_provider", "value": "anthropic" }))
@@ -1573,9 +1435,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_rejects_unknown_provider_and_key() {
+    async fn config_set_rejects_unknown_provider_and_key() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings);
+        let tool = config_writer(settings);
 
         let bad_provider = tool
             .execute(json!({ "key": "default_provider", "value": "nope" }))
@@ -1589,9 +1451,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_routes_approval_mode() {
+    async fn config_set_routes_approval_mode() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
         let ok = tool
             .execute(json!({ "key": "approval_mode", "value": "protective" }))
             .await;
@@ -1616,9 +1478,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_routes_theme() {
+    async fn config_set_routes_theme() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
 
         // A bundled preset persists.
         let ok = tool
@@ -1665,7 +1527,7 @@ mod tests {
     #[tokio::test]
     async fn continuation_config_is_discoverable_editable_and_clearable() {
         let (tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
         for (key, value, default) in [
             ("continuation_max_turns", 12, 5),
             ("continuation_max_tokens", 512_000, 256_000),
@@ -1709,9 +1571,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_routes_proactive_wake_with_alias_and_clear() {
+    async fn config_set_routes_proactive_wake_with_alias_and_clear() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
 
         tool.execute(json!({ "key": "proactive_wake", "value": "off" }))
             .await;
@@ -1737,9 +1599,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_validates_base_url_scheme() {
+    async fn config_set_validates_base_url_scheme() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings);
+        let tool = config_writer(settings);
         let r = tool
             .execute(json!({ "key": "base_urls.custom", "value": "localhost:8000" }))
             .await;
@@ -1749,7 +1611,7 @@ mod tests {
     #[tokio::test]
     async fn set_and_clear_token_roundtrip() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
         tool.execute(json!({ "key": "tokens.openai", "value": "sk-secret" }))
             .await;
         assert!(settings.snapshot().has_token("openai"));
@@ -1760,12 +1622,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_config_redacts_tokens() {
+    async fn config_get_redacts_tokens() {
         let (_tmp, settings) = store();
         settings
             .set_token("openai".to_string(), "sk-secret".to_string())
             .unwrap();
-        let tool = get_config_tool(settings.clone());
+        let tool = config_reader(settings.clone());
         let r = tool.execute(json!({ "key": "tokens.openai" })).await;
         let ToolExecutionResult::Success(value) = r else {
             panic!("expected success");
@@ -1779,9 +1641,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_config_lists_all_fields() {
+    async fn config_get_lists_all_fields() {
         let (_tmp, settings) = store();
-        let tool = get_config_tool(settings);
+        let tool = config_reader(settings);
         let ToolExecutionResult::Success(value) = tool.execute(json!({})).await else {
             panic!("expected success");
         };
@@ -1789,10 +1651,43 @@ mod tests {
         assert_eq!(fields.len(), schema().len());
     }
 
+    /// `yolop config` is the only way to edit settings, so its output must
+    /// point there and never at the retired `get_config`/`set_config` tools.
     #[tokio::test]
-    async fn get_config_renders_attribution_as_bool() {
+    async fn config_guidance_names_commands_that_exist() {
         let (_tmp, settings) = store();
-        let tool = get_config_tool(settings);
+        let reader = config_reader(settings.clone());
+        let writer = config_writer(settings);
+        for (result, command) in [
+            (reader.execute(json!({})).await, "yolop config set"),
+            (
+                reader.execute(json!({ "key": "capabilities" })).await,
+                "yolop config set capabilities --json",
+            ),
+            (
+                writer
+                    .execute(json!({ "key": "capabilities.lsp", "value": "on" }))
+                    .await,
+                "yolop config set capabilities --json",
+            ),
+            (
+                writer
+                    .execute(json!({ "key": "models", "value": "x" }))
+                    .await,
+                "yolop config models",
+            ),
+        ] {
+            let text = tool_result_json(result);
+            assert!(text.contains(command), "{text}");
+            assert!(!text.contains("set_config"), "{text}");
+            assert!(!text.contains("get_config"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn config_get_renders_attribution_as_bool() {
+        let (_tmp, settings) = store();
+        let tool = config_reader(settings);
         let ToolExecutionResult::Success(value) =
             tool.execute(json!({ "key": "attribution" })).await
         else {
@@ -1804,7 +1699,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_config_scoped_key_keeps_table_and_narrows_current() {
+    async fn config_get_scoped_key_keeps_table_and_narrows_current() {
         let (_tmp, settings) = store();
         settings
             .set_model("openai".to_string(), "gpt-5.5 high".to_string())
@@ -1812,7 +1707,7 @@ mod tests {
         settings
             .set_model("anthropic".to_string(), "claude-opus-4-5".to_string())
             .unwrap();
-        let tool = get_config_tool(settings);
+        let tool = config_reader(settings);
         let ToolExecutionResult::Success(value) =
             tool.execute(json!({ "key": "models.openai" })).await
         else {
@@ -1826,10 +1721,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_config_table_omits_unsupported_providers() {
+    async fn config_get_table_omits_unsupported_providers() {
         let (_tmp, settings) = store();
-        // Tolerant loading can leave entries for providers set_config cannot
-        // address; get_config must not list them. Exercised via the full
+        // Tolerant loading can leave entries for providers `config set` cannot
+        // address; `config get` must not list them. Exercised via the full
         // listing, whose `models` field renders the whole table.
         settings
             .set_model("openai".to_string(), "gpt-5.5".to_string())
@@ -1837,7 +1732,7 @@ mod tests {
         settings
             .set_model("frobnicate".to_string(), "whatever".to_string())
             .unwrap();
-        let tool = get_config_tool(settings);
+        let tool = config_reader(settings);
         let ToolExecutionResult::Success(value) = tool.execute(json!({})).await else {
             panic!("expected success");
         };
@@ -1856,9 +1751,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_appends_capabilities_override() {
+    async fn config_set_appends_capabilities_override() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
         let result = tool
             .execute(json!({
                 "key": "capabilities",
@@ -1883,9 +1778,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_capabilities_rejects_invalid_config() {
+    async fn config_set_capabilities_rejects_invalid_config() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
         let result = tool
             .execute(json!({
                 "key": "capabilities",
@@ -1899,9 +1794,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_config_capabilities_includes_catalog() {
+    async fn config_get_capabilities_includes_catalog() {
         let (_tmp, settings) = store();
-        let tool = get_config_tool(settings);
+        let tool = config_reader(settings);
         let ToolExecutionResult::Success(value) =
             tool.execute(json!({ "key": "capabilities" })).await
         else {
@@ -1924,9 +1819,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_config_capabilities_ref_exposes_schema() {
+    async fn config_get_capabilities_ref_exposes_schema() {
         let (_tmp, settings) = store();
-        let tool = get_config_tool(settings);
+        let tool = config_reader(settings);
         let ToolExecutionResult::Success(value) = tool
             .execute(json!({ "key": format!("capabilities.{MESSAGE_METADATA_CAPABILITY_ID}") }))
             .await
@@ -1938,9 +1833,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_config_capabilities_disable_appends_remove_entry() {
+    async fn config_set_capabilities_disable_appends_remove_entry() {
         let (_tmp, settings) = store();
-        let tool = set_config_tool(settings.clone());
+        let tool = config_writer(settings.clone());
         tool.execute(json!({
             "key": "capabilities",
             "json": { "ref": MESSAGE_METADATA_CAPABILITY_ID, "enabled": true }

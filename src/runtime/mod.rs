@@ -130,22 +130,6 @@ use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{RwLock as AsyncRwLock, mpsc};
 
-// TM-FS: the agent's write guard is the engine's `WorkspacePolicy::read_write`
-// around the session file store; tests check the same directory names.
-#[cfg(test)]
-const WRITE_BLOCKLIST: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".venv",
-    "venv",
-    ".tox",
-    ".gradle",
-];
-
 /// Default no-output stream-liveness window. Matches everruns-core's Reason
 /// atom default and the provider reconnect first-item bound so silent HTTP 200
 /// responses fail at the same budget everywhere.
@@ -4737,7 +4721,7 @@ pub async fn build_with_options(
         });
 
     // Shared handle to enabled extensions' live server processes, so
-    // `reload_extension` can restart one in place mid-session (self-writing
+    // `yolop extensions reload` can restart one in place mid-session (self-writing
     // iteration) without a yolop restart.
     let live_processes = crate::extensions::LiveProcessRegistry::default();
     let session_control_registry = Arc::new(crate::control::ControlRegistry::default());
@@ -4962,8 +4946,8 @@ pub async fn build_with_options(
         settings: settings.clone(),
         pending_model_choice: pending_model_choice.clone(),
     });
-    // Schema-described, human-friendly config editing (`get_config` /
-    // `set_config`, including `key=capabilities`) plus an always-on pointer
+    // Schema-described, human-friendly config editing (`yolop config`,
+    // including the `capabilities` overrides) plus an always-on pointer
     // into the system prompt. Persists to the same `settings.toml`; provider/
     // model edits take effect next run. Registered after the catalog is built
     // (see below).
@@ -10216,7 +10200,7 @@ mod tests {
             store.clone(),
             everruns::WorkspacePolicy::read_write(),
         );
-        for blocked_dir in WRITE_BLOCKLIST {
+        for blocked_dir in crate::session_state::checkpoint::WRITE_BLOCKLIST {
             let path = format!("/nested/{blocked_dir}/blocked.txt");
             let result = guarded
                 .write_file(session_id, &path, "blocked", "text")

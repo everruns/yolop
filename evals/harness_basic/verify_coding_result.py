@@ -32,7 +32,7 @@ def verify(data):
                     path.write_text(files[name])
             env = {key: value for key, value in os.environ.items()
                    if key in ('PATH', 'TMPDIR', 'RUSTUP_HOME', 'CARGO_HOME', 'RUSTUP_TOOLCHAIN')}
-            env['RUSTUP_TOOLCHAIN'] = '1.100.0'
+            env['RUSTUP_TOOLCHAIN'] = '1.101.0'
 
             def run(command):
                 result = subprocess.run(command, cwd=root, env=env, capture_output=True,

@@ -364,7 +364,7 @@ pub fn build_capability_override(
 ) -> Result<CapabilityOverride, String> {
     if !catalog.has(capability_ref) {
         return Err(format!(
-            "unknown capability `{capability_ref}`; call `get_config key=capabilities` for registered ids"
+            "unknown capability `{capability_ref}`; run `yolop config get capabilities` for registered ids"
         ));
     }
     if enabled == Some(false) {

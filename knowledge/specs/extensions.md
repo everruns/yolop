@@ -552,7 +552,7 @@ contribution diff before anything runs.
 
 An enabled extension is one harness entry, `[[capabilities]]
 ref = "ext:<name>"`, so enable/disable/configure/validate ride the existing
-overrides, catalog, and `set_config` tools unchanged. Enablement is therefore
+overrides, catalog, and `yolop config` commands unchanged. Enablement is therefore
 per-layer for free: a named profile carrying `[[capabilities]]` decides which
 extensions its runs get, and `/extensions enable|disable` writes into the active
 profile when one is selected (see [configuration](configuration.md)).
@@ -666,7 +666,7 @@ yolop                                   capability server (ext:lsp)
   |           capability_params:{
   |             prompt:{static:"<directive text>"},
   |             tools:[{name:"lsp_definition"}, ...x7]}}
-  |             # served names only — definitions (description/schema/
+  |             # served names only: definitions (description/schema/
   |             # policy) live in the manifest; clamped vs manifest (D4)
   |-- initialized
   |   ... agent turn ...

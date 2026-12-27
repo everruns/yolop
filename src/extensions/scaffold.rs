@@ -127,8 +127,8 @@ fn validate(req: &ScaffoldRequest) -> Result<(), String> {
         && !req.skills
     {
         return Err(
-            "an extension must contribute something: pass at least one of `tools`, `hooks`, \
-             `commands`, `prompt`, `status`, or `skills`"
+            "an extension must contribute something: pass at least one of `--tool`, \
+             `--hook`, `--command`, `--prompt`, `--status`, or `--skills`"
                 .into(),
         );
     }

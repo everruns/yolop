@@ -42,8 +42,11 @@ also disable a lower-precedence global hook by listing the id in `disabled`.
 
 ```bash
 yolop config hooks list
-yolop config hooks set hook.json --scope workspace
+yolop config hooks set block-git pre_tool_use --command ./scripts/block-git.sh --scope workspace
 ```
+
+`set` takes an id, an event and a command. For a matcher, a timeout or
+`on_error`, edit the file as shown under [Configure by file](#configure-by-file).
 
 Use `get` to inspect one effective hook and `remove` to delete or disable a hook
 in a selected scope.

@@ -12,21 +12,21 @@ cargo build --release
 Run offline tests:
 
 ```bash
-cargo test
+cargo test --workspace --features yolop-yep/schema
 ```
 
-Run the live integration test against OpenAI through Doppler. This needs
-`OPENAI_API_KEY` in your Doppler config:
+Live provider tests skip themselves when their key is missing. To run them,
+supply the keys, for example through Doppler:
 
 ```bash
-doppler run -- cargo test --test integration -- --ignored
+doppler run -- cargo test --test integration
 ```
 
 Format and lint:
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --features yolop-yep/schema -- -D warnings
 ```
 
 Run an offline smoke test:

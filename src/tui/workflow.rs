@@ -797,10 +797,7 @@ impl App {
                 "Needs attention",
                 "Up/Down select · Enter open · Delete acknowledge · n desktop alerts · Esc close",
             ),
-            WorkflowPanel::Permissions => (
-                "Effective permissions",
-                "Up/Down inspect · Delete revoke selected session grant · Esc close",
-            ),
+            WorkflowPanel::Permissions => ("Effective permissions", "Up/Down inspect · Esc close"),
             WorkflowPanel::Actions => (
                 "Actions",
                 "Type to search · Up/Down select · Enter run · Esc close",

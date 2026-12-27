@@ -66,8 +66,8 @@ enabled = true
 enable_api_calling = true
 ```
 
-Inspect the registered catalog with `get_config key=capabilities` or
-`get_config key=capabilities.daytona`.
+Inspect the registered catalog with `yolop config get capabilities` or
+`yolop config get capabilities.daytona`.
 
 ### Tools (`connectors` capability, default on)
 

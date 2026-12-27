@@ -210,11 +210,11 @@ are edited in the profile file.
 only returns their merged effective `Settings` snapshot. It never serializes
 that merged snapshot into a profile, so inherited credentials cannot leak into
 the profile file. Profileable writes from `/setup`, ACP mode selection, and
-`set_config` target the active profile; global-only writes always target
+`yolop config set` target the active profile; global-only writes always target
 `settings.toml`. Clearing a profile override removes it and reveals the global
 value.
 
-The active profile is printed at startup, returned by `get_config`, and
+The active profile is printed at startup, returned by `yolop config get`, and
 included in the terminal-independent safety status. Missing or malformed
 profiles fail before session construction.
 

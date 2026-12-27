@@ -38,7 +38,7 @@ pub struct ExtensionCapability {
     /// Handles the server's `ui/ask` requests. Forwarded to the process only
     /// when the manifest declares `ui_ask` (the D4 opt-in).
     ask_sink: Option<AskSink>,
-    /// Shared live-process registry so `reload_extension` can restart this
+    /// Shared live-process registry so `yolop extensions reload` can restart this
     /// extension's server mid-session; `None` outside the runtime (tests).
     live_processes: Option<LiveProcessRegistry>,
     /// Per-extension secret store; supplies the injected env for `secret`
@@ -72,7 +72,7 @@ impl ExtensionCapability {
     }
 
     /// Wire the shared live-process registry so this extension's server can be
-    /// reloaded mid-session via `reload_extension`.
+    /// reloaded mid-session via `yolop extensions reload`.
     pub fn with_process_registry(mut self, registry: LiveProcessRegistry) -> Self {
         self.live_processes = Some(registry);
         self
@@ -146,7 +146,7 @@ impl ExtensionCapability {
                 .then(|| self.ask_sink.clone())
                 .flatten(),
         }));
-        // Publish the live handle so `reload_extension` can reach this server.
+        // Publish the live handle so `yolop extensions reload` can reach this server.
         if let Some(registry) = &self.live_processes {
             registry.register(&self.package.manifest.name, &process);
         }

@@ -18,7 +18,7 @@
 use tokio::sync::{mpsc, oneshot};
 
 /// Marker phrase shared by the transcript line the App writes and the
-/// `enable_extension` result note, so the client and the agent describe the
+/// `yolop extensions enable` result note, so the client and the agent describe the
 /// same situation and cannot drift apart.
 pub(crate) const EXTENSION_INSTALLED_MID_SESSION: &str = "installed after this session started";
 
@@ -102,7 +102,7 @@ pub enum UiCommand {
     },
     /// Activate (`activate = true`) or deactivate an extension capability on the
     /// live session so it takes effect this session, not just next. Pushed by
-    /// `enable_extension`/`disable_extension` after the settings write.
+    /// `yolop extensions enable`/`yolop extensions disable` after the settings write.
     SetExtensionActive {
         capability_id: String,
         name: String,

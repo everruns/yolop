@@ -83,7 +83,7 @@ harness steers there at the three places poll loops start, on any repo:
 
 ### Sub-agents
 
-The `subagents` capability exposes the unified `spawn_agent` tool for linked
+The `spawn_agents` capability exposes the unified `spawn_agent` tool for linked
 child sessions. A child inherits the parent's harness, agent, model, workspace,
 and safety boundary but gets its own message history and context window. The
 native platform service creates another registered Engine session. Native
@@ -91,10 +91,10 @@ admission and epochs serialize initial instructions and subsequent messages.
 
 Background fan-out is bounded twice: Everruns permits five active background
 runs per session, and Yolop configures at most 32 active descendants across a
-linked tree (with the upstream depth-two and total-task limits still applying).
+linked tree (with depth and total-task limits still applying).
 This supports a two-level `4 × 4` hierarchy, four coordinators with four
 workers each, 20 sub-agents total, without weakening the per-session guard.
-Users can tighten these limits through the `subagents` capability config.
+Users can tighten these limits through the `spawn_agents` capability config.
 
 Concurrent children share the same working tree. Delegation prompts must assign
 non-overlapping files or read-only analysis; the coordinator owns edits to

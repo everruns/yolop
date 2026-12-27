@@ -4,7 +4,7 @@
 //! `ExtensionCapability` adapter (phase 1); install/enable management
 //! surface + lockfile (phase 2); contributed MCP servers (phase 3);
 //! hook subscriptions + dynamic prompt over RPC (phase 4); the
-//! `doctor_extension` conformance probe (`doctor` module); toolchain-free
+//! `yolop extensions doctor` conformance probe (`doctor` module); toolchain-free
 //! `crates.io` install (`store::SystemCrateFetcher`). Later: `ui/ask`,
 //! `workspace/changed`, providers.
 //!
@@ -708,7 +708,7 @@ mod spawn_tests {
     }
 
     /// The self-writing acceptance case, run for one language template:
-    /// `scaffold_extension` produces a package whose generated server, once the
+    /// `yolop extensions scaffold` produces a package whose generated server, once the
     /// author fills in the hook body, blocks a real tool call when spawned
     /// exactly as the runtime spawns it (command resolved via the package's
     /// `bin/` on PATH — no absolute paths, no build step).
@@ -940,7 +940,7 @@ mod spawn_tests {
         );
     }
 
-    /// The status-bar acceptance case: `scaffold_extension` with `status` yields
+    /// The status-bar acceptance case: `yolop extensions scaffold` with `status` yields
     /// a package whose server, after the author fills the hook to count and
     /// `emit_status`, pushes `status/changed` — and the host routes it to the
     /// status-bar sink, attributed to the extension.

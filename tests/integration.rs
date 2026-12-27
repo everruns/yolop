@@ -182,7 +182,7 @@ fn command_group_help_includes_realistic_examples() {
         ),
         (
             &["config", "hooks", "--help"][..],
-            "yolop config hooks set protect-env PreToolUse",
+            "yolop config hooks set protect-env pre_tool_use",
         ),
         (
             &["config", "models", "--help"][..],

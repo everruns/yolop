@@ -87,7 +87,7 @@ def main():
                 'HARNESS_BASIC_CANDIDATE_BIN': str(binaries['candidate']),
                 'HARNESS_BASIC_TIMEOUT_S': '235', 'NO_COLOR': '1',
                 'RUSTUP_HOME': env.get('RUSTUP_HOME', str(Path.home() / '.rustup')),
-                'RUSTUP_TOOLCHAIN': '1.100.0'})
+                'RUSTUP_TOOLCHAIN': '1.101.0'})
     cwd = Path(__file__).resolve().parent
     for index, (sample, arm) in enumerate(plan):
         folder = root / f'{index:02}-{sample}-{arm}'

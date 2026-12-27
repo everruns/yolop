@@ -436,19 +436,6 @@ pub(crate) fn any_provider_connected(settings: &Settings) -> bool {
         .any(|provider| *provider != "llmsim" && provider_is_usable(settings, provider))
 }
 
-/// Whether the `local` spec this workspace would actually run is downloaded.
-///
-/// Unused while the engine is suspended (`provider_is_usable` reports false
-/// unconditionally). Kept so restoring the engine is a one-line change in
-/// `provider_is_usable`. Resolves through the same path the runtime uses, so
-/// a saved `[models].local` or an `EVERRUNS_CLI_MODEL` override is judged
-/// rather than the compiled-in default.
-#[allow(dead_code)]
-fn local_model_is_installed(settings: &Settings) -> bool {
-    crate::runtime::resolve_for_settings("local", settings)
-        .is_ok_and(|resolved| crate::models::is_installed(resolved.choice.model_id()))
-}
-
 fn provider_env_present(provider: &str) -> bool {
     let names: &[&str] = Provider::from_name(provider)
         .map(|p| p.presence_env_vars())

@@ -30,13 +30,15 @@ cargo test --workspace --features yolop-yep/schema
 Heuristics: review the whole `everruns-*` family, not only the crates named
 in the root manifest (the facade, contracts, core, drivers, capabilities, coding,
 integrations and LLMSim crates). Patch releases
-less than one day old are too fresh, but minor and major Everruns releases can
+less than one day old are too fresh, and `cargo update` takes them anyway, so
+check publish times and pin those back with `--precise`, but minor and major Everruns releases can
 be adopted after compatibility review. Re-resolve from scratch to prove
 manifest pins are sufficient before
 restoring the lockfile on failure. End state is `cargo metadata --locked`
 clean, no yanked crates, no known audit vulnerabilities, no avoidable duplicate
-versions, no unused dependencies, and `rust-toolchain.toml`, CI, and docs in
-agreement. Major upgrades and protocol bumps ship as their own PRs. Go deep
+versions, no unused dependencies, and `rust-toolchain.toml`, CI, evals, and
+docs in agreement. Audit the two study lockfiles under `evals/` too: they sit
+outside the workspace, so nothing else updates them. Major upgrades and protocol bumps ship as their own PRs. Go deep
 on majors in scope: read the breaking notes, weigh migration cost against the
 gain, and land the upgrade or record why the pin stays with a re-check
 trigger. When a library introduces a new thing or a new paradigm, evaluate
@@ -147,9 +149,10 @@ native libraries.
 
 ## Security posture
 
-Re-check the sandbox trust boundary: filesystem broker and command execution
-mounts, deny by default, sandbox logic behind the provider trait. Shell
-provider changes run the provider tests on both macOS and Linux. Session logs
+Re-check the trust boundary in the
+[shell execution spec](../../../knowledge/specs/sandboxing.md): shell commands
+run uncontained, no doc or prompt claims otherwise, and file tools stay inside
+the workspace. Shell launch changes run the tests on both macOS and Linux. Session logs
 stay owner read write only, API keys stay environment only, link rendering
 stays opt-in. Scopes touching execution, filesystem access, secrets, or
 untrusted rendering get the structured security review from the ship skill,

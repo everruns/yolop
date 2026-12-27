@@ -141,7 +141,7 @@ Three seams carry the difference:
   `settings.toml`, not per-agent config, so `SettingsApprovalModes` implements
   the upstream `ApprovalModeStore` over `ConfigService` and `SettingsStore`:
   reads go through the config service on every call, so `/setup approval`,
-  `set_approval_mode`, and `set_config approval_mode` all take effect on the
+  `set_approval_mode`, and `yolop config set approval_mode` all take effect on the
   next turn, and writes land in settings.toml so the level outlives the
   session. Because the answer is central, the store always answers `Some` and
   capability config never gets a say.

@@ -204,9 +204,7 @@ struct Cli {
     #[arg(long = "no-acp-setup-page", requires = "acp")]
     no_acp_setup_page: bool,
 
-    /// Resume an Engine session, importing saved legacy history when needed.
-    /// Canonical history lives in the local Engine authority; JSONL remains an
-    /// export. A new session starts with this id when none exists.
+    /// Resume a session by name or id, or start one under it when none exists.
     /// Without `--session`, a fresh id is generated each run.
     #[arg(long)]
     session: Option<String>,
