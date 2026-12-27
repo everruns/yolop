@@ -2,6 +2,7 @@
 // providers and reopenable workspace. SqliteHosting owns canonical execution.
 
 pub mod background_wake;
+pub(crate) mod catalog;
 pub mod credit_exhaustion;
 pub(crate) mod discovered_profiles;
 pub(crate) mod engine;
@@ -50,7 +51,7 @@ use crate::capabilities::{
     WORKTREE_CAPABILITY_ID, WorktreeCapability, coordination_project_id, inherited_launch_args,
     process_thread_launcher,
 };
-use crate::config::capability_settings::{CapabilityCatalog, apply_capability_settings};
+use crate::config::capability_settings::apply_capability_settings;
 use crate::config::mcp::McpConfigStore;
 use crate::config::{Settings, SettingsStore};
 use crate::connectors::{
@@ -129,22 +130,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{RwLock as AsyncRwLock, mpsc};
-
-// TM-FS: the agent's write guard is the engine's `WorkspacePolicy::read_write`
-// around the session file store; tests check the same directory names.
-#[cfg(test)]
-const WRITE_BLOCKLIST: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".venv",
-    "venv",
-    ".tox",
-    ".gradle",
-];
 
 /// Default no-output stream-liveness window. Matches everruns-core's Reason
 /// atom default and the provider reconnect first-item bound so silent HTTP 200
@@ -4577,11 +4562,7 @@ pub async fn build_with_options(
     //   * user_hooks           — executes user-authored hook specs loaded from
     //                            global/workspace hook config
     let mut capabilities = CapabilityRegistry::new();
-    // Everruns threads: a profile enables them with `ref = "threads"` (plus
-    // `ref = "coordinator"` for the routing persona). Threads run in their
-    // own yolop processes through `ThreadRouting`.
-    capabilities.register(everruns_capabilities::capabilities::ThreadsCapability);
-    capabilities.register(everruns_capabilities::capabilities::CoordinatorCapability);
+    catalog::register_session_independent(&mut capabilities);
     let environment_context = EnvironmentContextRegistry::default();
     if let Some(coordinator) = thread_coordinator {
         environment_context.set(
@@ -4600,9 +4581,6 @@ pub async fn build_with_options(
         &options.extra_environment_context,
         options.editor_context_value.as_deref(),
     );
-    capabilities.register(SessionCapability);
-    capabilities.register(AgentInstructionsCapability);
-    capabilities.register(FileSystemCapability);
     // Upstream multi-scope skills capability (everruns-core 0.12.0+),
     // configured with yolop's physical workspace/global/environment/system
     // directories so `${SKILL_DIR}` reaches real files.
@@ -4612,7 +4590,6 @@ pub async fn build_with_options(
     // Herdr contributes a conditional, read-only skill mount. Outside a Herdr
     // pane it has no mounts and the reporter is inert.
     capabilities.register(HerdrCapability::new(herdr.is_active()));
-    capabilities.register(RexCapability::new());
     // Yolop-owned skill lifecycle operations are exposed through `yolop skills`.
     // The upstream agent capability remains responsible for list/activate/read/write.
     let skill_management = Arc::new(crate::capabilities::skills::SkillManagementCapability::new(
@@ -4630,8 +4607,7 @@ pub async fn build_with_options(
             },
         ))
     };
-    capabilities.register(RepoMapCapability::new(code_host.clone()));
-    capabilities.register(AstGrepCapability::new(code_host.clone()));
+    catalog::register_code_tools(&mut capabilities, code_host);
     // The built-in search covers machines without a real ripgrep; where `rg`
     // resolves on PATH the model keeps using that instead.
     if crate::capabilities::rg::system_rg_available() {
@@ -4641,21 +4617,6 @@ pub async fn build_with_options(
             workspace_host.clone(),
         ));
     }
-    // `ast_edit` — structural rewrites with preview-first `dry_run`. Registered
-    // for the catalog but intentionally NOT part of the default harness; enable
-    // with `[[capabilities]] ref = "ast_edit"` in settings.toml.
-    capabilities.register(AstEditCapability::new(code_host.clone()));
-    // `native_edit_tools`: the edit-tool shape each model family was trained
-    // on (`apply_patch` for OpenAI GPT/Codex). Catalog-only like `ast_edit`:
-    // enable with `[[capabilities]] ref = "native_edit_tools"`. See
-    // knowledge/specs/native-edit-tools.md.
-    capabilities.register(NativeEditToolsCapability::new());
-    // `lsp` — real language servers (diagnostics, go-to-def, references,
-    // rename, symbols, code actions). Registered so it appears in the catalog
-    // and can be switched on, but intentionally NOT part of the default
-    // harness: it spawns external server processes, so it is opt-in via
-    // `[[capabilities]] ref = "lsp"` in settings.toml. See knowledge/specs/lsp.md.
-    capabilities.register(LspCapability::new(code_host));
     // Installed extension packages (`<config_dir>/yolop/extensions/<name>/`,
     // `YOLOP_EXTENSIONS_DIR` override) — each becomes an `ext:<name>`
     // capability proxying a YEP capability server. Registered for the catalog
@@ -4737,7 +4698,7 @@ pub async fn build_with_options(
         });
 
     // Shared handle to enabled extensions' live server processes, so
-    // `reload_extension` can restart one in place mid-session (self-writing
+    // `yolop extensions reload` can restart one in place mid-session (self-writing
     // iteration) without a yolop restart.
     let live_processes = crate::extensions::LiveProcessRegistry::default();
     let session_control_registry = Arc::new(crate::control::ControlRegistry::default());
@@ -4886,14 +4847,6 @@ pub async fn build_with_options(
     mcp_server_names.extend(extension_mcp_server_names);
     mcp_server_names.sort();
     mcp_server_names.dedup();
-    capabilities.register(InfinityContextCapability);
-    capabilities.register(CompactionCapability);
-    capabilities.register(ContextCostControlCapability);
-    capabilities.register(StatelessTodoListCapability);
-    capabilities.register(LoopDetectionCapability);
-    capabilities.register(ToolArgumentValidationCapability);
-    capabilities.register(ToolCallRepairCapability);
-    capabilities.register(PromptCachingCapability::new());
     // Provider-agnostic deferred tool loading (upstream `everruns-core`, 0.11.0+).
     // Defers the long tail behind a `tool_search` tool and restores real schemas
     // progressively (per-session reveal set). The `never_defer` allowlist keeps
@@ -4918,17 +4871,6 @@ pub async fn build_with_options(
                 .chain(extension_never_defer.iter().cloned()),
         ),
     );
-    capabilities.register(ToolOutputPersistenceCapability);
-    capabilities.register(everruns_capabilities::capabilities::SessionTasksCapability);
-    capabilities.register(crate::capabilities::NarratedBackgroundExecutionCapability::new());
-    capabilities.register(SessionStorageCapability);
-    capabilities.register(DaytonaCapability);
-    capabilities.register(E2BCapability);
-    capabilities.register(UserHooksCapability);
-    capabilities.register(DuckDuckGoCapability);
-    capabilities.register(WebSearchCapability::from_env());
-    capabilities.register(WebFetchCapability::new());
-    capabilities.register(MessageMetadataCapability);
     capabilities.register(ModelRuntimeContextCapability::new(provider_state.clone()));
     capabilities.register(CodingCliEnvironmentCapability::new(
         repo_root.clone().unwrap_or_else(|| canonical_root.clone()),
@@ -4942,13 +4884,6 @@ pub async fn build_with_options(
     capabilities.register(AttributionCapability {
         config: settings.clone(),
     });
-    // `/btw` — ephemeral side question. As of everruns 0.11.0 the upstream
-    // `BtwCapability` implements `execute_command` end to end through the
-    // runtime's `CommandHost` facilities (turn context + a session-scoped,
-    // tool-less completion that persists nothing), so the embedded runtime
-    // dispatches it like any other capability command — no bespoke executor
-    // needed. yolop owns no `/btw` logic; it only registers and enables it.
-    capabilities.register(BtwCapability);
     capabilities.register(CheckpointCapability {
         manager: checkpoints.clone(),
         workspace_only: matches!(options.client_ui, ClientUiContext::Acp),
@@ -4962,8 +4897,8 @@ pub async fn build_with_options(
         settings: settings.clone(),
         pending_model_choice: pending_model_choice.clone(),
     });
-    // Schema-described, human-friendly config editing (`get_config` /
-    // `set_config`, including `key=capabilities`) plus an always-on pointer
+    // Schema-described, human-friendly config editing (`yolop config`,
+    // including the `capabilities` overrides) plus an always-on pointer
     // into the system prompt. Persists to the same `settings.toml`; provider/
     // model edits take effect next run. Registered after the catalog is built
     // (see below).
@@ -4971,9 +4906,6 @@ pub async fn build_with_options(
         connection_catalog,
         connections.clone(),
     ));
-    // Durable memory is everruns' `agent_memory` over two mounted stores
-    // (see `capabilities::memory`). No hard gate: approval is soft only.
-    capabilities.register(AgentMemoryCapability);
     // `yolop` is registered at session setup with the routes actually present,
     // so there is exactly one prompt block (framing plus administration).
     let mcp_config = Arc::new(crate::capabilities::mcp::McpSessionConfig {
@@ -5057,14 +4989,9 @@ pub async fn build_with_options(
         host_ui,
     ));
 
-    let mut catalog = CapabilityCatalog::new();
-    for cap in capabilities.list() {
-        catalog.register_arc(cap.clone());
-    }
-
     let config_capability = Arc::new(ConfigCapability {
         settings: settings.clone(),
-        catalog: Arc::new(catalog),
+        catalog: Arc::new(catalog::catalog_of(&capabilities)),
         model_list: model_list.clone(),
         hooks_store,
     });
@@ -10216,7 +10143,7 @@ mod tests {
             store.clone(),
             everruns::WorkspacePolicy::read_write(),
         );
-        for blocked_dir in WRITE_BLOCKLIST {
+        for blocked_dir in crate::session_state::checkpoint::WRITE_BLOCKLIST {
             let path = format!("/nested/{blocked_dir}/blocked.txt");
             let result = guarded
                 .write_file(session_id, &path, "blocked", "text")

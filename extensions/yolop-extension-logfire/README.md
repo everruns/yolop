@@ -31,8 +31,8 @@ the package's `bin/`, per the usual extension rule.
 
 ## Configure
 
-The token is a `secret` config field, so on `enable_extension` (or via
-`set_extension_secret name=logfire field=token`) yolop prompts **you** for it
+The token is a `secret` config field, so on `yolop extensions enable` (or via
+`yolop extensions secret set logfire token`) yolop prompts **you** for it
 directly, with masked input, the agent never sees the value. It's stored in the
 credential store (`connections.toml`, 0600), not in settings, and injected into
 this server as `LOGFIRE_TOKEN`. `endpoint` and `service_name` are ordinary

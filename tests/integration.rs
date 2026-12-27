@@ -182,7 +182,7 @@ fn command_group_help_includes_realistic_examples() {
         ),
         (
             &["config", "hooks", "--help"][..],
-            "yolop config hooks set protect-env PreToolUse",
+            "yolop config hooks set protect-env pre_tool_use",
         ),
         (
             &["config", "models", "--help"][..],
@@ -1332,7 +1332,10 @@ fn tui_workflow_palette_context_and_recovery_keep_the_live_draft() {
         );
         tui.write_input(b"\x1b");
         let screen = tui.wait_for_screen(Duration::from_secs(5), |lines| {
+            // A half-painted panel still shows the old draft row. Typing on
+            // then joins Esc and Ctrl-C into one Alt+Ctrl-C key.
             lines.iter().any(|line| line.contains("unsent draft"))
+                && !lines.iter().any(|line| line.contains("Context and usage"))
         });
         assert!(
             screen.iter().any(|line| line.contains("unsent draft")),
@@ -3769,6 +3772,30 @@ fn config_entry_point_get_set_json_and_clear() {
     assert_eq!(overrides.len(), 1);
     assert_eq!(overrides[0]["ref"], "message_metadata");
     assert_eq!(overrides[0]["enabled"], false);
+
+    // The examples from the command help, run from a plain terminal.
+    let output = run(&[
+        "config",
+        "set",
+        "capabilities",
+        "--json",
+        r#"{"ref":"web_fetch","enabled":false}"#,
+    ]);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run(&["config", "get", "capabilities.web_fetch"]);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let web_fetch =
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("web_fetch JSON");
+    assert_eq!(web_fetch["capability"]["id"], "web_fetch");
+    assert_eq!(web_fetch["stored_overrides"][0]["enabled"], false);
 
     let output = run(&["config", "clear", "default_provider"]);
     assert!(output.status.success());

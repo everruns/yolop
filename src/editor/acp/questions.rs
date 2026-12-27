@@ -1,4 +1,4 @@
-//! Structured questions (`ask_user`, and the coordination `ask_decision` it
+//! Structured questions (`ask_user`, and the coordination decision it
 //! carries) asked of the editor through ACP form elicitation.
 //!
 //! Decision: questions travel as `elicitation/create` in form mode, one form

@@ -54,5 +54,4 @@ not increase the persistent limits. Do not send approval on the user's behalf.
 - `yolop config models reset` restores defaults.
 
 Model-list edits persist to `settings.toml`. When run attached, they also refresh
-the current session's menu. The config capability intentionally exposes no agent tools. Use these top-level
-commands instead of `get_config` or `set_config`.
+the current session's menu. There are no config agent tools: use these commands.

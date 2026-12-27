@@ -43,7 +43,7 @@ pub struct ConnectionCatalogBuilder {
 }
 
 impl ConnectionCatalogBuilder {
-    #[allow(dead_code)] // used by tests and future sandbox provider wiring
+    #[cfg(test)]
     pub fn register(mut self, provider: impl Connector + 'static) -> Self {
         self.providers.register(provider);
         self

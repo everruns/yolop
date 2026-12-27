@@ -9,8 +9,7 @@ description: Defines the success bar for goal-oriented repository maintenance an
 ## Abstract
 
 A maintenance pass keeps yolop healthy, honest, and ready to ship. The pass
-reviews the repository as a whole, fixes what is small and local, and records
-anything larger as a tracked issue with its user-visible impact. The goal is a
+reviews the repository as a whole and fixes what it finds. The goal is a
 repository that stays releasable: green CI on `main`, exact and current
 upstream dependencies, a clean toolkit boundary, a compatible extension wire,
 a documented binary size, complete features across every surface, and specs
@@ -74,29 +73,24 @@ changes, update this spec.
 ## CI Health Gate
 
 A red CI on `main` outranks every other maintenance scope. The pass fixes it
-first, or opens an issue and reports **blocked**.
+first, or reports **blocked** with the reason.
 
 Rationale: `main` is the release source. Feature, dependency, docs, and size
 work built on a red `main` cannot be validated. The gate keeps the pass from
 producing changes that look healthy but were never proven against a green
 baseline.
 
-## Deferred Findings
+## Findings Are Fixed
 
-A finding that is too large to fix inline, for example a refactor that spans
-several subsystems or a story that needs design discussion, is deferred to a
-GitHub issue naming the problem and its user-visible impact. The pass records
-the issue number in its report.
+The pass fixes what it finds, including a fix that needs a refactor across
+several subsystems. It does not file issues as a substitute (owner decision,
+2026-12-27): an issue leaves the user with the bug and a backlog entry.
 
-Rationale: maintenance is time boxed. Issues preserve a crisp problem
-statement so work survives the pass. The user-visible impact keeps the backlog
-prioritized by what users feel, not by what is architecturally elegant.
-
-Deferral is for genuine scope, not for avoiding work. A large diff, a long
-build, a missing audit, or an unfamiliar failure is work to diagnose and
-finish inside the pass. Only a true external blocker, a missing permission, an
-unavailable service, or an explicitly requested deferred scope justifies
-stopping short.
+A large diff, a long build, a missing audit, or an unfamiliar failure is work
+to diagnose and finish inside the pass. Only a true external blocker, a missing
+permission, an unavailable service, a product decision that belongs to the
+owner, or an explicitly requested deferral justifies stopping short. Such a
+finding goes in the pass report with its user-visible impact.
 
 ## Release Readiness Standard
 
@@ -484,7 +478,7 @@ The pass report states:
 - What was fixed and what was found.
 - The evidence gathered: commands run, versions moved, sizes measured,
   tests and smoke results.
-- Deferred findings with their GitHub issue numbers.
+- Findings left unfixed, each with its blocker and user-visible impact.
 - **Blocked** when `main` CI is red and out of reach.
 
 If the user asks to ship the result, hand off to `/ship`. Maintenance proves

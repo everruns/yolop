@@ -66,7 +66,7 @@ pub(crate) fn render_approval_block(mode: ApprovalMode) -> Option<String> {
 ///
 /// Reads go through `ConfigService` on every call rather than capturing a
 /// session-start value, so `/setup approval`, `set_approval_mode`, and
-/// `set_config approval_mode` all take effect on the next turn. Writes go to
+/// `yolop config set approval_mode` all take effect on the next turn. Writes go to
 /// `SettingsStore`, which is what makes the level outlive the session.
 pub(crate) struct SettingsApprovalModes {
     config: Arc<dyn ConfigService>,

@@ -13,12 +13,6 @@ use everruns::hosting::SequenceRange;
 use everruns_contracts::typed_id::SessionId;
 use everruns_core::Event;
 use everruns_core::SessionTaskRegistry;
-// TM-FS: upstream deprecated `WRITE_BLOCKLIST` in favour of
-// `WorkspacePolicy`. Swapping yolop's write-protection over is a
-// security-relevant change that deserves its own review rather than riding
-// along with the 0.18 migration, so the legacy list stays for now behind a
-// single alias instead of an `allow` at every call site.
-#[allow(deprecated)]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -33,7 +27,7 @@ use std::sync::{Arc, Mutex, RwLock};
 // WorkspacePolicy move; this is deliberately a local list, not the agent's
 // write guard, which is the engine's `WorkspacePolicy::read_write` around
 // the session file store.
-const WRITE_BLOCKLIST: &[&str] = &[
+pub(crate) const WRITE_BLOCKLIST: &[&str] = &[
     ".git",
     "node_modules",
     "target",

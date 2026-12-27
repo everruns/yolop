@@ -112,6 +112,12 @@ impl CliInvocation {
     pub async fn execute(self) -> anyhow::Result<()> {
         self.capability.execute_cli(&self.request).await
     }
+
+    /// The structured result `execute` would print.
+    #[cfg(test)]
+    pub async fn execute_control(self) -> ToolExecutionResult {
+        self.capability.execute_control(&self.request.action).await
+    }
 }
 
 #[derive(Default)]

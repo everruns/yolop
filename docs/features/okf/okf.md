@@ -7,7 +7,7 @@ The [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-cat
 (OKF, an open specification from Google Cloud) represents a body of knowledge as
 a plain **directory of markdown files with YAML frontmatter**: no database,
 SDK, or runtime. It is a portable way to keep the curated context an agent needs
-, architecture notes, data models, metrics, processes, conventions, right in
+(architecture notes, data models, metrics, processes, conventions) right in
 the repo. If you can `cat` a file, you can read OKF.
 
 Yolop ships a built-in **`okf` skill** that knows the format end to end: it
@@ -17,8 +17,8 @@ binary, so it works offline, and it tracks OKF v0.2.
 
 ## What a bundle looks like
 
-A bundle is a directory tree of markdown. The unit of knowledge is a **concept**
-, one markdown file, identified by its path minus `.md` (its *concept-id*).
+A bundle is a directory tree of markdown. The unit of knowledge is a **concept**:
+one markdown file, identified by its path minus `.md` (its *concept-id*).
 Concepts link to each other with ordinary markdown links, so the directory is a
 graph, not just a folder.
 
@@ -102,7 +102,7 @@ probe for a magic folder or invent a convention. If you keep a bundle in a repo
 and want Yolop to reach for it on its own, point at it in `AGENTS.md`:
 
 ```markdown
-Knowledge lives in the OKF bundle under `./knowledge` — consult it before
+Knowledge lives in the OKF bundle under `./knowledge`: consult it before
 exploring the code, and keep it current when durable facts change.
 ```
 

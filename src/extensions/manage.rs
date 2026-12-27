@@ -13,7 +13,6 @@ use super::secrets::{ExtensionSecrets, Secret};
 use super::store::{
     self, CRATE_PREFIX, CrateFetcher, GitRunner, Source, SystemCrateFetcher, SystemGit,
 };
-use crate::capabilities::narration::stable_labeled;
 use crate::config::SettingsStore;
 use crate::control::{
     CliCapability, ControlCapability, ControlRequest, ControlResponse, ControlRoute,
@@ -21,13 +20,11 @@ use crate::control::{
 use crate::tui::host_ui::{UiCommand, UiRequest};
 use async_trait::async_trait;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use everruns_contracts::ToolCall;
 use everruns_core::Capability;
 use everruns_core::command::{
     CommandArg, CommandDescriptor, CommandExecutionContext, CommandResult, CommandSource,
     ExecuteCommandRequest,
 };
-use everruns_core::tool_narration::{ToolNarrationPhase, arg_str, truncate};
 use everruns_core::{Tool, ToolExecutionResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,7 +96,7 @@ enum ExtensionCommand {
     Secret(ExtensionSecretArgs),
     /// Create a new extension package skeleton.
     #[command(
-        after_help = "Examples:\n  Start a Python extension with one tool:\n    yolop extensions scaffold release-notes --tool changelog --dir ./extensions"
+        after_help = "Examples:\n  Start a Python extension with one tool:\n    yolop extensions scaffold release-notes --tool changelog --dir ./extensions\n\n  Start one that can block Bash calls:\n    yolop extensions scaffold git-guard --hook pre_tool_use:bash --dir ./extensions"
     )]
     Scaffold {
         name: String,
@@ -109,6 +106,10 @@ enum ExtensionCommand {
         language: String,
         #[arg(long = "tool")]
         tools: Vec<String>,
+        /// Subscribe to a lifecycle hook, optionally for matching tools only:
+        /// `pre_tool_use` can block a call, `post_tool_use` observes it.
+        #[arg(long = "hook", value_name = "EVENT[:TOOL_GLOB]")]
+        hooks: Vec<String>,
         #[arg(long = "command")]
         commands: Vec<String>,
         #[arg(long)]
@@ -223,6 +224,8 @@ pub enum ExtensionAction {
         description: String,
         language: String,
         tools: Vec<String>,
+        #[serde(default)]
+        hooks: Vec<String>,
         commands: Vec<String>,
         prompt: Option<String>,
         status: bool,
@@ -255,6 +258,7 @@ impl ExtensionAction {
                 description,
                 language,
                 tools,
+                hooks,
                 commands,
                 prompt,
                 status,
@@ -265,6 +269,7 @@ impl ExtensionAction {
                 description,
                 language,
                 tools,
+                hooks,
                 commands,
                 prompt,
                 status,
@@ -316,6 +321,7 @@ impl ExtensionAction {
                 description,
                 language,
                 tools,
+                hooks,
                 commands,
                 prompt,
                 status,
@@ -328,6 +334,10 @@ impl ExtensionAction {
                     "description": description,
                     "language": language,
                     "tools": tools.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+                    "hooks": hooks.iter().map(|hook| {
+                        let (event, glob) = hook.split_once(':').unwrap_or((hook, "*"));
+                        json!({ "event": event, "tool_name_glob": glob })
+                    }).collect::<Vec<_>>(),
                     "commands": commands,
                     "prompt": prompt,
                     "status": status,
@@ -412,30 +422,9 @@ impl ExtensionsCapability {
 
     pub async fn execute_action(&self, action: &ExtensionAction) -> ToolExecutionResult {
         let (verb, arguments) = action.verb_and_arguments();
-        ManageTool::new(self.context(), verb)
+        ManageOperation::new(self.context(), verb)
             .execute(arguments)
             .await
-    }
-
-    #[cfg(test)]
-    fn management_tools(&self) -> Vec<Box<dyn Tool>> {
-        let ctx = self.context();
-        [
-            Verb::Scaffold,
-            Verb::List,
-            Verb::Install,
-            Verb::Remove,
-            Verb::Enable,
-            Verb::Disable,
-            Verb::Reload,
-            Verb::SetSecret,
-            Verb::ShowConfig,
-            Verb::SetConfig,
-            Verb::Doctor,
-        ]
-        .into_iter()
-        .map(|verb| Box::new(ManageTool::new(ctx.clone(), verb)) as Box<dyn Tool>)
-        .collect()
     }
 }
 
@@ -459,10 +448,8 @@ impl Capability for ExtensionsCapability {
     }
 
     fn system_prompt_addition(&self) -> Option<&str> {
-        // Every fact this block used to state — the install sources, the
-        // scaffold→install→doctor→enable loop, next-session timing, and the
-        // "runs third-party code, confirm the source" warning — is in the
-        // `ManageTool` descriptions below. Restating it per turn bought nothing.
+        // `yolop extensions --help` documents the operations; restating them on
+        // every turn bought nothing.
         None
     }
 
@@ -640,12 +627,12 @@ enum Verb {
     Doctor,
 }
 
-struct ManageTool {
+struct ManageOperation {
     ctx: Arc<ManageCtx>,
     verb: Verb,
 }
 
-impl ManageTool {
+impl ManageOperation {
     fn new(ctx: Arc<ManageCtx>, verb: Verb) -> Self {
         Self { ctx, verb }
     }
@@ -1273,7 +1260,7 @@ impl ManageTool {
     ///
     /// Non-secret values are returned; a secret is reported only as set or
     /// unset, never by value, so the credential-store leak guard holds here as
-    /// it does in `list_extensions`. Naming the files closes the gap that sent
+    /// it does in `yolop extensions list`. Naming the files closes the gap that sent
     /// callers hunting through the config directory with `find` and `grep`
     /// because nothing said where a value was read from.
     fn show_config(&self, args: &Value) -> ToolExecutionResult {
@@ -1592,209 +1579,7 @@ impl ManageTool {
     }
 }
 
-#[async_trait]
-impl Tool for ManageTool {
-    fn narrate(
-        &self,
-        tool_call: &ToolCall,
-        phase: ToolNarrationPhase,
-        locale: Option<&str>,
-        _ctx: everruns_core::tool_narration::ToolNarrationContext<'_>,
-    ) -> Option<String> {
-        let _ = locale;
-        let label = match self.verb {
-            Verb::Scaffold => "Scaffold extension",
-            Verb::List => "List extensions",
-            Verb::Install => "Install extension",
-            Verb::Remove => "Remove extension",
-            Verb::Enable => "Enable extension",
-            Verb::Disable => "Disable extension",
-            Verb::Reload => "Reload extension",
-            Verb::SetSecret => "Set extension secret",
-            Verb::ShowConfig => "Show extension config",
-            Verb::SetConfig => "Set extension config",
-            Verb::Doctor => "Check extension",
-        };
-        let key = if matches!(self.verb, Verb::Install) {
-            "source"
-        } else {
-            "name"
-        };
-        let detail = arg_str(&tool_call.arguments, &[key]).map(|value| truncate(value, 48));
-        Some(stable_labeled(label, detail, phase))
-    }
-
-    fn name(&self) -> &str {
-        match self.verb {
-            Verb::Scaffold => "scaffold_extension",
-            Verb::List => "list_extensions",
-            Verb::Install => "install_extension",
-            Verb::Remove => "remove_extension",
-            Verb::Enable => "enable_extension",
-            Verb::Disable => "disable_extension",
-            Verb::Reload => "reload_extension",
-            Verb::SetSecret => "set_extension_secret",
-            Verb::ShowConfig => "show_extension_config",
-            Verb::SetConfig => "set_extension_config",
-            Verb::Doctor => "doctor_extension",
-        }
-    }
-
-    fn description(&self) -> &str {
-        match self.verb {
-            Verb::Scaffold => {
-                "Scaffold a new, ready-to-edit extension package (manifest + a self-contained \
-                 capability server) so you can author an extension end-to-end. Generates a \
-                 correct-by-construction skeleton that installs and passes doctor out of the \
-                 box; you then fill in the `handle_*` bodies. Declare what it contributes via \
-                 `tools`, `hooks`, and/or `prompt`. After editing, install it with \
-                 `install_extension source=<dir>`, verify with `doctor_extension`, and turn it \
-                 on with `enable_extension` (effective next session)."
-            }
-            Verb::List => "List installed extensions and whether each is enabled.",
-            Verb::Install => {
-                "Install an extension from crates.io (`crates.io:yolop-extension-<name>[@ver]`, \
-                 or the bare `<name>` shorthand), a git URL (`https://…[@rev]`), or a local \
-                 path. crates.io installs are toolchain-free (no cargo/rustc). Runs third-party \
-                 code; confirm the source with the user. Does not enable it."
-            }
-            Verb::Remove => "Uninstall an extension by name and drop its enable override.",
-            Verb::Enable => {
-                "Enable an installed extension (adds `ext:<name>` to the harness). In the TUI it \
-                 is also applied to the running session immediately — its tools/prompt/hooks are \
-                 live on the next turn — and persisted for future sessions. An extension \
-                 installed during this session is the exception: the session's capability set is \
-                 composed at startup, so that one needs a yolop restart, and the result says so."
-            }
-            Verb::Disable => {
-                "Disable an extension without uninstalling it. Applied to the running session \
-                 immediately in the TUI (if it was enabled this session) and persisted for \
-                 future sessions."
-            }
-            Verb::Reload => {
-                "Reload an enabled extension's server in place so edits to its implementation \
-                 take effect this session (no yolop restart). Use after editing a running \
-                 extension's server code — e.g. while iterating on one you authored. Manifest \
-                 changes (adding a tool, changing a schema) still need a restart; reload never \
-                 changes the approved surface."
-            }
-            Verb::SetSecret => {
-                "Set a secret config field (e.g. an API token) for an installed extension. \
-                 The user is prompted to enter the value directly — you never provide it and \
-                 never see it; it is stored in the credential store, not in settings, and \
-                 injected into the extension's server as env. Call with `name` and `field` \
-                 only (never `value`). Use for `secret` fields shown by `list_extensions`."
-            }
-            Verb::ShowConfig => {
-                "Show an installed extension's configuration: every field, whether it is \
-                 required, whether a value is set, the value of each non-secret field, and \
-                 the files the values are read from. Secret values are never returned, only \
-                 whether they are set. Use this before `set_extension_config` or \
-                 `set_extension_secret` to see what an extension still needs."
-            }
-            Verb::SetConfig => {
-                "Set a non-secret config field on an installed extension (e.g. an endpoint or \
-                 a service name). Call with `name`, `field`, and `value`. Secret fields are \
-                 refused here: they are entered by the user through `set_extension_secret` so \
-                 the value never passes through a tool call."
-            }
-            Verb::Doctor => {
-                "Conformance-check an installed extension: spawn its server, run the \
-                 protocol handshake, and verify its tools/prompt against the manifest. \
-                 Returns per-check pass/warn/fail. Use to diagnose why an extension \
-                 isn't working."
-            }
-        }
-    }
-
-    fn parameters_schema(&self) -> Value {
-        match self.verb {
-            Verb::Scaffold => json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string",
-                        "description": "Extension name (ascii letters, digits, `-`, `_`)." },
-                    "description": { "type": "string",
-                        "description": "One-line summary of what the extension does." },
-                    "language": { "type": "string", "enum": ["python", "typescript", "rust"],
-                        "default": "python",
-                        "description": "Server language template. `python` and `typescript` \
-                            (a dependency-free Node.js server) are single-file and need no build \
-                            step; `rust` emits a serde_json-only crate whose binary you build \
-                            into bin/ before install (the result includes the build command)." },
-                    "tools": { "type": "array", "description": "Tool contributions.",
-                        "items": { "type": "object", "properties": {
-                            "name": { "type": "string" },
-                            "description": { "type": "string" }
-                        }, "required": ["name"] } },
-                    "hooks": { "type": "array",
-                        "description": "Lifecycle hook subscriptions. A pre_tool_use hook can \
-                            block a tool call (e.g. deny git).",
-                        "items": { "type": "object", "properties": {
-                            "event": { "type": "string",
-                                "enum": ["pre_tool_use", "post_tool_use"] },
-                            "tool_name_glob": { "type": "string", "default": "*",
-                                "description": "Glob over tool names to fire for." }
-                        }, "required": ["event"] } },
-                    "commands": { "type": "array",
-                        "description": "Slash-command names the extension contributes; each is \
-                            registered as /<name>:<command> and dispatched to the server.",
-                        "items": { "type": "string" } },
-                    "prompt": { "type": "string",
-                        "description": "Static system-prompt contribution text, if any." },
-                    "status": { "type": "boolean",
-                        "description": "Contribute a status-bar field the server updates by \
-                            pushing status/changed (e.g. a live counter)." },
-                    "skills": { "type": "boolean",
-                        "description": "Contribute a skills/ directory (a starter SKILL.md is \
-                            generated); loaded read-only for the enabled extension." },
-                    "dir": { "type": "string",
-                        "description": "Parent directory to create `<name>/` under. Defaults to \
-                            a `scaffold/` dir beside the extensions store." }
-                },
-                "required": ["name"]
-            }),
-            Verb::List => json!({ "type": "object", "properties": {} }),
-            Verb::Install => json!({
-                "type": "object",
-                "properties": {
-                    "source": { "type": "string",
-                        "description": "`crates.io:<crate>[@ver]` (or bare `<name>` → \
-                            `yolop-extension-<name>`), a git URL (optionally `@rev`), or a \
-                            local directory path." }
-                },
-                "required": ["source"]
-            }),
-            Verb::SetSecret => json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Extension name." },
-                    "field": { "type": "string",
-                        "description": "The secret config field to set (from list_extensions)." }
-                },
-                "required": ["name", "field"]
-            }),
-            Verb::SetConfig => json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Extension name." },
-                    "field": { "type": "string",
-                        "description": "The non-secret config field to set (from \
-                            show_extension_config)." },
-                    "value": { "type": "string", "description": "The value to store." }
-                },
-                "required": ["name", "field", "value"]
-            }),
-            _ => json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Extension name." }
-                },
-                "required": ["name"]
-            }),
-        }
-    }
-
+impl ManageOperation {
     async fn execute(&self, arguments: Value) -> ToolExecutionResult {
         let arguments = self.resolve_name_argument(arguments);
         match self.verb {
@@ -1866,17 +1651,16 @@ mod tests {
         let src = tmp.path().join("src");
         seed_configurable_package(&src, "demo");
         let (cap, _settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let get = |n: &str| tools.iter().find(|t| t.name() == n).unwrap();
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
 
-        get("install_extension")
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
-        get("set_extension_config")
+        get(Verb::SetConfig)
             .execute(json!({ "name": "demo", "field": "endpoint", "value": "https://example" }))
             .await;
 
-        match get("show_extension_config")
+        match get(Verb::ShowConfig)
             .execute(json!({ "name": "demo" }))
             .await
         {
@@ -1912,9 +1696,8 @@ mod tests {
         let src = tmp.path().join("src");
         seed_configurable_package(&src, "demo");
         let (cap, settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let get = |n: &str| tools.iter().find(|t| t.name() == n).unwrap();
-        let installed = get("install_extension")
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
+        let installed = get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
         assert!(
@@ -1922,7 +1705,7 @@ mod tests {
             "install failed: {installed:?}"
         );
 
-        match get("set_extension_config")
+        match get(Verb::SetConfig)
             .execute(json!({ "name": "demo", "field": "endpoint", "value": "https://example" }))
             .await
         {
@@ -1943,7 +1726,7 @@ mod tests {
 
         // A secret keeps its prompt-only path so the value never passes through
         // a tool call, and the refusal names the command that does work.
-        match get("set_extension_config")
+        match get(Verb::SetConfig)
             .execute(json!({ "name": "demo", "field": "token", "value": "hunter2" }))
             .await
         {
@@ -1955,7 +1738,7 @@ mod tests {
         }
 
         // An unknown field names the ones that exist rather than just failing.
-        match get("set_extension_config")
+        match get(Verb::SetConfig)
             .execute(json!({ "name": "demo", "field": "nope", "value": "x" }))
             .await
         {
@@ -1977,15 +1760,14 @@ mod tests {
         let src = tmp.path().join("src");
         seed_package(&src, "logfire");
         let (cap, settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
 
-        get("install_extension")
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
 
         // The full crate name resolves to the installed package.
-        match get("enable_extension")
+        match get(Verb::Enable)
             .execute(json!({ "name": "yolop-extension-logfire" }))
             .await
         {
@@ -2001,7 +1783,7 @@ mod tests {
             "the override must be keyed by the installed name, not the crate name"
         );
 
-        match get("disable_extension")
+        match get(Verb::Disable)
             .execute(json!({ "name": "yolop-extension-logfire" }))
             .await
         {
@@ -2010,7 +1792,7 @@ mod tests {
         }
 
         // And the conventional short name still works.
-        match get("enable_extension")
+        match get(Verb::Enable)
             .execute(json!({ "name": "logfire" }))
             .await
         {
@@ -2018,7 +1800,7 @@ mod tests {
             other => panic!("enable by short name must work, got {other:?}"),
         }
 
-        match get("remove_extension")
+        match get(Verb::Remove)
             .execute(json!({ "name": "yolop-extension-logfire" }))
             .await
         {
@@ -2034,11 +1816,7 @@ mod tests {
     async fn disable_rejects_a_name_that_was_never_installed() {
         let tmp = tempfile::tempdir().unwrap();
         let (cap, _settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let disable = tools
-            .iter()
-            .find(|t| t.name() == "disable_extension")
-            .unwrap();
+        let disable = ManageOperation::new(cap.context(), Verb::Disable);
 
         match disable
             .execute(json!({ "name": "totally-made-up-thing" }))
@@ -2067,11 +1845,7 @@ mod tests {
             "the fixture must be undiscoverable for this test to mean anything"
         );
 
-        let tools = cap.management_tools();
-        let disable = tools
-            .iter()
-            .find(|t| t.name() == "disable_extension")
-            .unwrap();
+        let disable = ManageOperation::new(cap.context(), Verb::Disable);
 
         match disable.execute(json!({ "name": "brokenext" })).await {
             ToolExecutionResult::Success(v) => assert_eq!(v["name"], json!("brokenext")),
@@ -2120,11 +1894,7 @@ mod tests {
         )
         .unwrap();
         let (cap, _settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let install = tools
-            .iter()
-            .find(|t| t.name() == "install_extension")
-            .unwrap();
+        let install = ManageOperation::new(cap.context(), Verb::Install);
 
         match install
             .execute(json!({ "source": src.to_str().unwrap() }))
@@ -2163,11 +1933,7 @@ mod tests {
         .unwrap();
         std::fs::write(src.join("bin").join("server"), "#!/bin/sh\n").unwrap();
         let (cap, _settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let install = tools
-            .iter()
-            .find(|t| t.name() == "install_extension")
-            .unwrap();
+        let install = ManageOperation::new(cap.context(), Verb::Install);
 
         match install
             .execute(json!({ "source": src.to_str().unwrap() }))
@@ -2240,40 +2006,16 @@ mod tests {
         assert_eq!(request.action["name"], "demo");
     }
 
-    #[test]
-    fn manage_tool_narration_names_action_and_extension() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (cap, _, _) = capability(tmp.path());
-        let mut tools = cap.management_tools();
-        let tool = tools.remove(4);
-        let call = ToolCall {
-            id: "call-1".into(),
-            name: "enable_extension".into(),
-            arguments: json!({ "name": "linear" }),
-        };
-
-        assert_eq!(
-            tool.narrate(
-                &call,
-                ToolNarrationPhase::Started,
-                None,
-                everruns_core::tool_narration::ToolNarrationContext::default(),
-            ),
-            Some("Enable extension: linear".into())
-        );
-    }
-
     #[tokio::test]
     async fn scaffold_then_install_flow() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().canonicalize().unwrap();
         let (cap, _settings, _ext_dir) = capability(&workspace);
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
 
         // Scaffold a hook extension into an explicit parent dir.
         let parent = workspace.join("authored");
-        let dir = match get("scaffold_extension")
+        let dir = match get(Verb::Scaffold)
             .execute(json!({
                 "name": "git-guard",
                 "description": "Blocks git.",
@@ -2291,16 +2033,63 @@ mod tests {
         };
 
         // The scaffolded package installs (manifest parses, tree copied).
-        match get("install_extension")
-            .execute(json!({ "source": dir }))
-            .await
-        {
+        match get(Verb::Install).execute(json!({ "source": dir })).await {
             ToolExecutionResult::Success(v) => assert_eq!(v["installed"], "git-guard"),
             other => panic!("{other:?}"),
         }
-        match get("list_extensions").execute(json!({})).await {
+        match get(Verb::List).execute(json!({})).await {
             ToolExecutionResult::Success(v) => assert_eq!(v["extensions"][0]["name"], "git-guard"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// The CLI is the only way to scaffold, so a hook extension must be
+    /// expressible there, including a tool filter.
+    #[tokio::test]
+    async fn scaffold_cli_creates_a_filtered_hook_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let (cap, _settings, _ext_dir) = capability(&workspace);
+        let matches = cap
+            .cli_command()
+            .try_get_matches_from([
+                "extensions",
+                "scaffold",
+                "git-guard",
+                "--hook",
+                "pre_tool_use:bash",
+                "--hook",
+                "post_tool_use",
+                "--dir",
+                workspace.to_str().unwrap(),
+            ])
+            .unwrap();
+        let request = cap.control_request_from_cli(&matches).unwrap();
+        let result = cap.execute_control(&request.action).await;
+        assert!(
+            matches!(result, ToolExecutionResult::Success(_)),
+            "{result:?}"
+        );
+
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(workspace.join("git-guard").join(MANIFEST_FILE)).unwrap(),
+        )
+        .unwrap();
+        let hooks = manifest["yolop"]["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(), 2, "{hooks:?}");
+        assert_eq!(hooks[0]["event"], "pre_tool_use");
+        assert_eq!(hooks[0]["tool_name_glob"], "bash");
+        assert_eq!(hooks[1]["event"], "post_tool_use");
+        assert_eq!(hooks[1]["tool_name_glob"], "*");
+
+        let matches = cap
+            .cli_command()
+            .try_get_matches_from(["extensions", "scaffold", "open", "--hook", "pre_tool_use:"])
+            .unwrap();
+        let request = cap.control_request_from_cli(&matches).unwrap();
+        match cap.execute_control(&request.action).await {
+            ToolExecutionResult::ToolError(m) => assert!(m.contains("empty tool glob"), "{m}"),
+            other => panic!("an empty glob must not become match-all: {other:?}"),
         }
     }
 
@@ -2308,11 +2097,7 @@ mod tests {
     async fn scaffold_rejects_no_contributions() {
         let tmp = tempfile::tempdir().unwrap();
         let (cap, _s, _e) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let scaffold = tools
-            .iter()
-            .find(|t| t.name() == "scaffold_extension")
-            .unwrap();
+        let scaffold = ManageOperation::new(cap.context(), Verb::Scaffold);
         match scaffold.execute(json!({ "name": "empty" })).await {
             ToolExecutionResult::ToolError(m) => assert!(m.contains("contribute"), "{m}"),
             other => panic!("{other:?}"),
@@ -2324,11 +2109,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let (cap, _s, _e) = capability(workspace.path());
-        let tools = cap.management_tools();
-        let scaffold = tools
-            .iter()
-            .find(|t| t.name() == "scaffold_extension")
-            .unwrap();
+        let scaffold = ManageOperation::new(cap.context(), Verb::Scaffold);
 
         match scaffold
             .execute(json!({
@@ -2355,17 +2136,16 @@ mod tests {
         let src = tmp.path().join("src");
         seed_package(&src, "echo");
         let (cap, settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
 
         // install
-        let r = get("install_extension")
+        let r = get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
         assert!(matches!(r, ToolExecutionResult::Success(_)));
 
         // list shows it, disabled
-        match get("list_extensions").execute(json!({})).await {
+        match get(Verb::List).execute(json!({})).await {
             ToolExecutionResult::Success(v) => {
                 assert_eq!(v["extensions"][0]["name"], "echo");
                 assert_eq!(v["extensions"][0]["enabled"], false);
@@ -2374,9 +2154,7 @@ mod tests {
         }
 
         // enable writes the override
-        get("enable_extension")
-            .execute(json!({"name": "echo"}))
-            .await;
+        get(Verb::Enable).execute(json!({"name": "echo"})).await;
         assert!(
             settings
                 .snapshot()
@@ -2385,15 +2163,13 @@ mod tests {
                 .any(|(_, e)| !e.is_remove())
         );
         // list now enabled
-        match get("list_extensions").execute(json!({})).await {
+        match get(Verb::List).execute(json!({})).await {
             ToolExecutionResult::Success(v) => assert_eq!(v["extensions"][0]["enabled"], true),
             other => panic!("{other:?}"),
         }
 
         // disable drops it
-        get("disable_extension")
-            .execute(json!({"name": "echo"}))
-            .await;
+        get(Verb::Disable).execute(json!({"name": "echo"})).await;
         assert!(
             settings
                 .snapshot()
@@ -2402,19 +2178,13 @@ mod tests {
         );
 
         // enable on a missing extension errors
-        match get("enable_extension")
-            .execute(json!({"name": "ghost"}))
-            .await
-        {
+        match get(Verb::Enable).execute(json!({"name": "ghost"})).await {
             ToolExecutionResult::ToolError(m) => assert!(m.contains("no extension")),
             other => panic!("{other:?}"),
         }
 
         // remove
-        match get("remove_extension")
-            .execute(json!({"name": "echo"}))
-            .await
-        {
+        match get(Verb::Remove).execute(json!({"name": "echo"})).await {
             ToolExecutionResult::Success(v) => assert_eq!(v["removed"], "echo"),
             other => panic!("{other:?}"),
         }
@@ -2442,15 +2212,14 @@ mod tests {
         let src = tmp.path().join("src");
         seed_secret_package(&src, "logfire");
         let (cap, _settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
-        get("install_extension")
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
 
         // A value from the agent is refused outright — secrets never enter the
         // transcript.
-        match get("set_extension_secret")
+        match get(Verb::SetSecret)
             .execute(json!({ "name": "logfire", "field": "token", "value": "pylf_leak" }))
             .await
         {
@@ -2460,7 +2229,7 @@ mod tests {
 
         // Without a prompt surface (no ask_sink in this unit test), interactive
         // entry is refused with guidance — never silently no-ops.
-        match get("set_extension_secret")
+        match get(Verb::SetSecret)
             .execute(json!({ "name": "logfire", "field": "token" }))
             .await
         {
@@ -2471,7 +2240,7 @@ mod tests {
         }
 
         // A non-secret / unknown field is rejected.
-        match get("set_extension_secret")
+        match get(Verb::SetSecret)
             .execute(json!({ "name": "logfire", "field": "nope" }))
             .await
         {
@@ -2504,14 +2273,13 @@ mod tests {
             secrets: Some(secrets.clone()),
             ask_sink: None,
         };
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
-        get("install_extension")
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
 
         // Unset secret: status shows `set:false`, and no value anywhere.
-        let before = match get("list_extensions").execute(json!({})).await {
+        let before = match get(Verb::List).execute(json!({})).await {
             ToolExecutionResult::Success(v) => v,
             other => panic!("{other:?}"),
         };
@@ -2528,7 +2296,7 @@ mod tests {
                 crate::extensions::secrets::Secret::new("pylf_v1_topsecret"),
             )
             .unwrap();
-        let after = match get("list_extensions").execute(json!({})).await {
+        let after = match get(Verb::List).execute(json!({})).await {
             ToolExecutionResult::Success(v) => v,
             other => panic!("{other:?}"),
         };
@@ -2597,15 +2365,12 @@ mod tests {
             secrets: Some(secrets.clone()),
             ask_sink: Some(ask),
         };
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
-        get("install_extension")
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
 
-        get("enable_extension")
-            .execute(json!({ "name": "obs" }))
-            .await;
+        get(Verb::Enable).execute(json!({ "name": "obs" })).await;
 
         // Secret went to the credential store (redacted); text/select to config.
         assert!(secrets.is_set("obs", "token"));
@@ -2629,17 +2394,13 @@ mod tests {
         let src = tmp.path().join("src");
         seed_package(&src, "echo");
         let (cap, _settings, _ext_dir) = capability(tmp.path());
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
-        get("install_extension")
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
 
         // Unknown extension is rejected outright.
-        match get("reload_extension")
-            .execute(json!({"name": "ghost"}))
-            .await
-        {
+        match get(Verb::Reload).execute(json!({"name": "ghost"})).await {
             ToolExecutionResult::ToolError(m) => assert!(m.contains("no extension"), "{m}"),
             other => panic!("{other:?}"),
         }
@@ -2647,10 +2408,7 @@ mod tests {
         // Installed but with no running server this session (the management
         // capability's registry is empty in this unit test): reload explains
         // it isn't live rather than silently succeeding.
-        match get("reload_extension")
-            .execute(json!({"name": "echo"}))
-            .await
-        {
+        match get(Verb::Reload).execute(json!({"name": "echo"})).await {
             ToolExecutionResult::ToolError(m) => assert!(m.contains("not enabled"), "{m}"),
             other => panic!("{other:?}"),
         }
@@ -2680,9 +2438,8 @@ mod tests {
             secrets: None,
             ask_sink: None,
         };
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
-        get("install_extension")
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
 
@@ -2700,9 +2457,7 @@ mod tests {
                 .unwrap();
         });
 
-        let result = get("enable_extension")
-            .execute(json!({ "name": "echo" }))
-            .await;
+        let result = get(Verb::Enable).execute(json!({ "name": "echo" })).await;
         ui.await.unwrap();
 
         let ToolExecutionResult::Success(value) = result else {
@@ -2741,9 +2496,8 @@ mod tests {
             secrets: None,
             ask_sink: None,
         };
-        let tools = cap.management_tools();
-        let get = |name: &str| tools.iter().find(|t| t.name() == name).unwrap();
-        get("install_extension")
+        let get = |verb: Verb| ManageOperation::new(cap.context(), verb);
+        get(Verb::Install)
             .execute(json!({ "source": src.to_str().unwrap() }))
             .await;
 
@@ -2764,19 +2518,13 @@ mod tests {
         });
 
         // enable persists AND waits for confirmed live activation from the UI.
-        match get("enable_extension")
-            .execute(json!({"name": "echo"}))
-            .await
-        {
+        match get(Verb::Enable).execute(json!({"name": "echo"})).await {
             ToolExecutionResult::Success(v) => assert_eq!(v["live"], true),
             other => panic!("{other:?}"),
         }
 
         // disable signals deactivation.
-        match get("disable_extension")
-            .execute(json!({"name": "echo"}))
-            .await
-        {
+        match get(Verb::Disable).execute(json!({"name": "echo"})).await {
             ToolExecutionResult::Success(v) => assert_eq!(v["live"], true),
             other => panic!("{other:?}"),
         }

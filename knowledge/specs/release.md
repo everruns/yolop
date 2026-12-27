@@ -291,7 +291,7 @@ gh release view yolop-extension-logfire-vX.Y.Z --repo everruns/yolop
 # GitHub Release
 gh release view vX.Y.Z --repo everruns/yolop       # tarballs + checksums present
 
-# Homebrew tap — the formula has no explicit `version`; Homebrew scans it
+# Homebrew tap: the formula has no explicit `version`; Homebrew scans it
 # from the release tag in the download URL, so verify that instead.
 curl -sSfL https://raw.githubusercontent.com/everruns/homebrew-tap/main/Formula/yolop.rb \
   | grep -oE 'download/v[0-9][^/]*' | sed 's|download/||'   # shows vX.Y.Z

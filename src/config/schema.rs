@@ -17,7 +17,7 @@
 use crate::runtime::SUPPORTED_PROVIDERS;
 
 /// The kind of value a configuration key accepts. Drives validation in
-/// `set_config` and how `get_config` renders the current value.
+/// `yolop config set` and how `yolop config get` renders the current value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueKind {
     /// A free-form string: provider name, model spec, URL, …
@@ -26,7 +26,7 @@ pub enum ValueKind {
     Bool,
     /// A positive integer.
     Integer,
-    /// A secret string (an API token). `get_config` never echoes the value,
+    /// A secret string (an API token). `yolop config get` never echoes the value,
     /// only whether one is stored.
     Secret,
     /// An ordered list (harness capability overrides).
@@ -330,7 +330,7 @@ pub fn schema() -> &'static [ConfigField] {
             kind: ValueKind::List,
             default: Some("{}"),
             examples: &[
-                "get_config key=mcp",
+                "yolop config get mcp",
                 "[mcp.servers.linear] type = 'http' url = 'https://mcp.linear.app/sse'",
             ],
             provider_scoped: false,
@@ -339,7 +339,7 @@ pub fn schema() -> &'static [ConfigField] {
     FIELDS
 }
 
-/// A parsed, routable configuration target. `set_config`/`get_config` match on
+/// A parsed, routable configuration target. `yolop config set`/`get` match on
 /// this rather than re-parsing key strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyTarget {

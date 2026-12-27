@@ -80,6 +80,8 @@ field, `set <key> <value>` applies scalar and provider-scoped values, and
 `set capabilities --json '<object>'`; this keeps object input distinct from
 scalar values and appends through the same schema and settings service used by
 the other forms. `clear capabilities` removes all stored overrides.
+Detached execution validates refs against the same capability catalog a session
+exposes, assembled without starting an engine.
 
 The same command also owns `model show|set|clear` and the `models` list editor.
 It replaces the former `get_config` and `set_config` agent tools, which are no
@@ -210,11 +212,11 @@ are edited in the profile file.
 only returns their merged effective `Settings` snapshot. It never serializes
 that merged snapshot into a profile, so inherited credentials cannot leak into
 the profile file. Profileable writes from `/setup`, ACP mode selection, and
-`set_config` target the active profile; global-only writes always target
+`yolop config set` target the active profile; global-only writes always target
 `settings.toml`. Clearing a profile override removes it and reveals the global
 value.
 
-The active profile is printed at startup, returned by `get_config`, and
+The active profile is printed at startup, returned by `yolop config get`, and
 included in the terminal-independent safety status. Missing or malformed
 profiles fail before session construction.
 

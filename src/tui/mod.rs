@@ -3603,7 +3603,7 @@ impl App {
     }
 
     async fn set_extension_active(&mut self, capability_id: &str, name: &str, activate: bool) {
-        // enable_extension/disable_extension already persisted the setting;
+        // `yolop extensions enable`/`disable` already persisted the setting;
         // here we apply it to the running session so it takes effect on the
         // next turn (EVE-795) rather than only next start.
         // An extension installed during this session is absent from the

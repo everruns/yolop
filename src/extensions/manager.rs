@@ -411,7 +411,7 @@ impl ExtensionProcess {
 
 /// Shared handle to the live server processes, keyed by extension name. Each
 /// `ExtensionCapability` registers its process here on spawn; the management
-/// capability (`reload_extension`) looks one up to restart it mid-session
+/// capability (`yolop extensions reload`) looks one up to restart it mid-session
 /// without a yolop restart. Weak references so the registry never keeps a
 /// process alive past its owning capability's own cache.
 #[derive(Clone, Default)]

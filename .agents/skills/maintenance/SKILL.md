@@ -30,16 +30,15 @@ performance of recently changed code, AGENTS, skills, and command hygiene.
 
 ## Working a pass
 
-A red CI on `main` outranks every other scope. Fix it first, or open an issue
-and report the pass **blocked**. Otherwise go highest-signal first: recent
+A red CI on `main` outranks every other scope. Fix it first, or
+report the pass **blocked** with the reason. Otherwise go highest-signal first: recent
 diffs, failing checks, stale knowledge, outdated `everruns-*` or `tuika`
 versions.
 
-Prefer fixing over reporting, and keep findings in the pass. Fix what is
-small and local; for anything larger, write a crisp finding and defer it to a
-GitHub issue naming the problem and its user-visible impact, then put the
-issue number in the report. A large diff, a long build, a missing audit, or
-an unfamiliar failure is work to finish, not a reason to defer. Never weaken
+Fix what you find, including fixes that need a wider refactor. Do not file
+GitHub issues for findings. A large diff, a long build, a missing audit, or an
+unfamiliar failure is work to finish. A finding blocked from outside, or one
+that needs an owner decision, goes in the report with its user-visible impact. Never weaken
 a test, a security limit, or a supply chain criterion to ship an upgrade. If
 the newest upstream version cannot preserve a required contract, establish
 the incompatibility, retain the newest safe version with a tested and

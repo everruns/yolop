@@ -16,17 +16,6 @@ pub(crate) struct PreparedLogin {
     oauth: everruns_core::mcp::oauth::PreparedLogin,
 }
 
-#[allow(dead_code)]
-pub(crate) async fn login(
-    mcp_url: &str,
-    configured_client_id: Option<&str>,
-    scope: Option<&str>,
-) -> Result<McpOAuthTokenSet> {
-    let prepared = prepare_login(mcp_url, configured_client_id, scope).await?;
-    crate::auth::oauth_flow::open_browser(prepared.authorize_url.as_str())?;
-    complete_login(prepared).await
-}
-
 pub(crate) async fn prepare_login(
     mcp_url: &str,
     configured_client_id: Option<&str>,

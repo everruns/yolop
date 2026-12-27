@@ -1,5 +1,22 @@
 # Knowledge Log
 
+## 2026-12-27, Maintenance pass
+
+- [Configuration](specs/configuration.md), [extensions](specs/extensions.md),
+  [connectors](specs/connectors.md), [LSP](specs/lsp.md) and others name the
+  `yolop config` and `yolop extensions` commands instead of the retired agent
+  tools. The code behind those commands no longer implements the tool
+  interface, and `yolop extensions scaffold --hook` restores hook scaffolding,
+  which was reachable only through the old tool.
+- [Session coordination](specs/session-coordination.md) and
+  [background](specs/background.md) use the current upstream names (`threads`,
+  `coordinator`, `ask_parent`, `spawn_agents`).
+- [Configuration](specs/configuration.md): `yolop config` validates capability
+  refs against the full catalog outside a session too.
+- [Maintenance](specs/maintenance.md): a pass fixes its findings instead of
+  filing issues (owner decision).
+- Rust 1.101.0 is synchronized across CI, local builds and the evals.
+
 ## 2026-12-18, Everruns main as a git source
 
 - [Maintenance](specs/maintenance.md): between everruns releases the

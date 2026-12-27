@@ -623,7 +623,7 @@ dollar cap. Do not rebuild the study or change its verifier during a run.
 
 The verifier executes generated Rust, JavaScript and Python from these synthetic
 fixtures without provider credentials. It is not an OS sandbox for arbitrary
-untrusted benchmark submissions. Rust 1.100, Node and Python 3 must be available.
+untrusted benchmark submissions. Rust 1.101, Node and Python 3 must be available.
 
 Replay retained evidence without paid calls:
 

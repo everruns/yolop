@@ -6,7 +6,7 @@ description: Defines coordinator threads hosted as separate Yolop processes, and
 
 # Session coordination
 
-Status: implemented on the everruns `coordination` capability. Yolop hosts each
+Status: implemented on the everruns `threads` and `coordinator` capabilities. Yolop hosts each
 thread as its own headless process and carries messages between sessions
 through a durable local inbox.
 
@@ -154,7 +154,7 @@ coordinator too.
 The TUI activity rail turns a coordinator's assignment tasks into a `THREADS`
 section, one row per thread (its latest assignment) in the board's words, with
 checklist progress. Assignment rows never descend into the thread's session,
-which lives in another process. A thread's `ask_decision` puts its assignment
+which lives in another process. A thread's `ask_parent` puts its assignment
 in needs-input; the coordinator then asks the person with `ask_user`, which
 the TUI shows as a question and ACP as a form elicitation where the editor
 supports it (see [ACP](acp.md)).

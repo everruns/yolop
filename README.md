@@ -62,7 +62,7 @@ cargo build --release
 ./target/release/yolop --help
 ```
 
-Prefer a prebuilt binary, including accelerated local inference builds (`metal` on macOS, `cuda` on Linux)? Grab one from [releases](https://github.com/everruns/yolop/releases).
+Prefer a prebuilt binary? Grab one from [releases](https://github.com/everruns/yolop/releases).
 
 Linux prebuilt binaries require glibc 2.39 or newer. Build from source on older
 systems to link against their installed libc.
@@ -73,8 +73,8 @@ that version are unaffected.
 
 ```bash
 yolop
-# /setup    connect a provider (guided)
-/model      # pick a model any time
+# > /setup    connect a provider (guided)
+# > /model    pick a model any time
 ```
 
 Then give it a real task:
@@ -355,8 +355,6 @@ Successful memory writes and selected recalls include reports tied to the note's
 content, version and observed origin. Automatic disclosure checks only titles
 already shown. Inspection never deletes notes, contacts external scanners or
 replaces soft approval. It is heuristic, not guaranteed injection protection.
-This requires the shared inspector in the pinned Everruns source revision;
-published Everruns 0.49.0 does not contain it.
 
 ## Reference
 
@@ -393,7 +391,7 @@ Environment: `EVERRUNS_CLI_MODEL` overrides the model; provider keys are `OPENAI
 | `/shell` | Run a shell command, with tab completion |
 | `/background` | Manage background tasks |
 | `/tools`, `/mcp` | List tools, manage MCP connections |
-| `/status`, `/cwd` | Show session state, show or change directory |
+| `/status`, `/cwd` | Show session state, show the workspace root |
 | `/rewind`, `/undo` | Restore a checkpoint, revert the last file change |
 | `/checkpoint`, `/coordinator` | Milestones and multi agent handoffs |
 | `/extensions` | List and enable extensions |
@@ -413,7 +411,7 @@ yolop --session fix-422
 # > /rewind
 
 # Share a run for a bug report
-yolop --trajectory-out /tmp/run.jsonl -p "reproduce the flake"
+yolop --trajectory-out /tmp/run.json -p "reproduce the flake"
 ```
 
 ## How can I support this project?

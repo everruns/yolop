@@ -157,7 +157,7 @@ fn command_descriptors() -> Vec<CommandDescriptor> {
         cmd("attention", "review work that needs your attention", &[]),
         cmd(
             "permissions",
-            "inspect access boundaries and revoke session grants",
+            "inspect the approval level and access boundaries",
             &[],
         ),
         cmd(
