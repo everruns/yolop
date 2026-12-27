@@ -254,16 +254,11 @@ impl Capability for ExtensionCapability {
         }
     }
 
-    fn mcp_servers(&self) -> everruns_core::CapabilityMcpServers {
+    fn mcp_servers(&self, _config: &serde_json::Value) -> everruns_core::CapabilityMcpServers {
         self.contributed_mcp_servers()
     }
 
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
-        self.system_prompt_contribution_with_config(_ctx, &Value::Null)
-            .await
-    }
-
-    async fn system_prompt_contribution_with_config(
+    async fn system_prompt_contribution(
         &self,
         _ctx: &SystemPromptContext,
         config: &Value,
@@ -291,10 +286,10 @@ impl Capability for ExtensionCapability {
         text.map(|text| format!("<capability id=\"{}\">\n{}\n</capability>", self.id, text))
     }
 
-    fn pre_tool_use_hooks_with_config(
+    fn before_tool_hooks(
         &self,
         config: &Value,
-    ) -> Vec<Arc<dyn everruns_core::tool_hooks::PreToolUseHook>> {
+    ) -> Vec<Arc<dyn everruns_core::tool_hooks::BeforeToolHook>> {
         use super::hooks::ExtensionPreHook;
         use super::package::HookEvent;
         let manifest = &self.package.manifest;
@@ -311,15 +306,15 @@ impl Capability for ExtensionCapability {
                     ext_name: manifest.name.clone(),
                     process: process.clone(),
                     sub: sub.clone(),
-                }) as Arc<dyn everruns_core::tool_hooks::PreToolUseHook>
+                }) as Arc<dyn everruns_core::tool_hooks::BeforeToolHook>
             })
             .collect()
     }
 
-    fn post_tool_exec_hooks_with_config(
+    fn after_tool_hooks(
         &self,
         config: &Value,
-    ) -> Vec<Arc<dyn everruns_core::tool_hooks::PostToolExecHook>> {
+    ) -> Vec<Arc<dyn everruns_core::tool_hooks::AfterToolHook>> {
         use super::hooks::ExtensionPostHook;
         use super::package::HookEvent;
         let manifest = &self.package.manifest;
@@ -336,7 +331,7 @@ impl Capability for ExtensionCapability {
                     ext_name: manifest.name.clone(),
                     process: process.clone(),
                     sub: sub.clone(),
-                }) as Arc<dyn everruns_core::tool_hooks::PostToolExecHook>
+                }) as Arc<dyn everruns_core::tool_hooks::AfterToolHook>
             })
             .collect()
     }

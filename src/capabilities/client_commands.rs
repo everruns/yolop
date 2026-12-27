@@ -329,7 +329,7 @@ mod tests {
 
         let ctx = SystemPromptContext::without_file_store(SessionId::new());
         let contribution = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("contribution");
         assert_eq!(

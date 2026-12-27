@@ -94,7 +94,7 @@ impl Session {
         let mut context = SystemPromptContext::without_file_store(self.session_id());
         context.file_store = Some(self.handles.host.files.clone());
         Ok(everruns_core::builtins::AgentInstructionsCapability
-            .conversation_context_contribution_with_config(&context, capability.config_value())
+            .conversation_context_contribution(&context, capability.config_value())
             .await
             .unwrap_or_default())
     }

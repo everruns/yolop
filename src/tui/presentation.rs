@@ -921,7 +921,7 @@ mod tests {
 
     #[test]
     fn session_task_narration_is_visible_in_live_activity_and_transcript() {
-        use crate::capabilities::narration::{narrate_spawn_background, narrate_wait_task};
+        use crate::capabilities::narration::narrate_spawn_background;
         use crate::tui::transcript::status_for_event;
         use everruns_contracts::ToolCall;
         use everruns_core::ToolStartedData;
@@ -932,7 +932,7 @@ mod tests {
             name: "wait_task".to_string(),
             arguments: json!({ "task_id": "task_ci_watch" }),
         };
-        let wait_narration = narrate_wait_task(&wait_call, ToolNarrationPhase::Started);
+        let wait_narration = "Wait for task: task_ci_watch".to_string();
         let started = RuntimeEvent::new(
             SessionId::new(),
             EventContext::empty(),

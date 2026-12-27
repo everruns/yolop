@@ -13,7 +13,7 @@ use everruns_core::command::{
     CommandArg, CommandDescriptor, CommandExecutionContext, CommandResult, CommandSource,
     ExecuteCommandRequest,
 };
-use everruns_core::tool_hooks::{PreToolUseDecision, PreToolUseHook};
+use everruns_core::tool_hooks::{BeforeToolDecision, BeforeToolHook};
 use everruns_core::tools::ToolExecutionResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -233,14 +233,18 @@ impl Capability for WorktreeCommandCapability {
         })
     }
 
-    fn pre_tool_use_hooks(&self) -> Vec<Arc<dyn PreToolUseHook>> {
+    fn before_tool_hooks(&self, _config: &serde_json::Value) -> Vec<Arc<dyn BeforeToolHook>> {
         match self.manager.clone() {
             Some(manager) => vec![Arc::new(WorktreeGateHook { manager })],
             None => Vec::new(),
         }
     }
 
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         let manager = self.manager.as_deref()?;
         if !manager.needs_explicit_init() {
             return None;
@@ -406,24 +410,24 @@ impl WorktreeGateHook {
 }
 
 #[async_trait::async_trait]
-impl PreToolUseHook for WorktreeGateHook {
+impl BeforeToolHook for WorktreeGateHook {
     async fn before_exec(
         &self,
         tool_call: ToolCall,
         _tool_def: &ToolDefinition,
         _context: &ToolContext,
-    ) -> PreToolUseDecision {
+    ) -> BeforeToolDecision {
         if !self.manager.needs_explicit_init() {
-            return PreToolUseDecision::Continue(tool_call);
+            return BeforeToolDecision::Continue(tool_call);
         }
         if !WORKTREE_GATED_TOOLS.contains(&tool_call.name.as_str()) {
-            return PreToolUseDecision::Continue(tool_call);
+            return BeforeToolDecision::Continue(tool_call);
         }
         if tool_call.name == "bash" && Self::is_worktree_command(&tool_call) {
-            return PreToolUseDecision::Continue(tool_call);
+            return BeforeToolDecision::Continue(tool_call);
         }
         let (reason, user_message) = Self::block_message(&self.manager);
-        PreToolUseDecision::Block {
+        BeforeToolDecision::Block {
             reason,
             tool_call,
             user_message: Some(user_message),
@@ -489,7 +493,7 @@ mod gate_tests {
                 &context,
             )
             .await;
-        assert!(matches!(decision, PreToolUseDecision::Block { .. }));
+        assert!(matches!(decision, BeforeToolDecision::Block { .. }));
 
         manager.dismiss();
         assert!(!manager.needs_explicit_init());
@@ -500,7 +504,7 @@ mod gate_tests {
                 &context,
             )
             .await;
-        assert!(matches!(decision, PreToolUseDecision::Continue(..)));
+        assert!(matches!(decision, BeforeToolDecision::Continue(..)));
     }
 
     #[tokio::test]
@@ -516,7 +520,7 @@ mod gate_tests {
                 &context,
             )
             .await;
-        assert!(matches!(decision, PreToolUseDecision::Continue(..)));
+        assert!(matches!(decision, BeforeToolDecision::Continue(..)));
 
         let decision = hook
             .before_exec(
@@ -528,7 +532,7 @@ mod gate_tests {
                 &context,
             )
             .await;
-        assert!(matches!(decision, PreToolUseDecision::Continue(..)));
+        assert!(matches!(decision, BeforeToolDecision::Continue(..)));
 
         let decision = hook
             .before_exec(
@@ -537,7 +541,7 @@ mod gate_tests {
                 &context,
             )
             .await;
-        assert!(matches!(decision, PreToolUseDecision::Block { .. }));
+        assert!(matches!(decision, BeforeToolDecision::Block { .. }));
     }
 
     #[tokio::test]
@@ -560,7 +564,7 @@ mod gate_tests {
                 )
                 .await;
             assert!(
-                matches!(decision, PreToolUseDecision::Continue(..)),
+                matches!(decision, BeforeToolDecision::Continue(..)),
                 "bare command was blocked: {command:?}"
             );
         }
@@ -591,7 +595,7 @@ mod gate_tests {
                 )
                 .await;
             assert!(
-                matches!(decision, PreToolUseDecision::Block { .. }),
+                matches!(decision, BeforeToolDecision::Block { .. }),
                 "chained command passed the gate: {command}"
             );
         }
@@ -601,10 +605,13 @@ mod gate_tests {
     fn capability_registers_gate_hook_when_attached() {
         let manager = test_manager();
         let attached = WorktreeCommandCapability::new(manager);
-        assert_eq!(attached.pre_tool_use_hooks().len(), 1);
+        assert_eq!(
+            attached.before_tool_hooks(&serde_json::Value::Null).len(),
+            1
+        );
         assert!(
             WorktreeCommandCapability::detached()
-                .pre_tool_use_hooks()
+                .before_tool_hooks(&serde_json::Value::Null)
                 .is_empty()
         );
     }

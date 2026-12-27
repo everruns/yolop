@@ -93,7 +93,11 @@ impl Capability for McpCapability {
     // skills capability names discoverable skills. The control route stays the
     // full discovery surface; this block keeps agents from guessing at
     // `.mcp.json` paths or environment keys.
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         let servers = self.store.effective().ok().map(|config| config.servers)?;
         // The CLI advertises MCP management before installation. Only pay for
         // server guidance once there is configuration for the model to use.
@@ -116,7 +120,7 @@ impl Capability for McpCapability {
         Vec::new()
     }
 
-    fn mcp_servers(&self) -> everruns_core::CapabilityMcpServers {
+    fn mcp_servers(&self, _config: &serde_json::Value) -> everruns_core::CapabilityMcpServers {
         self.session
             .as_ref()
             .map(|session| {
@@ -268,9 +272,12 @@ mod tests {
             session: None,
         };
         let prompt = capability
-            .system_prompt_contribution(&SystemPromptContext::without_file_store(
-                everruns_contracts::typed_id::SessionId::new(),
-            ))
+            .system_prompt_contribution(
+                &SystemPromptContext::without_file_store(
+                    everruns_contracts::typed_id::SessionId::new(),
+                ),
+                &serde_json::Value::Null,
+            )
             .await
             .expect("mcp prompt");
         assert!(prompt.contains("linear"), "{prompt}");
@@ -290,9 +297,12 @@ mod tests {
             session: None,
         };
         let prompt = capability
-            .system_prompt_contribution(&SystemPromptContext::without_file_store(
-                everruns_contracts::typed_id::SessionId::new(),
-            ))
+            .system_prompt_contribution(
+                &SystemPromptContext::without_file_store(
+                    everruns_contracts::typed_id::SessionId::new(),
+                ),
+                &serde_json::Value::Null,
+            )
             .await
             .expect("mcp prompt");
         assert!(prompt.contains("server-00"), "{prompt}");

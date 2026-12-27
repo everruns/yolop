@@ -157,7 +157,11 @@ impl Capability for ConnectorsCapability {
         Some("Integrations")
     }
 
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         // Only Daytona currently has runtime behavior worth routing; without it
         // connected this whole capability costs zero prompt tokens.
         if !self.store.is_connected("daytona") {

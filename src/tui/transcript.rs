@@ -701,46 +701,30 @@ fn tool_started_label(data: &ToolStartedData) -> String {
 /// what happened is that the model sent arguments the tool's schema does not
 /// accept and will retry. Only the wording changes; the block itself is
 /// unaffected.
-fn readable_tool_block(error: &str) -> Option<String> {
+fn readable_tool_block(error: &str, tool_name: &str) -> Option<String> {
     let reason = error.strip_prefix("blocked by pre_tool_use hook: ")?;
     let diagnostic: Value = serde_json::from_str(reason.trim()).ok()?;
     if diagnostic.get("error").and_then(Value::as_str)? != "invalid_tool_arguments" {
         return None;
     }
-    let tool = diagnostic
-        .get("tool")
-        .and_then(Value::as_str)
+    let tool = Some(tool_name)
+        .filter(|name| !name.is_empty())
         .unwrap_or("the tool");
     let message = diagnostic
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("the arguments do not match the tool schema");
     let mut summary = format!("invalid arguments for `{tool}`");
-    if let Some(path) = diagnostic.get("path").and_then(Value::as_str)
-        && !path.is_empty()
-        && path != "/"
+    // Core's validator reports a path into the schema, never the arguments
+    // (TM-TOOL-070): `/properties/command/type` names the `/command` argument.
+    if let Some(path) = diagnostic
+        .get("schema_path")
+        .and_then(Value::as_str)
+        .and_then(argument_path_from_schema_path)
     {
         summary.push_str(&format!(" at `{path}`"));
     }
     summary.push_str(&format!(": {message}"));
-    let expected_text = diagnostic
-        .get("expected")
-        .map(|value| serde_json::to_string(value).unwrap_or_default())
-        .unwrap_or_default();
-    let received = diagnostic.get("received").and_then(Value::as_str);
-    if !expected_text.is_empty() {
-        let expected_text = truncate_chars(&expected_text, 300);
-        match received {
-            Some(got) => {
-                summary.push_str(&format!(" (expected {expected_text}, got {got})"));
-            }
-            None => {
-                summary.push_str(&format!(" (expected {expected_text})"));
-            }
-        }
-    } else if let Some(got) = received {
-        summary.push_str(&format!(" (got {got})"));
-    }
     summary.push_str(", rejected before running, retrying");
     if let Some(correction) = diagnostic.get("correction").and_then(Value::as_str) {
         summary.push(' ');
@@ -749,12 +733,24 @@ fn readable_tool_block(error: &str) -> Option<String> {
     Some(summary)
 }
 
+/// The argument a JSON Schema path points into: each segment after a
+/// `properties` keyword is a property name. `None` for the root.
+fn argument_path_from_schema_path(schema_path: &str) -> Option<String> {
+    let segments: Vec<&str> = schema_path.split('/').collect();
+    let names: Vec<&str> = segments
+        .windows(2)
+        .filter(|pair| pair[0] == "properties")
+        .map(|pair| pair[1])
+        .collect();
+    (!names.is_empty()).then(|| format!("/{}", names.join("/")))
+}
+
 /// One-line summary of a tool result, used in the transcript and `--print` output.
 pub fn summarize_tool_result(data: &ToolCompletedData) -> String {
     if !data.success
         && let Some(err) = &data.error
     {
-        if let Some(readable) = readable_tool_block(err) {
+        if let Some(readable) = readable_tool_block(err, &data.tool_name) {
             return readable;
         }
         return format!("error: {}", first_line(err, 120));
@@ -1001,7 +997,7 @@ mod tests {
     }
 
     /// "blocked by pre_tool_use hook" is engine wording for every pre-tool
-    /// block; for yolop's own argument validation it reads as a user hook
+    /// block; for core's argument validation it reads as a user hook
     /// misfiring, which sent a user hunting through `list_hooks`.
     #[test]
     fn argument_validation_block_reads_as_an_argument_problem() {
@@ -1009,8 +1005,9 @@ mod tests {
             success: false,
             error: Some(
                 "blocked by pre_tool_use hook: {\"error\":\"invalid_tool_arguments\",\
-                 \"tool\":\"bash\",\"path\":\"/\",\"message\":\"the object contains an \
-                 unsupported argument\",\"retryable\":true}"
+                 \"message\":\"An argument is unsupported.\",\
+                 \"schema_path\":\"/additionalProperties\",\"retryable\":true,\
+                 \"correction\":\"Correct the arguments using the full tool schema and call the tool again.\"}"
                     .into(),
             ),
             tool_call_id: "call-1".into(),
@@ -1037,24 +1034,23 @@ mod tests {
             summary.contains("invalid arguments for `bash`"),
             "{summary}"
         );
-        assert!(summary.contains("unsupported argument"), "{summary}");
+        assert!(summary.contains("unsupported"), "{summary}");
+        assert!(!summary.contains(" at `"), "{summary}");
         assert!(!summary.contains("pre_tool_use"), "{summary}");
     }
 
-    /// A wrong-type rejection must name the argument path and the expected
-    /// shape, otherwise the model and the user cannot tell what to fix (the
-    /// `spawn_background` retry loop in the screenshot showed only the generic
-    /// message).
+    /// A wrong-type rejection must name the argument, otherwise the model and
+    /// the user cannot tell what to fix. Core reports only a schema path, so
+    /// the transcript maps it back to the argument.
     #[test]
-    fn argument_validation_type_error_surfaces_path_and_shapes() {
+    fn argument_validation_type_error_surfaces_argument_path() {
         let data = ToolCompletedData {
             success: false,
             error: Some(
                 "blocked by pre_tool_use hook: {\"error\":\"invalid_tool_arguments\",\
-                 \"tool\":\"spawn_background\",\"path\":\"/command\",\"message\":\"an argument \
-                 has the wrong JSON type\",\"expected\":{\"type\":\"string\"},\
-                 \"received\":\"object\",\"correction\":\"Correct the arguments to the \
-                 expected shape and call this tool once more.\",\"retryable\":true}"
+                 \"message\":\"An argument has the wrong JSON type.\",\
+                 \"schema_path\":\"/properties/command/type\",\"retryable\":true,\
+                 \"correction\":\"Correct the arguments using the full tool schema and call the tool again.\"}"
                     .into(),
             ),
             tool_call_id: "call-1".into(),
@@ -1082,8 +1078,7 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("at `/command`"), "{summary}");
-        assert!(summary.contains("expected"), "{summary}");
-        assert!(summary.contains("got object"), "{summary}");
+        assert!(summary.contains("wrong JSON type"), "{summary}");
         assert!(summary.contains("Correct the arguments"), "{summary}");
     }
 

@@ -1298,7 +1298,7 @@ mod tests {
         let context = ToolContext::with_file_store(Default::default(), file_store.clone());
         let tool_def = tool.to_definition();
 
-        for hook in ToolOutputPersistenceCapability.post_tool_exec_hooks() {
+        for hook in ToolOutputPersistenceCapability.after_tool_hooks(&serde_json::Value::Null) {
             hook.after_exec(&call, &tool_def, &mut result, &context)
                 .await;
         }
@@ -1344,7 +1344,7 @@ mod tests {
         let context = ToolContext::with_file_store(Default::default(), file_store);
         let tool_def = tool.to_definition();
 
-        for hook in ToolOutputPersistenceCapability.post_tool_exec_hooks() {
+        for hook in ToolOutputPersistenceCapability.after_tool_hooks(&serde_json::Value::Null) {
             hook.after_exec(&call, &tool_def, &mut result, &context)
                 .await;
         }
@@ -1391,7 +1391,7 @@ mod tests {
         let context = ToolContext::with_file_store(Default::default(), file_store);
         let tool_def = tool.to_definition();
 
-        for hook in ToolOutputPersistenceCapability.post_tool_exec_hooks() {
+        for hook in ToolOutputPersistenceCapability.after_tool_hooks(&serde_json::Value::Null) {
             hook.after_exec(&call, &tool_def, &mut result, &context)
                 .await;
         }

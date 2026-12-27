@@ -46,8 +46,7 @@ use crate::capabilities::{
     ModelRuntimeContextCapability, ModelsCapability, NativeEditToolsCapability,
     PROGRESS_GUARD_CAPABILITY_ID, ProgressGuardCapability, REPO_MAP_CAPABILITY_ID,
     REX_CAPABILITY_ID, RepoMapCapability, RexCapability, SESSIONS_CAPABILITY_ID,
-    SOFT_APPROVAL_CAPABILITY_ID, SessionsCapability, SetupCliCapability,
-    TOOL_ARGUMENT_VALIDATION_CAPABILITY_ID, ThreadRouting, ToolArgumentValidationCapability,
+    SOFT_APPROVAL_CAPABILITY_ID, SessionsCapability, SetupCliCapability, ThreadRouting,
     WORKTREE_CAPABILITY_ID, WorktreeCapability, coordination_project_id, inherited_launch_args,
     process_thread_launcher,
 };
@@ -69,8 +68,9 @@ use everruns_core::builtins::{
     InfinityContextCapability, LOOP_DETECTION_CAPABILITY_ID, LoopDetectionCapability,
     MessageMetadataCapability, PROMPT_CACHING_CAPABILITY_ID, PromptCachingCapability,
     SKILLS_CAPABILITY_ID, STATELESS_TODO_LIST_CAPABILITY_ID, ScopedSkillsCapability,
-    StatelessTodoListCapability, TOOL_CALL_REPAIR_CAPABILITY_ID,
-    TOOL_OUTPUT_PERSISTENCE_CAPABILITY_ID, TOOL_SEARCH_CAPABILITY_ID, ToolCallRepairCapability,
+    StatelessTodoListCapability, TOOL_ARGUMENT_VALIDATION_CAPABILITY_ID,
+    TOOL_CALL_REPAIR_CAPABILITY_ID, TOOL_OUTPUT_PERSISTENCE_CAPABILITY_ID,
+    TOOL_SEARCH_CAPABILITY_ID, ToolArgumentValidationCapability, ToolCallRepairCapability,
     ToolOutputPersistenceCapability, ToolSearchCapability,
 };
 // host 0.19 absorbed the session services; the standalone crate's copy writes to
@@ -96,12 +96,10 @@ use everruns_contracts::{DriverRegistry, ProviderMetadata};
 use everruns_core::SessionStore;
 use everruns_core::SessionTaskRegistry;
 use everruns_core::command::{CommandDescriptor, CommandResult};
+use everruns_core::host::RealDiskFileStore;
 use everruns_core::host::RuntimeProviderStore;
-use everruns_core::host::{RealDiskFileStore, WriteBlocklistFileStore};
 use everruns_core::host::{SessionFileSystemFactory, SessionFileSystemFactoryContext};
 use everruns_core::mcp::{McpAuthProvider, McpAuthRequest, McpCredential};
-use everruns_core::session_file::build_grep_search_result;
-use everruns_core::session_path::GrepPathPattern;
 use everruns_core::{
     CapabilityRegistry, Controls, InputMessage, ReasoningConfig, ScopedMcpServers,
     SessionFileSystem,
@@ -117,8 +115,6 @@ use everruns_integrations::filesystem::{FileSystemCapability, SESSION_FILE_SYSTE
 use everruns_integrations::web_fetch::{WEB_FETCH_CAPABILITY_ID, WebFetchCapability};
 use everruns_integrations::web_search::{WEB_SEARCH_CAPABILITY_ID, WebSearchCapability};
 use everruns_llmsim::LlmSimConfig;
-use ignore::WalkBuilder;
-use regex::RegexBuilder;
 
 use crate::capabilities::host::SetupController;
 use crate::exec::workspace_host::WorkspaceHost;
@@ -134,15 +130,9 @@ use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{RwLock as AsyncRwLock, mpsc};
 
-// TM-FS: upstream deprecated `DEFAULT_WRITE_BLOCKLIST` in favour of
-// `WorkspacePolicy`. Swapping yolop's write-protection over is a
-// security-relevant change that deserves its own review rather than riding
-// along with the 0.18 migration, so the legacy list stays for now behind a
-// single alias instead of an `allow` at every call site.
+// TM-FS: the agent's write guard is the engine's `WorkspacePolicy::read_write`
+// around the session file store; tests check the same directory names.
 #[cfg(test)]
-// Yolop's own traversal skip-list; upstream dropped its exported constant with
-// the WorkspacePolicy move. The agent's write guard is still
-// `WriteBlocklistFileStore` around the session file store.
 const WRITE_BLOCKLIST: &[&str] = &[
     ".git",
     "node_modules",
@@ -383,307 +373,9 @@ impl SessionFileSystemFactory for CodingCliSessionFileSystemFactory {
             )?
             .with_extra_roots(&self.extra_roots)?,
         );
-        let write_blocklist: Arc<dyn SessionFileSystem> =
-            Arc::new(WriteBlocklistFileStore::new(composite.clone()));
-        Ok(Arc::new(GrepOptionsForwardingFileStore::new(
-            write_blocklist,
-            composite.clone(),
-            composite,
-        )))
-    }
-}
-
-// TODO(everruns#2830): Remove this adapter after upgrading to the first
-// everruns-runtime release containing https://github.com/everruns/everruns/pull/2830.
-// Version 0.17.12's write-blocklist decorator drops `grep_files_with_options`;
-// all mutations must still pass through that decorator while contextual grep
-// can safely use the same read backend directly.
-struct GrepOptionsForwardingFileStore {
-    policy: Arc<dyn SessionFileSystem>,
-    display: Arc<dyn SessionFileSystem>,
-    grep_backend: Arc<dyn SessionFileSystem>,
-}
-
-// Upstream's real-disk backend retains every scanned file and therefore aborts
-// after 5 MiB. Yolop scans one file at a time instead: input memory stays
-// bounded per file while the existing match and response budgets remain intact.
-const MAX_GREP_PATTERN_LEN: usize = 1_000;
-const MAX_GREP_REGEX_BYTES: usize = 512 * 1024;
-const MAX_GREP_FILE_BYTES: usize = 512 * 1024;
-
-async fn grep_workspace_with_options(
-    root: PathBuf,
-    pattern: &str,
-    options: &GrepOptions,
-) -> everruns_contracts::error::Result<GrepSearchResult> {
-    if pattern.len() > MAX_GREP_PATTERN_LEN {
-        return Err(AgentLoopError::tool(format!(
-            "Regex pattern too long (max {MAX_GREP_PATTERN_LEN} characters)"
-        )));
-    }
-    if options
-        .path_pattern
-        .as_ref()
-        .is_some_and(|path| path.len() > MAX_GREP_PATTERN_LEN)
-    {
-        return Err(AgentLoopError::tool(format!(
-            "Path pattern too long (max {MAX_GREP_PATTERN_LEN} characters)"
-        )));
-    }
-
-    let regex = RegexBuilder::new(pattern)
-        .size_limit(MAX_GREP_REGEX_BYTES)
-        .build()
-        .map_err(|error| AgentLoopError::tool(format!("Invalid regex pattern: {error}")))?;
-    let path_matcher = options
-        .path_pattern
-        .as_deref()
-        .map(GrepPathPattern::new)
-        .transpose()?;
-    let options = options.clone();
-
-    tokio::task::spawn_blocking(
-        move || -> everruns_contracts::error::Result<GrepSearchResult> {
-            let mut matches = Vec::new();
-            let mut blocks = Vec::new();
-            let mut total_matches = 0usize;
-            let mut returned_matches = 0usize;
-            let mut bytes_returned = 0usize;
-            let mut bytes_total = 0usize;
-            let mut remaining_offset = options.offset;
-            let mut remaining_limit = options.limit;
-
-            let mut builder = WalkBuilder::new(&root);
-            builder
-                .hidden(false)
-                .git_ignore(true)
-                .git_global(false)
-                .git_exclude(true)
-                .sort_by_file_path(|left, right| left.cmp(right));
-
-            for entry in builder.build().filter_map(std::result::Result::ok) {
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    continue;
-                }
-                let canonical_path = entry.path().display().to_string();
-                if let Some(matcher) = path_matcher.as_ref() {
-                    // `GrepPathPattern::is_match` normalizes its input as a path
-                    // relative to the search root (it strips a leading `/workspace`
-                    // alias and a leading slash), not a real disk path. A directory-
-                    // anchored pattern like `src/**/*.rs` can never match the full
-                    // absolute `canonical_path`, which starts with the workspace's
-                    // real, unrelated filesystem prefix (temp dir, home dir, ...).
-                    // Match against the root-relative path instead; `canonical_path`
-                    // itself stays absolute for the returned match's `path` field.
-                    let relative_match_path = entry
-                        .path()
-                        .strip_prefix(&root)
-                        .map(|relative| {
-                            relative
-                                .to_string_lossy()
-                                .replace(std::path::MAIN_SEPARATOR, "/")
-                        })
-                        .unwrap_or_else(|_| canonical_path.clone());
-                    if !matcher.is_match(&relative_match_path) {
-                        continue;
-                    }
-                }
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
-                };
-                if metadata.len() > MAX_GREP_FILE_BYTES as u64 {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(entry.path()) else {
-                    continue;
-                };
-                if !SessionFile::is_text_content(&bytes) {
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    continue;
-                };
-
-                let file_matches = text.lines().filter(|line| regex.is_match(line)).count();
-                total_matches = total_matches.saturating_add(file_matches);
-                let skip = remaining_offset.min(file_matches);
-                remaining_offset -= skip;
-                let selected = file_matches.saturating_sub(skip).min(remaining_limit);
-                remaining_limit -= selected;
-                if selected == 0 {
-                    continue;
-                }
-
-                let file_result = build_grep_search_result(
-                    vec![(canonical_path, text)],
-                    &regex,
-                    &GrepOptions {
-                        path_pattern: None,
-                        before_context: options.before_context,
-                        after_context: options.after_context,
-                        offset: skip,
-                        limit: selected,
-                        max_bytes: options.max_bytes.saturating_sub(bytes_returned),
-                    },
-                );
-                returned_matches = returned_matches.saturating_add(file_result.returned_matches);
-                bytes_returned = bytes_returned.saturating_add(file_result.bytes_returned);
-                bytes_total = bytes_total.saturating_add(file_result.bytes_total);
-                matches.extend(file_result.matches);
-                blocks.extend(file_result.blocks);
-            }
-
-            let next_offset = options.offset.saturating_add(returned_matches);
-            Ok(GrepSearchResult {
-                matches,
-                blocks,
-                total_matches,
-                returned_matches,
-                bytes_returned,
-                bytes_total,
-                next_offset: (next_offset < total_matches).then_some(next_offset),
-                byte_truncated: bytes_returned < bytes_total,
-            })
-        },
-    )
-    .await
-    .map_err(|error| AgentLoopError::tool(format!("grep walk join failed: {error}")))?
-}
-
-impl GrepOptionsForwardingFileStore {
-    fn new(
-        policy: Arc<dyn SessionFileSystem>,
-        display: Arc<dyn SessionFileSystem>,
-        grep_backend: Arc<dyn SessionFileSystem>,
-    ) -> Self {
-        Self {
-            policy,
-            display,
-            grep_backend,
-        }
-    }
-}
-
-#[async_trait]
-impl SessionFileSystem for GrepOptionsForwardingFileStore {
-    fn display_root(&self) -> String {
-        self.display.display_root()
-    }
-
-    fn display_path(&self, path: &str) -> String {
-        self.display.display_path(path)
-    }
-
-    fn resolve_path(&self, input: &str) -> String {
-        self.display.resolve_path(input)
-    }
-
-    fn is_mount_resolver(&self) -> bool {
-        self.display.is_mount_resolver()
-    }
-
-    async fn read_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<Option<SessionFile>> {
-        self.policy.read_file(session_id, path).await
-    }
-
-    async fn write_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-        content: &str,
-        encoding: &str,
-    ) -> everruns_contracts::error::Result<SessionFile> {
-        self.policy
-            .write_file(session_id, path, content, encoding)
-            .await
-    }
-
-    async fn write_file_if_content_matches(
-        &self,
-        session_id: SessionId,
-        path: &str,
-        expected_content: &str,
-        expected_encoding: &str,
-        content: &str,
-        encoding: &str,
-    ) -> everruns_contracts::error::Result<Option<SessionFile>> {
-        self.policy
-            .write_file_if_content_matches(
-                session_id,
-                path,
-                expected_content,
-                expected_encoding,
-                content,
-                encoding,
-            )
-            .await
-    }
-
-    async fn delete_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-        recursive: bool,
-    ) -> everruns_contracts::error::Result<bool> {
-        self.policy.delete_file(session_id, path, recursive).await
-    }
-
-    async fn list_directory(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<Vec<FileInfo>> {
-        self.policy.list_directory(session_id, path).await
-    }
-
-    async fn stat_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<Option<FileStat>> {
-        self.policy.stat_file(session_id, path).await
-    }
-
-    async fn grep_files(
-        &self,
-        session_id: SessionId,
-        pattern: &str,
-        path_pattern: Option<&str>,
-    ) -> everruns_contracts::error::Result<Vec<GrepMatch>> {
-        self.policy
-            .grep_files(session_id, pattern, path_pattern)
-            .await
-    }
-
-    async fn grep_files_with_options(
-        &self,
-        session_id: SessionId,
-        pattern: &str,
-        options: &GrepOptions,
-    ) -> everruns_contracts::error::Result<GrepSearchResult> {
-        self.grep_backend
-            .grep_files_with_options(session_id, pattern, options)
-            .await
-    }
-
-    async fn create_directory(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<FileInfo> {
-        self.policy.create_directory(session_id, path).await
-    }
-
-    async fn seed_initial_file(
-        &self,
-        session_id: SessionId,
-        file: &InitialFile,
-    ) -> everruns_contracts::error::Result<()> {
-        self.policy.seed_initial_file(session_id, file).await
+        // The engine wraps this store in the agent's `WorkspacePolicy::read_write`,
+        // which denies writes into `.git` and dependency/build directories.
+        Ok(composite)
     }
 }
 
@@ -1190,7 +882,26 @@ impl SessionFileSystem for CodingCliSessionFileStore {
                 .grep_files_with_options(session_id, pattern, &routed)
                 .await;
         }
-        grep_workspace_with_options(self.workspace.host_root()?, pattern, options).await
+        // Upstream's bounded disk grep reports workspace-relative session paths;
+        // yolop shows the model physical repository paths, as read/edit do.
+        let mut result = self
+            .workspace_store()?
+            .grep_files_with_options(session_id, pattern, options)
+            .await?;
+        let root = self.workspace.host_root()?;
+        let root = root.canonicalize().unwrap_or(root);
+        let physical = |path: &str| {
+            root.join(path.trim_start_matches('/'))
+                .display()
+                .to_string()
+        };
+        for found in &mut result.matches {
+            found.path = physical(&found.path);
+        }
+        for block in &mut result.blocks {
+            block.path = physical(&block.path);
+        }
+        Ok(result)
     }
 
     async fn create_directory(
@@ -5208,9 +4919,7 @@ pub async fn build_with_options(
         ),
     );
     capabilities.register(ToolOutputPersistenceCapability);
-    capabilities.register(
-        crate::capabilities::session_tasks_override::TruthfulSessionTasksCapability::new(),
-    );
+    capabilities.register(everruns_capabilities::capabilities::SessionTasksCapability);
     capabilities.register(crate::capabilities::NarratedBackgroundExecutionCapability::new());
     capabilities.register(SessionStorageCapability);
     capabilities.register(DaytonaCapability);
@@ -7085,7 +6794,7 @@ mod tests {
         assert_eq!(completed.len(), 2);
         let error = completed[0].error.as_deref().expect("validation error");
         assert!(error.contains("invalid_tool_arguments"), "{error}");
-        assert!(error.contains("\"path\":\"/path\""), "{error}");
+        assert!(error.contains("/properties/path"), "{error}");
         assert!(!error.contains("private-value-must-not-echo"));
         assert!(
             completed[1].success,
@@ -10443,7 +10152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_file_store_forwards_contextual_grep_through_write_blocklist() {
+    async fn production_file_store_forwards_contextual_grep_under_workspace_policy() {
         let workspace = tempfile::tempdir().expect("workspace");
         let session = tempfile::tempdir().expect("session");
         let session_id = SessionId::from_seed(12);
@@ -10502,19 +10211,26 @@ mod tests {
         assert_eq!(contextual.blocks[0].start_line, 1);
         assert_eq!(contextual.blocks[0].end_line, 3);
 
+        // The engine wraps this store in the agent's workspace policy.
+        let guarded = everruns_core::host::PolicyFileStore::new(
+            store.clone(),
+            everruns::WorkspacePolicy::read_write(),
+        );
         for blocked_dir in WRITE_BLOCKLIST {
             let path = format!("/nested/{blocked_dir}/blocked.txt");
-            let result = store.write_file(session_id, &path, "blocked", "text").await;
+            let result = guarded
+                .write_file(session_id, &path, "blocked", "text")
+                .await;
             assert!(
                 result.is_err(),
-                "compatibility adapter must retain the {blocked_dir} write block"
+                "workspace policy must retain the {blocked_dir} write block"
             );
             assert!(
                 !workspace
                     .path()
                     .join(format!("nested/{blocked_dir}/blocked.txt"))
                     .exists(),
-                "compatibility adapter must retain the {blocked_dir} write block"
+                "workspace policy must retain the {blocked_dir} write block"
             );
         }
     }
@@ -12096,7 +11812,12 @@ mod tests {
 
         let hook = ToolSearchCapability::new()
             .with_never_defer(YOLOP_NEVER_DEFER_TOOLS.iter().copied())
-            .tool_definition_hooks()
+            .tool_definition_hooks(
+                &everruns_core::capabilities::SystemPromptContext::without_file_store(
+                    SessionId::new(),
+                ),
+                &serde_json::Value::Null,
+            )
             .into_iter()
             .next()
             .expect("tool_search hook");

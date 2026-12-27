@@ -25,46 +25,6 @@ pub fn narrate_set_config(tool_call: &ToolCall, phase: ToolNarrationPhase) -> St
     stable_labeled("Set config", set_config_detail(&tool_call.arguments), phase)
 }
 
-/// Everruns `session_tasks` tools otherwise fall back to "Running List Tasks".
-pub fn narrate_session_task_tool(
-    tool_call: &ToolCall,
-    phase: ToolNarrationPhase,
-) -> Option<String> {
-    match tool_call.name.as_str() {
-        "list_tasks" => Some(narrate_list_tasks(tool_call, phase)),
-        "get_task" => Some(narrate_get_task(tool_call, phase)),
-        "wait_task" => Some(narrate_wait_task(tool_call, phase)),
-        "message_task" => Some(narrate_message_task(tool_call, phase)),
-        "cancel_task" => Some(narrate_cancel_task(tool_call, phase)),
-        _ => None,
-    }
-}
-
-pub fn narrate_list_tasks(tool_call: &ToolCall, phase: ToolNarrationPhase) -> String {
-    let detail = list_tasks_detail(&tool_call.arguments);
-    stable_labeled("List tasks", detail, phase)
-}
-
-pub fn narrate_get_task(tool_call: &ToolCall, phase: ToolNarrationPhase) -> String {
-    let detail = arg_str(&tool_call.arguments, &["task_id"]).map(|id| truncate(id, 48));
-    stable_labeled("Get task", detail, phase)
-}
-
-pub fn narrate_wait_task(tool_call: &ToolCall, phase: ToolNarrationPhase) -> String {
-    let detail = arg_str(&tool_call.arguments, &["task_id"]).map(|id| truncate(id, 48));
-    stable_labeled("Wait for task", detail, phase)
-}
-
-pub fn narrate_message_task(tool_call: &ToolCall, phase: ToolNarrationPhase) -> String {
-    let detail = arg_str(&tool_call.arguments, &["task_id"]).map(|id| truncate(id, 48));
-    stable_labeled("Message task", detail, phase)
-}
-
-pub fn narrate_cancel_task(tool_call: &ToolCall, phase: ToolNarrationPhase) -> String {
-    let detail = arg_str(&tool_call.arguments, &["task_id"]).map(|id| truncate(id, 48));
-    stable_labeled("Cancel task", detail, phase)
-}
-
 /// Everruns `spawn_background` otherwise falls back to "Running Spawn Background".
 pub fn narrate_spawn_background(tool_call: &ToolCall, phase: ToolNarrationPhase) -> String {
     stable_labeled(
@@ -72,17 +32,6 @@ pub fn narrate_spawn_background(tool_call: &ToolCall, phase: ToolNarrationPhase)
         spawn_background_detail(&tool_call.arguments),
         phase,
     )
-}
-
-fn list_tasks_detail(arguments: &Value) -> Option<String> {
-    let state = arg_str(arguments, &["state"]);
-    let kind = arg_str(arguments, &["kind"]);
-    match (state, kind) {
-        (Some(state), Some(kind)) => Some(format!("{state}, {kind}")),
-        (Some(state), None) => Some(state.to_string()),
-        (None, Some(kind)) => Some(kind.to_string()),
-        (None, None) => None,
-    }
 }
 
 fn spawn_background_detail(arguments: &Value) -> Option<String> {
@@ -186,32 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn wait_task_narration_uses_human_verb_and_task_id() {
-        let call = ToolCall {
-            id: "call-1".to_owned(),
-            name: "wait_task".to_owned(),
-            arguments: json!({ "task_id": "task_ci_watch" }),
-        };
-        assert_eq!(
-            narrate_wait_task(&call, ToolNarrationPhase::Started),
-            "Wait for task: task_ci_watch"
-        );
-    }
-
-    #[test]
-    fn list_tasks_narration_includes_filters() {
-        let call = ToolCall {
-            id: "call-1".to_owned(),
-            name: "list_tasks".to_owned(),
-            arguments: json!({ "state": "running", "kind": "background_tool" }),
-        };
-        assert_eq!(
-            narrate_list_tasks(&call, ToolNarrationPhase::Completed),
-            "List tasks: running, background_tool"
-        );
-    }
-
-    #[test]
     fn spawn_background_narration_prefers_title_then_command() {
         let titled = ToolCall {
             id: "call-1".to_owned(),
@@ -239,24 +162,5 @@ mod tests {
             narrate_spawn_background(&with_command, ToolNarrationPhase::Completed),
             "Spawn background: bash `gh pr checks --watch`"
         );
-    }
-
-    #[test]
-    fn session_task_dispatcher_covers_known_tools() {
-        let call = ToolCall {
-            id: "call-1".to_owned(),
-            name: "get_task".to_owned(),
-            arguments: json!({ "task_id": "task_1" }),
-        };
-        assert_eq!(
-            narrate_session_task_tool(&call, ToolNarrationPhase::Started).as_deref(),
-            Some("Get task: task_1")
-        );
-        let unknown = ToolCall {
-            id: "call-2".to_owned(),
-            name: "mystery".to_owned(),
-            arguments: json!({}),
-        };
-        assert!(narrate_session_task_tool(&unknown, ToolNarrationPhase::Started).is_none());
     }
 }

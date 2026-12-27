@@ -3373,7 +3373,7 @@ impl App {
             return;
         }
         if task.kind == everruns_core::session_task::TASK_KIND_MONITOR {
-            match crate::capabilities::session_tasks_override::cancel_monitor_task(
+            match crate::capabilities::monitor_cancel::cancel_monitor_task(
                 &task,
                 self.task_registry.as_ref(),
                 self.task_schedule_store.as_ref(),

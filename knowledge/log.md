@@ -1,5 +1,16 @@
 # Knowledge Log
 
+## 2026-12-18, Everruns main as a git source
+
+- [Maintenance](specs/maintenance.md): between everruns releases the
+  `everruns-*` family may track everruns `main` (owner decision); it returns to
+  exact crates.io pins before a yolop release. Adopted from main: core
+  `tool_argument_validation`, upstream `cancel_task` monitor disarming, the
+  engine's `WorkspacePolicy` write guard, and upstream's bounded disk grep for
+  the raw session store. Yolop's copies of each are removed. Model-facing grep
+  goes through the engine's `PolicyFileStore`, which walks the policy-filtered
+  listing with its own 5 MiB scan cap.
+
 ## 2026-12-16, Codex device sign-in over ACP
 
 - [ACP](specs/acp.md): `/setup login codex --device` runs the Codex device
