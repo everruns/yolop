@@ -99,6 +99,10 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         false
     }
 
+    fn simulation_enabled(&self) -> bool {
+        false
+    }
+
     fn auth_methods(&self) -> Vec<AuthMethod> {
         Vec::new()
     }
@@ -1503,6 +1507,21 @@ async fn run_slash_command<F: RuntimeFactory>(
     let name = command.name;
     let args = command.args;
     let title = command.title;
+    // Slash commands must honor the same isolation as ACP authentication.
+    if server.factory.simulation_enabled()
+        && matches!(
+            name.as_str(),
+            "setup" | "provider" | "login" | "logout" | "model"
+        )
+    {
+        peer.session_update(
+            &session.acp_id,
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(
+                "Provider setup is disabled in simulation.",
+            )),
+        );
+        return StopReason::EndTurn;
+    }
     let login_args = if name == "login" {
         format!("login {args}")
     } else {

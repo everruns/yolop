@@ -3854,6 +3854,7 @@ fn base_system_prompt(client: Option<&ClientSystemPrompt>) -> String {
 /// fields default to "no override" so callers that don't care keep the
 /// existing behavior.
 pub struct BuildOptions {
+    pub simulation: crate::simulation::Options,
     pub llmsim_override: Option<LlmSimConfig>,
     pub session_kind: SessionKind,
     pub initial_prompt: Option<String>,
@@ -3921,6 +3922,7 @@ pub struct BuildOptions {
 impl Default for BuildOptions {
     fn default() -> Self {
         Self {
+            simulation: Default::default(),
             llmsim_override: None,
             session_kind: SessionKind::Interactive,
             initial_prompt: None,
@@ -5029,7 +5031,8 @@ pub async fn build_with_options(
     capabilities.register_arc(config_capability);
 
     let driver_registry = registered_drivers(settings.clone());
-    let mut setup_recommended = ModelsCapability::needs_onboarding(&settings_snapshot);
+    let mut setup_recommended =
+        !options.simulation.enabled() && ModelsCapability::needs_onboarding(&settings_snapshot);
     let active_provider = provider_state
         .read()
         .expect("provider lock poisoned")
@@ -5195,7 +5198,12 @@ pub async fn build_with_options(
         LlmSimConfig::fixed("I'm running in offline mode (llmsim, no API key set). Set ANTHROPIC_API_KEY or OPENAI_API_KEY for real responses.")
             .with_model("llmsim-yolop")
     });
-    driver_registry.register_provider(everruns_llmsim::llm_sim_provider(llmsim_config))?;
+    driver_registry.register_provider(
+        options
+            .simulation
+            .provider()
+            .unwrap_or_else(|| everruns_llmsim::llm_sim_provider(llmsim_config)),
+    )?;
     let mcp_auth: Arc<dyn McpAuthProvider> =
         Arc::new(StoredMcpAuthProvider::new(connections.clone()));
     let services = everruns::hosting::services::HostServices::new()

@@ -123,6 +123,9 @@ does not test inference.
 protocol versions. A named logout clears only that provider. The protocol's
 global logout covers both browser logins. Environment credentials remain.
 
+With `--simulate`, the server advertises no authentication methods, never
+starts setup, and rejects provider and model commands so a rehearsal cannot
+change stored credentials through ACP authentication or chat shortcuts.
 
 Stable ACP has no secure input surface: the client owns every field, and the
 only agent-initiated ask is a permission request, a fixed option list that

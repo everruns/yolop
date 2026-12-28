@@ -45,6 +45,7 @@ pub struct TuiSpawnOptions {
     /// Tracing filter passed to the spawned binary.
     pub rust_log: Option<String>,
     pub editor: Option<String>,
+    pub simulation: Option<(&'static str, PathBuf)>,
 }
 
 impl Default for TuiSpawnOptions {
@@ -60,6 +61,7 @@ impl Default for TuiSpawnOptions {
             workspace: None,
             rust_log: None,
             editor: None,
+            simulation: None,
         }
     }
 }
@@ -261,7 +263,19 @@ pub fn spawn_tui_llmsim_with_settings(
         .expect("open pty");
 
     let mut cmd = CommandBuilder::new(binary);
-    cmd.args(["--provider", "llmsim", "--session-dir"]);
+    if let Some((scenario, steps)) = options.simulation {
+        cmd.args([
+            "--simulate",
+            scenario,
+            "--simulation-delay-ms",
+            "0",
+            "--simulation-steps",
+        ]);
+        cmd.arg(steps);
+    } else {
+        cmd.args(["--provider", "llmsim"]);
+    }
+    cmd.arg("--session-dir");
     cmd.arg(session_dir.path());
     if options.inline {
         cmd.arg("--inline");

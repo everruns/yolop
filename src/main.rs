@@ -16,6 +16,7 @@ mod extensions;
 mod models;
 mod runtime;
 mod session_state;
+mod simulation;
 mod tui;
 mod utils;
 mod version;
@@ -91,6 +92,8 @@ impl Write for BoundedTraceWriter {
     about = "Yolop coding agent, embedded terminal agent built on everruns-core"
 )]
 struct Cli {
+    #[command(flatten)]
+    simulation: simulation::Options,
     #[command(subcommand)]
     command: Option<Commands>,
 
@@ -1100,7 +1103,10 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         }
         return invocation.execute().await;
     }
-    let cli = Cli::from_arg_matches_mut(&mut matches)?;
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+    if cli.simulation.enabled() {
+        cli.provider = Some(ProviderArg::Sim);
+    }
     let interactive = uses_interactive_renderer(&cli);
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1188,7 +1194,9 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         // has no other way to connect an API-key provider. The flag turns it off
         // for one run; the setting turns it off for every editor launch, which
         // is what matters when the editor owns the spawn arguments.
-        let setup_page = !cli.no_acp_setup_page && settings.snapshot().acp_setup_page_enabled();
+        let setup_page = !cli.simulation.enabled()
+            && !cli.no_acp_setup_page
+            && settings.snapshot().acp_setup_page_enabled();
         return editor::acp::run_stdio(
             provider,
             provider_was_explicit,
@@ -1197,6 +1205,7 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
             setup_page,
             extra_environment_context,
             cli.coordinator,
+            cli.simulation,
         )
         .await;
     }
@@ -1243,6 +1252,7 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         sessions_dir,
         settings,
         runtime::BuildOptions {
+            simulation: cli.simulation.clone(),
             client_commands: interactive,
             mcp_readiness_budget: cli.mcp_readiness_ms.map(std::time::Duration::from_millis),
             client_ui: if interactive {
@@ -3636,6 +3646,7 @@ mod tests {
 
     fn cli_with_reasoning_effort(reasoning_effort: Option<&str>) -> Cli {
         Cli {
+            simulation: Default::default(),
             command: None,
             attached_control_child: false,
             cwd: None,
@@ -3771,6 +3782,7 @@ mod tests {
         .expect("write settings");
         let settings = SettingsStore::open(path);
         let cli = Cli {
+            simulation: Default::default(),
             command: None,
             attached_control_child: false,
             cwd: None,

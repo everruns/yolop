@@ -311,7 +311,7 @@ dependencies = [
  "serde",
  "tree-sitter",
  "tree-sitter-bash",
- "tree-sitter-c-sharp",
+ "tree-sitter-c-sharp 0.24.0",
  "tree-sitter-css",
  "tree-sitter-go",
  "tree-sitter-html",
@@ -2028,7 +2028,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",
- "tree-sitter-c-sharp",
+ "tree-sitter-c-sharp 0.24.0",
  "tree-sitter-cpp",
  "tree-sitter-css",
  "tree-sitter-go",
@@ -7089,6 +7089,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-c-sharp"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08c32d24994e063f731000657d74dec6910ee6b1bcffa5db3c8f5deba97e3830"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-cpp"
 version = "0.23.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7292,8 +7302,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 [[package]]
 name = "tuika"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81188c96abfd47c21264cd64af83c18a7ef29f04a1786ca1d0de9baf4391b2cd"
+source = "git+https://github.com/everruns/tuika?branch=main#8269dbf4604e7f33155a8dff71ddad8f46d11b1e"
 dependencies = [
  "crossterm",
  "libc",
@@ -7305,11 +7314,10 @@ dependencies = [
 [[package]]
 name = "tuika-codeformatters"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce936a0432db91bc95d98022a576d9c41921e9f09b8d62e9cbfd16d81b7bc92f"
+source = "git+https://github.com/everruns/tuika?branch=main#8269dbf4604e7f33155a8dff71ddad8f46d11b1e"
 dependencies = [
  "tree-sitter",
- "tree-sitter-c-sharp",
+ "tree-sitter-c-sharp 0.25.1",
  "tree-sitter-css",
  "tree-sitter-go",
  "tree-sitter-highlight",
@@ -7329,8 +7337,7 @@ dependencies = [
 [[package]]
 name = "tuika-html"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79c7af7348f836bf9ee8cb5db8a3e770add3642f72afa7cea4e8391e9af3cc97"
+source = "git+https://github.com/everruns/tuika?branch=main#8269dbf4604e7f33155a8dff71ddad8f46d11b1e"
 dependencies = [
  "html5ever",
  "tuika",
@@ -7339,8 +7346,7 @@ dependencies = [
 [[package]]
 name = "tuika-mermaid"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fac711e3625763f614eaafb6270eb1e0e3b25e9bca39b6585b2346ea0de7a6c2"
+source = "git+https://github.com/everruns/tuika?branch=main#8269dbf4604e7f33155a8dff71ddad8f46d11b1e"
 dependencies = [
  "mmdflux",
  "tuika",

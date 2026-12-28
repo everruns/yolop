@@ -156,6 +156,8 @@ work, `/attachments` inspects draft context, and `/recover` offers failure
 recovery. `Ctrl+G` opens your external prompt editor. See
 [Terminal workflows](docs/features/terminal-workflows.md).
 
+Try [offline interaction simulations](docs/simulation.md) with `yolop --simulate coding-task` to practice steering, cancellation and recovery without a provider key.
+
 ### Print mode for scripts and CI
 
 `-p` (`--print`) answers once and exits. It is the mode for scripts and CI.
