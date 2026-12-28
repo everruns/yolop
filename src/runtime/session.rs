@@ -200,22 +200,24 @@ impl Session {
     /// Translate the canonical events selected at startup
     /// into transcript lines (used to seed the transcript on resume).
     pub async fn replayed_lines(&self, count: usize) -> Result<Vec<ChatLine>> {
+        let provider = self.model.provider_name();
         let events = self.handles.host.events().await?;
         Ok(events
             .iter()
             .take(count)
-            .flat_map(lines_for_replayed_event)
+            .flat_map(|event| lines_for_replayed_event(event, &provider))
             .collect())
     }
 
     pub async fn active_lines(&self) -> Result<Vec<ChatLine>> {
+        let provider = self.model.provider_name();
         Ok(self
             .handles
             .host
             .events()
             .await?
             .iter()
-            .flat_map(lines_for_replayed_event)
+            .flat_map(|event| lines_for_replayed_event(event, &provider))
             .collect())
     }
 

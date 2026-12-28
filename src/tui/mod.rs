@@ -5699,7 +5699,7 @@ mod tests {
 
         let lines = [user_event, assistant_event, tool_event]
             .iter()
-            .flat_map(lines_for_replayed_event)
+            .flat_map(|event| lines_for_replayed_event(event, "llmsim"))
             .map(|line| (line.author, line.text))
             .collect::<Vec<_>>();
 

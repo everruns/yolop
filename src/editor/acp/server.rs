@@ -1048,7 +1048,7 @@ async fn replay_session_history(
         .events()
         .await
         .map_err(|e| internal_error(format!("load session history: {e}")))?;
-    let mut translator = Translator::for_replay();
+    let mut translator = Translator::for_replay(session.model.provider_name());
     for event in events {
         if event.session_id != session.handles.session_id {
             continue;

@@ -60,8 +60,9 @@ impl Translator {
         Self::default()
     }
 
-    pub fn for_replay() -> Self {
+    pub fn for_replay(provider: String) -> Self {
         Self {
+            provider,
             replay_history: true,
             ..Self::default()
         }
@@ -166,13 +167,13 @@ impl Translator {
                 )]
             }
             EventData::OutputMessageCompleted(data) => {
-                if self.current_message_streamed {
-                    return Vec::new();
-                }
                 if data.message.role != RuntimeMessageRole::Agent {
                     return Vec::new();
                 }
                 self.recovery = crate::interaction::Recovery::for_output(data, &self.provider);
+                if self.current_message_streamed {
+                    return Vec::new();
+                }
                 let mut updates = self
                     .recovery
                     .map(|action| action.editor())
@@ -634,6 +635,34 @@ mod tests {
     }
 
     #[test]
+    fn streamed_failure_records_recovery_even_when_the_text_was_already_sent() {
+        let mut t = Translator::new();
+        t.provider = "llmsim".into();
+        let mut data = OutputMessageCompletedData::new(RuntimeMessage::assistant("Access denied"));
+        data.error_code =
+            Some(everruns_contracts::user_facing_error::codes::PROVIDER_MISCONFIGURED.into());
+        let delta = OutputMessageDeltaData {
+            turn_id: TurnId::new(),
+            message_id: data.message.id,
+            delta: "Access denied".into(),
+            accumulated: "Access denied".into(),
+            phase: None,
+        };
+        assert_eq!(
+            t.on_event(&event(EventData::OutputMessageDelta(delta)))
+                .len(),
+            1
+        );
+        let completed = event(EventData::OutputMessageCompleted(data));
+        assert!(t.on_event(&completed).is_empty());
+        assert_eq!(t.recovery, Some(crate::interaction::Recovery::Simulated));
+
+        let mut replay = Translator::for_replay("llmsim".into());
+        assert_eq!(replay.on_event(&completed).len(), 1);
+        assert_eq!(replay.recovery, t.recovery);
+    }
+
+    #[test]
     fn provider_authentication_failure_points_to_acp_setup() {
         let mut t = Translator::new();
         let message = RuntimeMessage::assistant(
@@ -1050,7 +1079,7 @@ mod tests {
 
     #[test]
     fn replay_mode_emits_user_messages() {
-        let mut t = Translator::for_replay();
+        let mut t = Translator::for_replay(String::new());
         let mut message = RuntimeMessage::user("prior prompt");
         message
             .content
@@ -1083,7 +1112,7 @@ mod tests {
 
     #[test]
     fn replay_mode_reconstructs_tool_calls_from_completed_agent_messages() {
-        let mut t = Translator::for_replay();
+        let mut t = Translator::for_replay(String::new());
         let message = RuntimeMessage::assistant_with_tools(
             "",
             vec![ToolCall {
@@ -1117,7 +1146,7 @@ mod tests {
 
     #[test]
     fn replay_mode_does_not_duplicate_a_reconstructed_tool_start() {
-        let mut t = Translator::for_replay();
+        let mut t = Translator::for_replay(String::new());
         let call = ToolCall {
             id: "call_1".into(),
             name: "bash".into(),
@@ -1147,7 +1176,7 @@ mod tests {
 
     #[test]
     fn replay_mode_never_emits_an_orphaned_tool_completion() {
-        let mut t = Translator::for_replay();
+        let mut t = Translator::for_replay(String::new());
         let updates = t.on_event(&event(EventData::ToolCompleted(ToolCompletedData {
             tool_call_id: "call_1".into(),
             tool_name: "bash".into(),

@@ -345,7 +345,7 @@ fn append_bash_output(lines: &mut Vec<ChatLine>, result: &Value) {
     }
 }
 
-pub(crate) fn lines_for_replayed_event(event: &RuntimeEvent) -> Vec<ChatLine> {
+pub(crate) fn lines_for_replayed_event(event: &RuntimeEvent, provider: &str) -> Vec<ChatLine> {
     match &event.data {
         // The engine's continuation is not the person's message; the
         // completion check's notice line already says why the turn went on.
@@ -355,7 +355,7 @@ pub(crate) fn lines_for_replayed_event(event: &RuntimeEvent) -> Vec<ChatLine> {
             .collect(),
         EventData::OutputMessageCompleted(data) => {
             if data.message.role == RuntimeMessageRole::Agent {
-                if let Some(action) = crate::interaction::Recovery::for_output(data, "") {
+                if let Some(action) = crate::interaction::Recovery::for_output(data, provider) {
                     return vec![ChatLine {
                         author: Author::Assistant,
                         text: action.terminal().into(),
@@ -1297,6 +1297,23 @@ mod tests {
     }
 
     #[test]
+    fn replay_uses_the_session_provider_only_when_the_failure_omits_it() {
+        let mut data = everruns_core::events::OutputMessageCompletedData::new(
+            RuntimeMessage::assistant("Authentication failed"),
+        );
+        data.error_code =
+            Some(everruns_contracts::user_facing_error::codes::PROVIDER_MISCONFIGURED.into());
+        let lines = lines_for_replayed_event(&event(data.clone()), "llmsim");
+        assert!(lines[0].text.contains("Send another prompt"));
+        data.error_fields = Some(std::collections::BTreeMap::from([(
+            "provider".into(),
+            serde_json::json!("codex"),
+        )]));
+        let lines = lines_for_replayed_event(&event(data), "llmsim");
+        assert!(lines[0].text.contains("Codex"));
+    }
+
+    #[test]
     fn context_compacted_renders_a_system_summary_line() {
         use everruns_core::{CompactionStepData, ContextCompactedData};
 
@@ -1370,7 +1387,7 @@ mod tests {
             steps: Vec::new(),
         });
 
-        let lines = lines_for_replayed_event(&event);
+        let lines = lines_for_replayed_event(&event, "llmsim");
         assert_eq!(lines.len(), 1, "replay should render the notice: {lines:?}");
         assert_eq!(lines[0].author, Author::System);
         // sub-minute duration falls back to seconds formatting.

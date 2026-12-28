@@ -128,12 +128,14 @@ fn bounded_exec_payload(output: &BashRunOutput, mode: &str) -> ExecToolResultPay
 // A foreground command can spend minutes waiting after its first line.
 // Emit one bounded preview, keeping event traffic independent of log volume.
 // Completion carries the authoritative, policy-limited stdout and stderr.
-async fn preview_shell_output(context: &ToolContext, stream: &str, bytes: &[u8]) {
+async fn preview_shell_output(pending: &mut Option<&ToolContext>, stream: &str, bytes: &[u8]) {
+    let Some(context) = *pending else { return };
     let text =
         everruns_core::tool_output_sanitizer::clean_exec_output(&String::from_utf8_lossy(bytes));
     let preview = &text[..text.floor_char_boundary(512.min(text.len()))];
     if !preview.trim().is_empty() {
         context.emit_tool_output("bash", preview, stream).await;
+        *pending = None;
     }
 }
 
@@ -246,8 +248,8 @@ impl BashTool {
                                 if let Some(sink) = &sink {
                                     let text = String::from_utf8_lossy(&o[..accepted]);
                                     let _ = sink.output("stdout", &text).await;
-                                } else if let Some(context) = preview.take() {
-                                    preview_shell_output(context, "stdout", &o[..accepted]).await;
+                                } else {
+                                    preview_shell_output(&mut preview, "stdout", &o[..accepted]).await;
                                 }
                             }
                             if accepted < n {
@@ -267,8 +269,8 @@ impl BashTool {
                                 if let Some(sink) = &sink {
                                     let text = String::from_utf8_lossy(&e[..accepted]);
                                     let _ = sink.output("stderr", &text).await;
-                                } else if let Some(context) = preview.take() {
-                                    preview_shell_output(context, "stderr", &e[..accepted]).await;
+                                } else {
+                                    preview_shell_output(&mut preview, "stderr", &e[..accepted]).await;
                                 }
                             }
                             if accepted < n {
@@ -737,6 +739,16 @@ mod tests {
                 "expected unrelated command: {command}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_blank_first_read_leaves_the_preview_available_for_stderr() {
+        let context = ToolContext::new(everruns_contracts::typed_id::SessionId::new());
+        let mut pending = Some(&context);
+        preview_shell_output(&mut pending, "stdout", b"  \n").await;
+        assert!(pending.is_some());
+        preview_shell_output(&mut pending, "stderr", b"still checking").await;
+        assert!(pending.is_none());
     }
 
     #[cfg(unix)]
