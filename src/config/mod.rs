@@ -1661,6 +1661,33 @@ mod tests {
     }
 
     #[test]
+    fn provider_form_keeps_secrets_global_and_defaults_in_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = store_with_profile(dir.path(), "review", "");
+        let path = dir.path().join("settings.toml");
+        let endpoint = "https://example.test/v1";
+        settings
+            .save_provider_form("custom", "fixture-key", endpoint, "first")
+            .unwrap();
+        settings
+            .save_provider_form("custom", "", "", "second")
+            .unwrap();
+        let global = SettingsStore::open(path.clone()).snapshot();
+        assert_eq!(global.token_for("custom"), Some("fixture-key"));
+        assert!(global.default_provider.is_none());
+        assert!(global.base_url_for("custom").is_none());
+        assert!(global.model_for("custom").is_none());
+        let profile = SettingsStore::open_with_profile(path, "review").unwrap();
+        let saved = profile.snapshot();
+        assert_eq!(saved.default_provider.as_deref(), Some("custom"));
+        assert_eq!(saved.model_for("custom"), Some("second"));
+        assert_eq!(saved.base_url_for("custom"), Some(endpoint));
+        assert_eq!(saved.token_for("custom"), Some("fixture-key"));
+        let overlay = std::fs::read_to_string(profile.active_profile_path().unwrap()).unwrap();
+        assert!(!overlay.contains("fixture-key"));
+    }
+
+    #[test]
     fn continuation_limits_round_trip_and_clear_profile_overrides() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.toml");

@@ -2433,6 +2433,10 @@ mod tests {
             Some("codex_browser".to_string())
         );
 
+        assert_eq!(
+            select_setup_auth_method(&with_page, Some("anthropic"), "codex").unwrap(),
+            Some(super::super::SETUP_PAGE_AUTH_METHOD.into())
+        );
         let without_page = super::super::advertised_auth_methods(false);
         assert_eq!(
             select_setup_auth_method(&without_page, None, "openai").unwrap(),

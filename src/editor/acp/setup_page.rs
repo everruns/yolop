@@ -767,6 +767,60 @@ mod tests {
 
     /// End to end over a real socket: the token gates the page, and a submitted
     /// form both persists the key and ends the page's life.
+
+    #[tokio::test]
+    async fn web_menu_search_move_logout_and_close_do_not_select_a_provider() {
+        let (_dir, store) = store();
+        store
+            .set_token("openrouter".into(), "fixture-key".into())
+            .unwrap();
+        store.mock_catalog("openrouter", &["vendor/fixture"]);
+        let service = SetupPageService::new(store.clone());
+        let url = service.url().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (operation, target, expected) in [
+            ("search", "fixture --provider openrouter", "vendor/fixture"),
+            ("add", "openrouter/vendor/fixture", "added"),
+            ("move", "openrouter/vendor/fixture 1", "moved"),
+            ("remove", "openrouter/vendor/fixture", "removed"),
+            ("add", "", "Enter a model reference"),
+            ("logout", "", "logged out"),
+            ("done", "", "Setup closed"),
+        ] {
+            let body = client
+                .post(&url)
+                .form(&[
+                    ("operation", operation),
+                    ("target", target),
+                    ("provider", "openrouter"),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                body.contains(expected),
+                "{operation} did not show {expected}"
+            );
+            assert!(!body.contains("fixture-key"));
+            if operation == "move" {
+                assert_eq!(store.snapshot().model_list()[0].model, "vendor/fixture");
+            }
+        }
+        assert_eq!(service.wait().await.unwrap(), "Setup closed");
+        let saved = store.snapshot();
+        assert!(!saved.has_token("openrouter"));
+        assert!(saved.default_provider.is_none());
+        assert!(
+            !saved
+                .model_list()
+                .iter()
+                .any(|m| m.model == "vendor/fixture")
+        );
+    }
+
     #[tokio::test]
     async fn page_gates_on_the_token_and_saves_a_submission() {
         let (_dir, store) = store();

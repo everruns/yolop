@@ -643,6 +643,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_failures_distinguish_missing_routes_from_rejected_requests() {
+        for (status, advice) in [
+            (401, "/login ollama"),
+            (403, "/login ollama"),
+            (429, "rate limit"),
+            (503, "catalog unavailable"),
+            (404, ""),
+            (405, ""),
+            (501, ""),
+        ] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let choice = ProviderChoice::Ollama {
+                model: "fixture".into(),
+                base_url: format!("http://{}/v1", server.server_addr()),
+                reasoning_effort: None,
+            };
+            let task = std::thread::spawn(move || {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.url(), "/v1/models");
+                request
+                    .respond(
+                        tiny_http::Response::from_string("secret from gateway")
+                            .with_status_code(status),
+                    )
+                    .unwrap();
+            });
+            let result = validate_selection(&choice, &Settings::default(), &test_store()).await;
+            task.join().unwrap();
+            if advice.is_empty() {
+                assert!(!result.unwrap());
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains(advice), "{message}");
+                assert!(message.contains(&status.to_string()));
+                assert!(!message.contains("secret"));
+            }
+        }
+        let message = catalog_error("custom", &anyhow!("secret")).to_string();
+        assert!(message.contains("connectivity"));
+        assert!(!message.contains("secret"));
+    }
+
+    #[tokio::test]
     async fn discovery_is_unsupported_for_llmsim() {
         // The offline simulator has no models API; discovery must signal
         // "unsupported" (not error) so callers keep their curated lists.

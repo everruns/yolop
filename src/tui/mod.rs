@@ -2228,12 +2228,8 @@ impl App {
 
         // 3a) drain finished models API fetches so an open picker refreshes.
         let mut applied_model_discovery = false;
-        if let Some(rx) = &mut self.web_result
-            && let Ok(message) = rx.try_recv()
-        {
-            self.web_result = None;
-            self.model_catalog.clear();
-            self.push_system(message);
+        if self.apply_web_setup_result() {
+            return Ok(());
         }
         while let Ok(discovery) = self.models_rx.try_recv() {
             self.apply_model_discovery(discovery);
@@ -12379,6 +12375,130 @@ flowchart TD
                 .iter()
                 .any(|line| line.text.contains("OpenRouter (400"))
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn picker_shortcuts_edit_the_menu_and_sign_out_without_switching() {
+        use crate::config::model_list::ModelEntry;
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
+        let first = ModelEntry::new("ollama", "first");
+        let second = ModelEntry::new("ollama", "second");
+        app.settings
+            .set_models(vec![first.clone(), second.clone()])
+            .unwrap();
+        app.start_model_setup();
+        app.handle_setup_key(key('J')).await;
+        assert_eq!(
+            app.settings.snapshot().model_list(),
+            [second.clone(), first.clone()]
+        );
+        app.handle_setup_key(key('j')).await;
+        app.handle_setup_key(key('K')).await;
+        assert_eq!(
+            app.settings.snapshot().model_list(),
+            [first.clone(), second.clone()]
+        );
+        app.handle_setup_key(key('d')).await;
+        assert_eq!(app.settings.snapshot().model_list(), [second]);
+        app.handle_setup_key(key('a')).await;
+        assert!(matches!(app.setup, Some(SetupStep::Provider { .. })));
+        app.settings
+            .set_token("openai".into(), "fixture".into())
+            .unwrap();
+        app.handle_command("provider openai").await;
+        assert!(matches!(app.setup, Some(SetupStep::PickModel { .. })));
+        app.handle_setup_key(key('r')).await;
+        app.handle_setup_key(key('a')).await;
+        assert!(
+            app.settings
+                .snapshot()
+                .model_list()
+                .iter()
+                .any(|m| m.provider == "openai")
+        );
+        app.handle_command("login openai").await;
+        assert!(matches!(app.setup, Some(SetupStep::Credential { .. })));
+        app.handle_setup_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+            .await;
+        app.handle_setup_key(key('x')).await;
+        assert!(!app.settings.snapshot().has_token("openai"));
+        assert_eq!(app.model.provider_name(), "llmsim");
+        assert!(app.rx.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_shortcut_uses_labels_and_explicit_offline_test() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let mut entry = crate::config::model_list::ModelEntry::new("llmsim", "llmsim-yolop");
+        entry.label = Some("demo".into());
+        app.settings.set_models(vec![entry]).unwrap();
+        app.dispatch_command_for_test("model demo").await;
+        assert!(app.setup.is_none());
+        assert_eq!(app.model.provider_name(), "llmsim");
+        app.dispatch_command_for_test("model test").await;
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("llmsim/llmsim-yolop") && line.text.contains("ms"))
+        );
+        app.dispatch_command_for_test("model test missing/unknown")
+            .await;
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("failed missing/unknown"))
+        );
+        app.dispatch_command_for_test("model move missing").await;
+        assert!(app.lines.iter().any(|line| line.text.contains("position")));
+        app.dispatch_command_for_test("model add invalid").await;
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("provider/model"))
+        );
+        assert!(app.rx.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_shortcuts_share_a_page_and_report_completion() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.handle_command("provider").await;
+        app.handle_setup_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::empty()))
+            .await;
+        assert!(app.setup.is_none());
+        let url = app.setup_page.url().await.unwrap();
+        assert!(app.lines.iter().any(|line| line.text.contains(&url)));
+        app.handle_command("setup web").await;
+        assert_eq!(app.setup_page.url().await.unwrap(), url);
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(&url)
+            .form(&[("operation", "done")])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(app.setup_page.wait().await.unwrap(), "Setup closed");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !app.apply_web_setup_result() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("setup result delivered to the terminal");
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("Setup closed") && line.text.contains("/model"))
+        );
+        assert!(app.web_result.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

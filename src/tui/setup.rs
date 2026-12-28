@@ -37,6 +37,7 @@ impl App {
             Err(err) => self.push_system(format!("Could not open setup: {err}")),
             Ok(url) => {
                 self.push_system(format!("Open local setup: {url}"));
+                #[cfg(not(test))]
                 let _ = crate::auth::oauth_flow::open_browser(&url);
                 if self.web_result.is_none() {
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -51,6 +52,22 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(super) fn apply_web_setup_result(&mut self) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(rx) = &mut self.web_result else {
+            return false;
+        };
+        let message = match rx.try_recv() {
+            Ok(message) => message,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Closed) => "Web setup stopped. Retry with /setup web.".into(),
+        };
+        self.web_result = None;
+        self.model_catalog.clear();
+        self.push_system(message);
+        true
     }
 
     pub(crate) fn start_setup(&mut self) {

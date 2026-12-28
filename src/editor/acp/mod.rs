@@ -2021,6 +2021,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_web_setup_gives_a_shell_command_without_inference() {
+        let run = with_sdk_client(fixed("unwanted inference"), |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+            SdkClient::prompt(&mut session, "/setup web").await
+        })
+        .await;
+        assert!(run.assistant_text().contains("yolop setup web"));
+        assert!(!run.assistant_text().contains("unwanted inference"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn web_setup_shows_the_link_in_the_editor() {
         let sessions = tempfile::tempdir().unwrap();
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
