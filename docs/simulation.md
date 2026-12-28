@@ -27,11 +27,12 @@ To run directly, launch Yolop in a scratch workspace.
 yolop --simulate coding-task
 yolop --simulate parallel-tools --simulation-seed 1 --simulation-delay-ms 0
 yolop --simulate conversation -p "How long is the session?"
-yolop --simulate coding-task --acp --no-acp-setup-page
+yolop --simulate coding-task --acp
 ```
 
 For ACP use the last command as the editor's server command. Stdout carries
-only protocol traffic. The editor selects the workspace and owns draft input.
+only protocol traffic. Simulation disables ACP login, logout and the setup page.
+The editor selects the workspace and owns draft input.
 
 | Script | What to try |
 | --- | --- |
@@ -46,8 +47,11 @@ only protocol traffic. The editor selects the workspace and owns draft input.
 
 `--simulation-delay-ms` spaces stream events (35 ms by default).
 `--simulation-steps DIR` waits for files named `1`, `2`, and so on, or
-`run` for all subsequent calls. Use an empty directory per run. Permits
-count provider attempts, including retries and auxiliary calls, per runtime.
+`run` for all subsequent calls. Use an empty writable directory per run.
+Run `ls` there to see the current wait. For example, `waiting-for-3.abc123`
+means `touch 3` releases the call. Cancellation removes the marker. Permits
+count scripted provider attempts including retries per runtime. Completion
+reviews and engine summaries skip permits and the simulation delay.
 The clock, shell processes and client stay live. A seed controls request
 ordering, never OS scheduling or tool completion order.
 

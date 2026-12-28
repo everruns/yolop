@@ -185,11 +185,31 @@ impl ChatDriver for Simulation {
             .chat_completion_stream(endpoint, messages, config)
             .await;
         }
+        // llmsim handles engine summaries separately from the scripted turns.
+        if matches!(
+            config.metadata.get("purpose").map(String::as_str),
+            Some("compaction_summary" | "continuity_summary")
+        ) {
+            return self
+                .inner
+                .chat_completion_stream(endpoint, messages, config)
+                .await;
+        }
         if let Some(dir) = &self.steps {
-            let permit = dir.join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
+            let n = self.next.fetch_add(1, Ordering::Relaxed);
+            let permit = dir.join(n.to_string());
             let run = dir.join("run");
-            while !permit.is_file() && !run.is_file() {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            if !permit.is_file() && !run.is_file() {
+                // Unique per waiter. Dropping the future on cancellation removes
+                // its marker without clobbering another session's status.
+                let _marker = tempfile::Builder::new()
+                    .prefix(&format!("waiting-for-{n}."))
+                    .tempfile_in(dir)
+                    .map_err(|err| tracing::warn!(?permit, %err, "cannot mark simulation wait"));
+                tracing::info!(?permit, "waiting for simulation permit");
+                while !permit.is_file() && !run.is_file() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
         }
         let stream = self
@@ -215,6 +235,57 @@ impl ChatDriver for Simulation {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[tokio::test]
+    async fn engine_calls_skip_permits_and_event_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Simulation {
+            inner: LlmSimDriver::new(LlmSimConfig::fixed("summary")),
+            steps: Some(dir.path().into()),
+            next: AtomicUsize::new(1),
+            delay: Duration::from_secs(30),
+        };
+        let endpoint = ProviderEndpoint::default();
+        for purpose in [
+            "completion_review",
+            "compaction_summary",
+            "continuity_summary",
+        ] {
+            let mut config = LlmCallConfig::default();
+            config.metadata.insert("purpose".into(), purpose.into());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut stream = driver
+                    .chat_completion_stream(&endpoint, vec![], &config)
+                    .await
+                    .unwrap();
+                stream.next().await.unwrap().unwrap();
+            })
+            .await
+            .expect("engine calls must not wait for a user step");
+            assert_eq!(driver.next.load(Ordering::Relaxed), 1);
+        }
+
+        let config = LlmCallConfig::default();
+        let call = driver.chat_completion_stream(&endpoint, vec![], &config);
+        let mut call = Box::pin(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        let marker = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            marker
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("waiting-for-1.")
+        );
+        drop(call);
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn every_script_has_a_repeatable_side_effect_free_tail() {

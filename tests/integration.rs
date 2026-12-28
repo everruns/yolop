@@ -4334,6 +4334,8 @@ fn simulation_coding_journey_agrees_across_terminals_and_acp() {
             version,
         );
         assert_eq!(acp.init["result"]["protocolVersion"], version);
+        let auth = &acp.init["result"]["authMethods"];
+        assert!(auth.is_null() || auth == &serde_json::json!([]), "{auth}");
         if version == 1 {
             assert_eq!(acp.prompt["result"]["stopReason"], "end_turn");
         }

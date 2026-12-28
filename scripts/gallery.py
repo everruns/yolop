@@ -45,7 +45,7 @@ def play(args, journey):
             steps = root / "steps"
             steps.mkdir()
             command.extend(["--simulation-steps", steps])
-            print(f"In another terminal run: cd {steps} && touch 1   (then touch 2, or touch run)")
+            print(f"In another terminal run: cd {steps} && touch 1   (ls shows waiting-for-N markers, touch run releases all)")
         print(f"{journey} · {task}\nThe model is scripted. Commands run locally in {workspace}.", flush=True)
         result = subprocess.run(command, cwd=workspace, env=env, check=False)
         if result.returncode or journey != "resume":

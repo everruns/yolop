@@ -245,15 +245,12 @@ pub fn spawn_tui_llmsim_with_settings(
     let cols = options.cols;
     let session_dir = tempfile::tempdir().expect("session tempdir");
     let home = tempfile::tempdir().expect("home tempdir");
-    if options.simulation.is_none() {
-        for settings_dir in [
-            home.path().join(".config/yolop"),
-            home.path().join("Library/Application Support/yolop"),
-        ] {
-            std::fs::create_dir_all(&settings_dir).expect("create settings dir");
-            std::fs::write(settings_dir.join("settings.toml"), settings_toml)
-                .expect("write settings");
-        }
+    for settings_dir in [
+        home.path().join(".config/yolop"),
+        home.path().join("Library/Application Support/yolop"),
+    ] {
+        std::fs::create_dir_all(&settings_dir).expect("create settings dir");
+        std::fs::write(settings_dir.join("settings.toml"), settings_toml).expect("write settings");
     }
     let pty_system = NativePtySystem::default();
     let pair = pty_system

@@ -113,6 +113,10 @@ reauthentication.
 
 ### Local setup page (on by default)
 
+With `--simulate`, the server advertises no authentication methods, never
+starts setup, and rejects login and logout so a rehearsal cannot change
+stored credentials through ACP authentication.
+
 Stable ACP has no secure input surface: the client owns every field, and the
 only agent-initiated ask is a permission request, a fixed option list that
 Yolop does not use.

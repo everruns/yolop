@@ -1184,7 +1184,9 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         // has no other way to connect an API-key provider. The flag turns it off
         // for one run; the setting turns it off for every editor launch, which
         // is what matters when the editor owns the spawn arguments.
-        let setup_page = !cli.no_acp_setup_page && settings.snapshot().acp_setup_page_enabled();
+        let setup_page = !cli.simulation.enabled()
+            && !cli.no_acp_setup_page
+            && settings.snapshot().acp_setup_page_enabled();
         return editor::acp::run_stdio(
             provider,
             provider_was_explicit,
