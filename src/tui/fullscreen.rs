@@ -215,7 +215,7 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
         col {
             grow(1) { node(transcript_view(transcript, &transcript_probe)) }
             fixed(preview_height) { node(preview_view(preview_line)) }
-            fixed(1) { node(message_rule(&state)) }
+            fixed(1) { node(message_rule(&state, main_area.width)) }
             fixed(input_height) { node(composer_row(&app.composer, &input_probe)) }
             fixed(render::STATUS_SEPARATOR_HEIGHT) { node(status_rule()) }
             fixed(status_rows) { node(Text::new(status.lines.clone())) }
@@ -373,10 +373,10 @@ fn preview_view(line: Option<Line<'static>>) -> Element {
 
 /// The blue message separator — a [`Rule`] whose title is the composer hint (or
 /// the busy "thinking" indicator), filled out with `─` in accent blue.
-fn message_rule(state: &super::ViewState) -> Element {
+fn message_rule(state: &super::ViewState, width: u16) -> Element {
     element(
         Rule::new()
-            .title(render::message_separator_title(state))
+            .title(render::message_separator_title(state, width))
             .style(Style::default().fg(ACCENT_BLUE)),
     )
 }

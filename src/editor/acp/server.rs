@@ -1048,7 +1048,7 @@ async fn replay_session_history(
         .events()
         .await
         .map_err(|e| internal_error(format!("load session history: {e}")))?;
-    let mut translator = Translator::for_replay();
+    let mut translator = Translator::for_replay(session.model.provider_name());
     for event in events {
         if event.session_id != session.handles.session_id {
             continue;
@@ -2140,6 +2140,7 @@ async fn run_prompt_once(
     });
 
     let mut translator = Translator::new();
+    translator.provider = session.model.provider_name();
     let mut cancelled = false;
 
     loop {
@@ -2207,6 +2208,13 @@ async fn run_prompt_once(
         Ok(Ok(result)) if result.success => (StopReason::EndTurn, Some(result)),
         Ok(Ok(result)) => {
             if let Some(error) = &result.error {
+                if let Some(action) = translator.recovery.filter(|action| action.explains(error)) {
+                    // The actionable message was already emitted by the translator.
+                    // Keep the v2 error stop reason, without a second chat bubble.
+                    let mut result = result;
+                    result.error = Some(action.editor().into());
+                    return (StopReason::EndTurn, Some(result));
+                }
                 if let Some(exhaustion) =
                     crate::runtime::credit_exhaustion::CreditExhaustion::detect(error)
                 {
@@ -2339,6 +2347,7 @@ fn forward_event(
     if translator.has_seen(event) {
         return;
     }
+    translator.terminal_updates = matches!(peer.link, PeerLink::V2(_));
     peer.before_event(acp_id, event);
     for update in translator.on_event(event) {
         peer.session_update(acp_id, update);

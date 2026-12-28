@@ -1,5 +1,19 @@
 # Knowledge Log
 
+## 2026-12-28, Direct answers, shell output and pipelines
+
+- [Model list](specs/model-list.md) covers switching away from an unconfigured provider.
+- [Presentation](specs/presentation.md) covers foreground answers and piped prompts.
+- [ACP](specs/acp.md) and [interaction journeys](specs/interaction-journeys.md)
+  distinguish a live shell preview from a completed result.
+
+## 2026-12-28, Rehearse terminal and Paseo interactions
+
+- [Interaction journeys](specs/interaction-journeys.md) and [ACP](specs/acp.md)
+  cover terminal traces, editor replay and real Paseo timeline checks.
+- [Presentation](specs/presentation.md) and [steering](specs/steering.md)
+  describe inline details and scoped cancellation.
+
 ## 2026-12-28, GPT-6.2 model conventions
 
 - [Model list](specs/model-list.md): GPT-6.2 Sol is the current default and GPT-6.2 Astra the capable alternative in setup and suggestions. Saved explicit IDs and GPT-6 Luna evaluation policies remain unchanged. Full capability metadata follows the published Everruns profile registry.

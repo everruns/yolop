@@ -6,10 +6,21 @@ description: Defines observable outcomes for terminal and editor sessions across
 
 # Interaction journeys
 
+Evaluate each surface on its own terms. For a pipeline, check the exact
+stdout, stderr and exit code independently. For a terminal, read the screen
+before sending the next key. For Paseo Desktop, expand a running command,
+check its output, stop it, and send another prompt in the same thread.
+
 A journey passes when the user can tell what happened, what remains active
 and what the next input will do. The simulated model has fixed answers.
 A sentence such as "I applied the correction" is never evidence of delivery.
 Check input receipts, tool events and restored state independently.
+
+Exercise first-run and logout without a preselected simulator. A clean
+terminal must accept a provider selection, persist menu edits and complete
+the first turn. When a saved endpoint stops responding, logout and a new
+selection must work in that thread and after restart. Verify settings from
+outside the running process.
 
 ## Design references
 
@@ -43,7 +54,7 @@ delivery, wrong input target, silent data loss or a busy state after settlement.
 | inspect | Type a draft, open Ctrl+P and choose /context. Let a tool finish. Escape returns to the intact draft. | Keep the tool lifecycle valid while an editor inspects local state. No transcript replacement or forced focus. |
 | recover | Trigger a provider failure. Explain the cause and a valid action. Retry without duplicate work. Do not supply credentials to a simulation. | Visible recovery text and a settled request. The next prompt can proceed. |
 | resume | Quit after the first answer. Reopen the same session. Prior turns appear once, with no stale activity. Send a new message. | Load v1 or resume v2 from start. v2 replay completes before current state. Compare durable IDs and outcomes. |
-| background | Start a detached check. Inspect /background and type while it runs. Observe its outcome separately from foreground work. | Distinguish foreground idle from task completion. Close tears down remaining work. |
+| background | Start a detached check. Inspect /tasks and type while it runs. Observe its outcome separately from foreground work. | Distinguish foreground idle from task completion. Close tears down remaining work. |
 
 [Steering](steering.md), [terminal workflows](terminal-workflows.md) and
 [ACP](acp.md) own the precise host differences. The editor owns its draft and
@@ -82,3 +93,13 @@ The targeted suites cover deeper invariants. Run these filters against the yolop
 These checks cover parts of each journey. Keep recorded observations of
 unexercised transitions separate from automated results. An editor wire test
 cannot establish that a person can discover an action in the editor.
+
+## Rehearsal
+
+Run [interaction_lab.py](../../scripts/interaction_lab.py) against a built
+binary. The nightly workflow rotates seeds and retains synthetic traces on
+failure. The terminal observer reads tmux frames. The ACP observer checks
+wire messages, including v2 receipt identity across duplicate submissions.
+The resume check requires one copy of each restored answer. Keep shortcuts
+out of gallery `--challenge` prompts so discovery can be observed separately.
+See [simulation](../../docs/simulation.md) for commands and client checks.

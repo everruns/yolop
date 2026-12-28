@@ -239,13 +239,14 @@ impl Session {
     }
 
     pub(crate) async fn inspect_child_transcript(&self, child: SessionId) -> Result<String> {
+        let provider = self.model.provider_name();
         let events = self.handles.host.session_events(child).await?;
         let lines = events
             .iter()
             .rev()
             .take(200)
             .rev()
-            .flat_map(lines_for_replayed_event)
+            .flat_map(|event| lines_for_replayed_event(event, &provider))
             .map(|line| format!("{}: {}", line.author.label(), bounded(&line.text)))
             .collect::<Vec<_>>()
             .join("\n\n");

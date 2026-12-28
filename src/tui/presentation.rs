@@ -31,6 +31,7 @@ pub(crate) struct CompactWorkPresentation<'a> {
     pub outcome: CompactWorkOutcome,
     pub activity: &'a str,
     pub action_count: usize,
+    pub has_details: bool,
     pub elapsed_secs: u64,
     pub expanded: bool,
 }
@@ -38,21 +39,24 @@ pub(crate) struct CompactWorkPresentation<'a> {
 impl CompactWorkPresentation<'_> {
     pub(crate) fn summary(&self) -> String {
         let elapsed = compact_elapsed(self.elapsed_secs);
-        let actions = if self.action_count == 1 {
-            "1 action".to_string()
-        } else {
-            format!("{} actions", self.action_count)
+        let actions = match self.action_count {
+            0 => String::new(),
+            1 => " · 1 action".into(),
+            n => format!(" · {n} actions"),
         };
         let body = match self.outcome {
             CompactWorkOutcome::Active => {
-                format!("◒ {} · {actions} · {elapsed}", self.activity)
+                format!("◒ {}{actions} · {elapsed}", self.activity)
             }
-            CompactWorkOutcome::Completed => format!("✓ Worked for {elapsed} · {actions}"),
-            CompactWorkOutcome::Failed => format!("✗ Failed after {elapsed} · {actions}"),
+            CompactWorkOutcome::Completed => format!("✓ Worked for {elapsed}{actions}"),
+            CompactWorkOutcome::Failed => format!("✗ Failed after {elapsed}{actions}"),
             CompactWorkOutcome::Cancelled => {
-                format!("■ Cancelled after {elapsed} · {actions}")
+                format!("■ Cancelled after {elapsed}{actions}")
             }
         };
+        if !self.has_details {
+            return body;
+        }
         let hint = if self.expanded {
             "Ctrl+O collapse"
         } else {
@@ -72,6 +76,14 @@ fn compact_elapsed(secs: u64) -> String {
     format!("{}h{:02}m", secs / 3_600, (secs % 3_600) / 60)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cancel {
+    Unavailable,
+    Available,
+    Confirm,
+    Stopping,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PresentationState {
     pub command_prefix: bool,
@@ -82,6 +94,8 @@ pub(crate) struct PresentationState {
     pub startup: StartupPresentation,
     pub stream_preview: Option<StreamPreview>,
     pub busy: bool,
+    pub cancel: Cancel,
+    pub queue_only: bool,
     /// Compact work owns the live activity row inside the transcript, so the
     /// composer separator must not repeat the same status a second time.
     pub compact_work: bool,
@@ -214,34 +228,71 @@ impl StreamKind {
 }
 
 impl PresentationState {
-    pub(crate) fn composer_hint(&self) -> String {
+    /// Add whole actions in priority order. Never leave half a shortcut at the edge.
+    pub(crate) fn composer_hint(&self, width: usize) -> String {
         if self.command_prefix {
-            return "Ctrl+X: d changes · f find · p panel/composer · Esc cancel".into();
+            return "Esc cancel · d changes · f find · p panel/composer".into();
         }
-        let mut hint = if self.busy {
-            format!("Enter to steer · {} pending", self.queued_messages)
-        } else {
-            "Enter to send".into()
+        let mut hint = String::new();
+        let mut add = |part: &str| {
+            let separator = if hint.is_empty() { "" } else { " · " };
+            if hint.chars().count() + separator.chars().count() + part.chars().count() <= width {
+                hint.push_str(separator);
+                hint.push_str(part);
+            }
         };
+        if self.busy {
+            match self.cancel {
+                Cancel::Confirm => add(if width >= 32 {
+                    "Esc again to cancel current turn"
+                } else {
+                    "Esc again"
+                }),
+                Cancel::Stopping => add("Cancelling"),
+                _ => {}
+            }
+            // Keep the two actions together before adding optional counts.
+            let narrow = width < 36;
+            add(match (self.queue_only, narrow) {
+                (true, true) => "Enter queue",
+                (false, true) => "Enter steer",
+                (true, false) => "Enter to queue",
+                (false, false) => "Enter to steer",
+            });
+            if self.cancel == Cancel::Available {
+                add(if width >= 36 && self.queued_messages == 0 {
+                    "Esc twice to cancel"
+                } else {
+                    "Esc twice"
+                });
+            }
+            if self.queued_messages > 0 {
+                add(&format!("{} pending", self.queued_messages));
+            }
+        } else {
+            add("Enter to send");
+            if self.failure_available {
+                add("/recover");
+            }
+        }
         if self.draft_attachments > 0 {
-            hint.push_str(&format!(
-                " · {} attachments (/attachments)",
+            add(&format!(
+                "{} attachments (/attachments)",
                 self.draft_attachments
             ));
         }
         if self.attention_unread > 0 {
-            hint.push_str(&format!(" · /attention {} new", self.attention_unread));
+            add(&format!("/attention {} new", self.attention_unread));
         }
-        if self.failure_available && !self.busy {
-            hint.push_str(" · /recover");
-        }
-        if self.changes_open {
-            hint.push_str(" · Ctrl+X P changes");
+        add(if self.changes_open {
+            "Ctrl+X P changes"
         } else {
-            hint.push_str(" · Ctrl+P actions");
-        }
+            "Ctrl+P actions"
+        });
+        add("Shift-Enter for newline");
         hint
     }
+
     pub(crate) fn startup_lines(&self) -> Vec<PresentedStartupLine> {
         let mut lines = Vec::new();
         if let Some(repository) = &self.startup.repository {
@@ -675,6 +726,8 @@ mod tests {
             },
             stream_preview: None,
             busy: false,
+            cancel: Cancel::Unavailable,
+            queue_only: false,
             compact_work: false,
             queued_messages: 0,
             turn_activity: None,
@@ -700,11 +753,30 @@ mod tests {
     }
 
     #[test]
+    fn composer_prioritizes_actions_and_confirmation_in_narrow_windows() {
+        let mut p = state();
+        assert!(p.composer_hint(90).contains("Shift-Enter for newline"));
+        p.busy = true;
+        p.cancel = Cancel::Available;
+        p.queued_messages = 2;
+        assert_eq!(p.composer_hint(23), "Enter steer · Esc twice");
+        p.queue_only = true;
+        assert!(
+            p.composer_hint(40)
+                .contains("Enter to queue · Esc twice · 2 pending")
+        );
+        p.cancel = Cancel::Confirm;
+        assert_eq!(p.composer_hint(12), "Esc again");
+        assert!(!p.composer_hint(80).contains("Esc twice"));
+    }
+
+    #[test]
     fn compact_work_summary_covers_live_expanded_and_terminal_states() {
         let live = CompactWorkPresentation {
             outcome: CompactWorkOutcome::Active,
             activity: "Running tests",
             action_count: 3,
+            has_details: true,
             elapsed_secs: 75,
             expanded: false,
         };

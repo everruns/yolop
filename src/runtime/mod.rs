@@ -4019,6 +4019,7 @@ impl CommandDispatch for RuntimeCommandDispatch {
 /// store or every driver is constructed without a key.
 struct YolopProviderStore {
     provider: Arc<std::sync::RwLock<ProviderChoice>>,
+    agent_driver: std::sync::OnceLock<DriverId>,
     settings: Arc<SettingsStore>,
 }
 
@@ -4069,11 +4070,7 @@ impl everruns_core::ProviderStore for YolopProviderStore {
             self.settings.refresh_codex_auth_from_disk_checked()?;
         }
 
-        // No stored credentials means there is nothing to configure the driver
-        // with. `None` is the documented signal for "selected but not configured
-        // yet": the provider stays constructible so configuration commands still
-        // run, and provider operations fail locally at the credential boundary
-        // instead of sending an empty key and surfacing a remote 401.
+        // Selection is independent of credentials, including during onboarding.
         let selected = self.selection();
         let resolved = if selected.as_ref().is_some_and(|model| {
             model.provider_key() == *provider
@@ -4092,7 +4089,15 @@ impl everruns_core::ProviderStore for YolopProviderStore {
                 .filter(|model| model.provider_key() == *provider)
         };
         let Some(resolved) = resolved else {
-            return Ok(None);
+            // The engine revalidates the registered agent's original driver
+            // even after /setup switches the live model. Keep that driver
+            // constructible without retaining a logged-out key or endpoint.
+            return Ok(self
+                .agent_driver
+                .get()
+                .filter(|driver| driver.to_string() == provider.as_str())
+                .cloned()
+                .map(everruns_contracts::ProviderConfig::new));
         };
         if resolved.provider_type == DriverId::LlmSim {
             return Ok(None);
@@ -4503,11 +4508,11 @@ pub async fn build_with_options(
     event_bus_typed.seed_replayed(active_events).await;
     let provider_state = Arc::new(std::sync::RwLock::new(provider.clone()));
     let runtime_cell = Arc::new(std::sync::OnceLock::new());
-    let provider_store: Arc<dyn everruns_core::host::RuntimeProviderStore> =
-        Arc::new(YolopProviderStore {
-            provider: provider_state.clone(),
-            settings: settings.clone(),
-        });
+    let provider_store = Arc::new(YolopProviderStore {
+        agent_driver: Default::default(),
+        provider: provider_state.clone(),
+        settings: settings.clone(),
+    });
     // Assignment changes this process makes for a coordinator hosted elsewhere
     // (this session is its thread) reach that coordinator through its inbox.
     let task_registry: Arc<dyn SessionTaskRegistry> = Arc::new(
@@ -5200,16 +5205,12 @@ pub async fn build_with_options(
         .map_err(|_| anyhow!("catalog initialized twice"))?;
 
     let mut driver_registry = model_driver_registry.clone();
-    let llmsim_config = options.llmsim_override.unwrap_or_else(|| {
-        LlmSimConfig::fixed("I'm running in offline mode (llmsim, no API key set). Set ANTHROPIC_API_KEY or OPENAI_API_KEY for real responses.")
-            .with_model("llmsim-yolop")
-    });
-    driver_registry.register_provider(
+    driver_registry.register_provider(options.simulation.provider().unwrap_or_else(|| {
         options
-            .simulation
-            .provider()
-            .unwrap_or_else(|| everruns_llmsim::llm_sim_provider(llmsim_config)),
-    )?;
+            .llmsim_override
+            .map(everruns_llmsim::llm_sim_provider)
+            .unwrap_or_else(crate::simulation::offline_provider)
+    }))?;
     let mcp_auth: Arc<dyn McpAuthProvider> =
         Arc::new(StoredMcpAuthProvider::new(connections.clone()));
     let services = everruns::hosting::services::HostServices::new()
@@ -5312,6 +5313,18 @@ pub async fn build_with_options(
         .as_ref()
         .map(|behavior| behavior.model.clone())
         .unwrap_or_else(|| default_model.model_spec());
+    // On resume the registered agent may predate the current selection.
+    // Only remember a known driver identity, never its configuration.
+    if let Some(driver) = model_driver_registry
+        .registered_providers()
+        .into_iter()
+        .find(|driver| driver.to_string() == selection.provider.as_str())
+    {
+        provider_store
+            .agent_driver
+            .set(driver)
+            .expect("one agent per provider store");
+    }
     let native_agent = everruns::Agent::builder()
         .name("Yolop")
         .instructions(&instructions)
@@ -5699,6 +5712,7 @@ mod tests {
             reasoning_effort: None,
         };
         let store = YolopProviderStore {
+            agent_driver: Default::default(),
             provider: Arc::new(std::sync::RwLock::new(choice)),
             settings: settings.clone(),
         };
@@ -5751,6 +5765,7 @@ mod tests {
         let path = temp.path().join("settings.toml");
         let settings = Arc::new(SettingsStore::open(path.clone()));
         let store = YolopProviderStore {
+            agent_driver: Default::default(),
             provider: Arc::new(RwLock::new(ProviderChoice::Codex {
                 model: "gpt-5.3-codex".to_string(),
                 reasoning_effort: None,
@@ -5990,6 +6005,22 @@ mod tests {
             "missing Codex login should recommend setup"
         );
         assert_eq!(built.model.provider_name(), "codex");
+        let setup = built
+            .handles
+            .session
+            .run_command("setup", Some("provider llmsim"))
+            .await
+            .unwrap();
+        assert!(setup.success, "{}", setup.message);
+        let answer = built
+            .handles
+            .run_checkpointed_turn(built.model.input_message("Hello"))
+            .await
+            .unwrap();
+        assert!(
+            answer.success && answer.response.contains("offline mode"),
+            "{answer:?}"
+        );
     }
 
     /// Memory has no hard gate: `remember` writes straight to the user store.
@@ -9740,6 +9771,7 @@ mod tests {
         };
         settings.save_chatgpt_login(None, auth).unwrap();
         let store = YolopProviderStore {
+            agent_driver: Default::default(),
             provider: Arc::new(RwLock::new(choice)),
             settings,
         };

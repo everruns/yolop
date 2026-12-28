@@ -497,6 +497,24 @@ Re-running updates Yolop-owned fields while preserving user `env` values and
 unknown extension fields. Pass `--force` to replace the whole document. Restart
 Buzz Desktop after changing the harness so it is rediscovered.
 
+### Paseo timeline checks
+
+Run [paseo_smoke.py](../../scripts/paseo_smoke.py) with the Paseo CLI on PATH.
+The desktop configuration export writes only to a new file.
+Foreground bash can emit one cleaned preview of up to 512 bytes from the first
+read unless output is silent. V1 shows this in the running tool card and
+replaces it at completion. V2 associates it with the matching terminal and
+prefers the captured result on completion. A replay skips the v1 preview. In v1, each
+completed bash call includes a snapshot of stdout and stderr, bounded to
+32 KiB per stream with an explicit truncation marker. V2 uses its own terminal
+updates and avoids duplicating that snapshot in the call.
+
+The CLI and a private daemon exercise the installed provider and the timeline
+that feeds the app. Verify message text and tool outcomes independently of
+request completion. A simulated authentication error offers a retry in the
+same thread without sending the user through setup. ACP v1 ends that request
+with `end_turn`. ACP v2 reports an idle state with an error.
+
 ### Real-life testing in an editor
 
 Configure Zed to launch yolop as a custom agent:

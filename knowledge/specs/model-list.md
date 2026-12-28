@@ -88,6 +88,11 @@ The terminal provider field opens setup. Browsing another provider leaves
 the live model alone until confirmation. A model missing from a supported
 catalog fails selection and leaves the previous selection intact.
 
+After setup or logout, the first command and turn must work with the new
+selection even if the session's original provider lacks credentials. Retain
+only the registered driver identity for engine validation. Never preserve
+an old token or endpoint to keep the session usable.
+
 ### CLI administration
 
 `yolop config` is a `CliCapability` available both detached and through the

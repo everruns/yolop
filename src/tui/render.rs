@@ -2295,40 +2295,44 @@ pub(crate) fn draw_input_cursor(f: &mut Frame<'_>, area: Rect, app: &App) {
     }
 }
 
-pub(crate) fn message_separator_title(state: &ViewState) -> Line<'static> {
-    if state.presentation.command_prefix {
-        return Line::from(state.presentation.composer_hint());
+pub(crate) fn message_separator_title(state: &ViewState, width: u16) -> Line<'static> {
+    let p = &state.presentation;
+    let budget = usize::from(width.saturating_sub(2));
+    let mut spans = vec![];
+    let mut available = budget;
+    if !p.command_prefix
+        && let Some(activity) = p.activity_text()
+    {
+        let title = thinking_title(state.busy_frame, activity, p.turn_elapsed_secs);
+        // Expanded mode has no activity row. Reserve space for immediate controls.
+        let reserve = if p.queued_messages > 0 || p.cancel == super::presentation::Cancel::Confirm {
+            50
+        } else {
+            36
+        };
+        if usize::from(title.width()) + reserve <= budget {
+            available -= usize::from(title.width());
+            spans = title.spans;
+        }
     }
-    if let Some(activity) = state.presentation.activity_text() {
-        return thinking_title(
-            state.busy_frame,
-            activity,
-            state.presentation.turn_elapsed_secs,
-            state.presentation.queued_messages,
-        );
-    }
-    Line::from(vec![
-        Span::styled("─── ", Style::default().fg(ACCENT_BLUE)),
-        Span::styled(
-            format!(
-                "({}, {} for newline) ",
-                state.presentation.composer_hint(),
-                newline_shortcut_hint()
-            ),
-            Style::default().fg(super::fullscreen::yolop_theme().muted),
-        ),
-    ])
-}
-
-pub(crate) fn newline_shortcut_hint() -> &'static str {
-    "Shift-Enter"
+    let style = if p.cancel == super::presentation::Cancel::Confirm {
+        Style::default()
+            .fg(ACCENT_GOLD)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(super::fullscreen::yolop_theme().muted)
+    };
+    spans.push(Span::styled(
+        format!(" {} ", p.composer_hint(available)),
+        style,
+    ));
+    Line::from(spans)
 }
 
 pub(crate) fn thinking_title(
     frame: u64,
     activity: &str,
     elapsed_secs: Option<u64>,
-    queued_messages: usize,
 ) -> Line<'static> {
     // tuika's ASCII line spinner, one step every other frame. A host that
     // honours reduced motion passes a fixed frame.
@@ -2352,15 +2356,6 @@ pub(crate) fn thinking_title(
             Style::default().fg(super::fullscreen::yolop_theme().dim),
         ));
     }
-    let queue_hint = if queued_messages == 0 {
-        " (Enter to queue · Esc twice to cancel) ".to_string()
-    } else {
-        format!(" ({queued_messages} queued · Enter to queue · Esc twice to cancel) ")
-    };
-    spans.push(Span::styled(
-        queue_hint,
-        Style::default().fg(super::fullscreen::yolop_theme().dim),
-    ));
     Line::from(spans)
 }
 
@@ -2379,7 +2374,7 @@ pub(crate) fn draw_message_separator(f: &mut Frame<'_>, area: Rect, state: &View
     draw_separator(
         f,
         area,
-        message_separator_title(state),
+        message_separator_title(state, area.width),
         Style::default().fg(ACCENT_BLUE),
     );
 }

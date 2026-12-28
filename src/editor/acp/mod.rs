@@ -2213,12 +2213,12 @@ mod tests {
         .await;
 
         let text = run.assistant_text();
-        assert!(
-            text.contains("authentication failed")
-                && text.contains("cannot be entered securely over ACP"),
-            "expected actionable authentication recovery, got: {text}"
+        assert_eq!(
+            text.trim(),
+            crate::interaction::Recovery::Simulated.editor()
         );
-        assert!(!text.contains("contact support"));
+        assert!(text.contains("Send another prompt"));
+        assert!(!text.contains("credentials"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

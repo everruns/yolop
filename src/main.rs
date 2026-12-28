@@ -13,6 +13,7 @@ mod editor;
 mod event_usage;
 mod exec;
 mod extensions;
+mod interaction;
 mod models;
 mod runtime;
 mod session_state;
@@ -142,7 +143,7 @@ struct Cli {
     #[arg(long, value_name = "MS", conflicts_with = "acp", value_parser = clap::value_parser!(u64).range(0..=60000))]
     mcp_readiness_ms: Option<u64>,
 
-    /// Run a single prompt non-interactively and print the result. Useful for CI smoke tests.
+    /// Print one answer. Use -p - to read the prompt from a pipe or redirected file.
     #[arg(short = 'p', long)]
     print: Option<String>,
 
@@ -234,9 +235,8 @@ struct Cli {
 
     /// Retain narration and tool output as ordinary transcript rows.
     ///
-    /// Compact work is enabled by default in the fullscreen TUI. Press Ctrl+O
-    /// to expand or collapse each turn's retained work details. Fullscreen only
-    /// because inline scrollback cannot repaint a previously published accordion.
+    /// Fullscreen only. By default Ctrl+O expands the latest work in fullscreen
+    /// or opens its details in a temporary panel with --inline.
     #[arg(
         long = "no-compact-work",
         default_value_t = true,
@@ -1210,6 +1210,18 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         .await;
     }
 
+    if let Some(prompt) = &mut cli.print {
+        if prompt == "-" {
+            if io::stdin().is_terminal() {
+                anyhow::bail!("pipe a prompt into yolop -p - or pass the prompt after -p");
+            }
+            *prompt = io::read_to_string(io::stdin().lock()).context("read prompt from stdin")?;
+        }
+        if prompt.trim().is_empty() && cli.images.is_empty() {
+            anyhow::bail!("empty prompt. Pass text after -p or pipe it into yolop -p -");
+        }
+    }
+
     // Only the interactive TUI can apply terminal-side commands (overlays,
     // transcript clear, quit), so only it enables `ClientCommandsCapability`.
     // `--print` is one-shot and never dispatches them.
@@ -1305,6 +1317,11 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     if let Some(prompt) = cli.print {
         let image_parts = tui::input::image_input::load_image_parts(&cli.images)?;
         return run_print_mode(runtime, prompt, image_parts, cli.trajectory_out).await;
+    }
+    let mut runtime = runtime;
+    // An explicit offline launch is already configured for its intended use.
+    if matches!(cli.provider, Some(ProviderArg::Sim)) && runtime.model.provider_name() == "llmsim" {
+        runtime.startup.setup_recommended = false;
     }
     let pending_images = tui::input::image_input::load_image_parts(&cli.images)?;
     run_tui(
@@ -2729,7 +2746,9 @@ async fn run_print_mode(
                 ));
             }
         }
-        print_final_output(&turn.output);
+        if turn.result.success {
+            print_final_output(&turn.output);
+        }
         if let Some(error) = completion_error {
             write_trajectory_if_requested(&handles, &model, trajectory_out.as_deref()).await;
             handles.flush_trace_exporters().await;
@@ -2917,7 +2936,7 @@ async fn collect_print_turn(
         retried.store(true, std::sync::atomic::Ordering::SeqCst);
         eprintln!("{notice}");
     };
-    let result = handles
+    let mut result = handles
         .run_turn_with_reasoning_recovery(model, input, scope.cancellation(), &notice)
         .await?;
     let retried = retried.load(std::sync::atomic::Ordering::SeqCst);
@@ -2960,13 +2979,30 @@ async fn collect_print_turn(
     if !result.success
         && let Some(err) = &result.error
     {
-        eprintln!(
-            "turn error: {}",
-            runtime::session::turn_failure_message(err)
+        // main prints the returned error once. Never echo the raw provider
+        // payload after sanitizing it or send an apology down a pipe.
+        let recovery = answer_events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.data {
+                everruns_core::EventData::OutputMessageCompleted(data) => Some(data),
+                _ => None,
+            })
+            .and_then(|data| interaction::Recovery::for_output(data, &model.provider_name()));
+        result.error = Some(
+            if let Some(action) = recovery.filter(|action| action.explains(err)) {
+                action.cli().into()
+            } else {
+                let mut message = runtime::session::turn_failure_message(err);
+                for hint in
+                    runtime::session::turn_failure_hints(err, model.reasoning_effort().as_deref())
+                {
+                    message.push('\n');
+                    message.push_str(&hint);
+                }
+                message
+            },
         );
-        for hint in runtime::session::turn_failure_hints(err, model.reasoning_effort().as_deref()) {
-            eprintln!("{hint}");
-        }
     }
     Ok(PrintTurn {
         result,

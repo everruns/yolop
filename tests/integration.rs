@@ -892,6 +892,57 @@ fn config_and_data_dir_environment_overrides_move_the_global_footprint() {
 }
 
 #[test]
+fn piped_prompt_preserves_lines_and_keeps_failures_off_stdout() {
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let trajectory = tmp.path().join("prompt.json");
+    let run = |scenario: &str, input: &str| {
+        let mut child = yolop_command()
+            .current_dir(tmp.path())
+            .args(["--simulate", scenario, "-p", "-", "--trajectory-out"])
+            .arg(&trajectory)
+            .arg("--session-dir")
+            .arg(tmp.path().join("sessions"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let empty = run("conversation", " \n");
+    assert!(!empty.status.success() && empty.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("empty prompt"));
+    assert!(!trajectory.exists());
+
+    let prompt = "Check expiry\nInclude the boundary case.";
+    let answer = run("conversation", prompt);
+    assert!(answer.status.success(), "{answer:?}");
+    assert!(String::from_utf8_lossy(&answer.stdout).contains("The sample session expires"));
+    let trace: serde_json::Value = serde_json::from_slice(&fs::read(&trajectory).unwrap()).unwrap();
+    assert_eq!(trace["steps"][0]["message"], prompt);
+
+    let failure = run("provider-failure", prompt);
+    assert!(!failure.status.success() && failure.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&failure.stderr);
+    assert_eq!(
+        diagnostic
+            .matches("Simulated authentication failure")
+            .count(),
+        1,
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("Invalid provider credentials"));
+}
+
+#[test]
 fn llmsim_print_smoke() {
     // The llmsim provider needs no API key and returns deterministic output.
     // We point --session-dir at a temp dir so the test never touches the
@@ -4422,7 +4473,7 @@ fn simulation_inspect_steer_cancel_then_continue() {
     tui.write_input(b"\r");
     visible(&mut tui, "1 pending");
     tui.write_input(b"\x1b");
-    visible(&mut tui, "Press Esc again to cancel current turn");
+    visible(&mut tui, "Esc again to cancel current turn");
     tui.write_input(b"\x1b");
     // The pending correction survives foreground cancellation. Release its
     // response before expecting idle, then require a distinct answer to Continue.
