@@ -1,0 +1,34 @@
+name: Offline interaction journeys
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  journeys:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: cargo build --locked --features yolop-yep/schema
+      - name: Exercise terminal and ACP sessions
+        run: python3 scripts/interaction_lab.py --seed "$GITHUB_RUN_NUMBER" --out "$RUNNER_TEMP/journeys"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: interaction-traces
+          path: ${{ runner.temp }}/journeys
+          retention-days: 5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Check the Paseo timeline
+        run: |
+          npm install --prefix "$RUNNER_TEMP/client" --ignore-scripts --no-audit --no-fund @getpaseo/cli@0.22.4
+          PATH="$RUNNER_TEMP/client/node_modules/.bin:$PATH" python3 scripts/paseo_smoke.py

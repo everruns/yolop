@@ -1,5 +1,18 @@
 # Knowledge Log
 
+## 2026-12-28, Direct answers, shell output and pipelines
+
+- [Presentation](specs/presentation.md) covers foreground answers and piped prompts.
+- [ACP](specs/acp.md) and [interaction journeys](specs/interaction-journeys.md)
+  distinguish a live shell preview from a completed result.
+
+## 2026-12-28, Rehearse terminal and Paseo interactions
+
+- [Interaction journeys](specs/interaction-journeys.md) and [ACP](specs/acp.md)
+  cover terminal traces, editor replay and real Paseo timeline checks.
+- [Presentation](specs/presentation.md) and [steering](specs/steering.md)
+  describe inline details and scoped cancellation.
+
 ## 2026-12-28, Provider setup and model recovery
 
 - [Model list](specs/model-list.md) and [ACP](specs/acp.md) describe local

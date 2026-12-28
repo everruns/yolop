@@ -279,10 +279,12 @@ impl Link {
                 .command_outcome
                 .map(|outcome| i64::from(outcome.exit_code))
                 .or(payload_exit);
-            let output = if streamed.is_empty() {
-                captured
-            } else {
+            // The foreground shell can emit just a preview before settling.
+            // Cancellation may leave that preview as the only output.
+            let output = if captured.is_empty() {
                 streamed
+            } else {
+                captured
             };
             let mut exit = json!({});
             if cancelled {

@@ -282,7 +282,7 @@ pub fn lines_for_event(event: &RuntimeEvent) -> Vec<ChatLine> {
             if data.tool_name == "bash"
                 && let Some(result) = result_value(data)
             {
-                append_bash_diagnostics(&mut lines, &result);
+                append_bash_output(&mut lines, &result);
             }
             if (data.tool_name == "edit_file" || data.tool_name == "ast_edit")
                 && let Some(diff) = extract_field(data, "diff")
@@ -334,17 +334,14 @@ fn format_duration_ms(ms: u64) -> String {
     format!("{}m{:02}s", secs / 60, secs % 60)
 }
 
-fn append_bash_diagnostics(lines: &mut Vec<ChatLine>, result: &Value) {
-    if let Some(stderr) = result
-        .get("stderr")
-        .and_then(Value::as_str)
-        .map(str::trim_end)
-        .filter(|stderr| !stderr.is_empty())
-    {
-        lines.push(ChatLine {
-            author: Author::Stderr,
-            text: format!("stderr:\n{stderr}"),
-        });
+fn append_bash_output(lines: &mut Vec<ChatLine>, result: &Value) {
+    for (label, author) in [("stdout", Author::ToolDetail), ("stderr", Author::Stderr)] {
+        if let Some(text) = crate::interaction::shell_stream(result, label) {
+            lines.push(ChatLine {
+                author,
+                text: format!("{label}:\n{text}"),
+            });
+        }
     }
 }
 
@@ -358,6 +355,12 @@ pub(crate) fn lines_for_replayed_event(event: &RuntimeEvent) -> Vec<ChatLine> {
             .collect(),
         EventData::OutputMessageCompleted(data) => {
             if data.message.role == RuntimeMessageRole::Agent {
+                if let Some(action) = crate::interaction::Recovery::for_output(data, "") {
+                    return vec![ChatLine {
+                        author: Author::Assistant,
+                        text: action.terminal().into(),
+                    }];
+                }
                 message_line(Author::Assistant, &data.message)
                     .into_iter()
                     .collect()

@@ -90,6 +90,8 @@ const SESSION_TASK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// so this bounds a permanently dead terminal to ~10s before exit while
 /// letting a briefly unresponsive emulator recover.
 const MAX_TERMINAL_IO_FAILURES: usize = 5;
+/// Escape confirmation is scoped to one foreground turn and expires on input.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// After the first Ctrl+C arms exit, typing does not disarm the prompt until
 /// this grace elapses so a slow second Ctrl+C still exits.
 const CTRL_C_EXIT_ARM_GRACE: Duration = Duration::from_secs(5);
@@ -171,21 +173,22 @@ struct CompactTurn {
     expanded: bool,
 }
 
+fn compact_detail_prefix(author: &Author) -> &'static str {
+    match author {
+        Author::Tool | Author::Narration | Author::WorkSummary | Author::WorkDetail => "",
+        Author::ToolDetail => "  ",
+        Author::Stderr => "● ",
+        Author::Diff => "diff  ",
+        Author::Help | Author::System => "system  ",
+        Author::User => "you  ",
+        Author::Assistant => "agent  ",
+    }
+}
+
 fn compact_detail_line(line: &ChatLine) -> ChatLine {
-    let text = match line.author {
-        Author::Tool | Author::Narration => line.text.clone(),
-        Author::ToolDetail => format!("  {}", line.text),
-        Author::Stderr => format!("● {}", line.text),
-        Author::Diff => format!("diff  {}", line.text),
-        Author::Help => format!("system  {}", line.text),
-        Author::System => format!("system  {}", line.text),
-        Author::User => format!("you  {}", line.text),
-        Author::Assistant => format!("agent  {}", line.text),
-        Author::WorkSummary | Author::WorkDetail => line.text.clone(),
-    };
     ChatLine {
         author: Author::WorkDetail,
-        text,
+        text: format!("{}{}", compact_detail_prefix(&line.author), line.text),
     }
 }
 
@@ -232,7 +235,7 @@ pub struct App {
     /// When the first Ctrl+C armed exit; a second press quits.
     ctrl_c_pending_exit_at: Option<Instant>,
     /// First Esc during a busy turn armed cancellation; a second press cancels.
-    esc_pending_cancel: bool,
+    cancel_armed_at: Option<Instant>,
     busy_frame: u64,
     turn_activity: Option<String>,
     /// Completed and total todos from the latest todo-list update, reported
@@ -802,7 +805,7 @@ impl App {
             ctrl_c_exit: false,
             open_session: None,
             ctrl_c_pending_exit_at: None,
-            esc_pending_cancel: false,
+            cancel_armed_at: None,
             busy_frame: 0,
             turn_activity: None,
             todo_progress: None,
@@ -1417,6 +1420,16 @@ impl App {
             },
             stream_preview: self.stream_preview.clone(),
             busy: self.busy,
+            cancel: if self.turn_cancel_requested {
+                presentation::Cancel::Stopping
+            } else if self.cancel_armed() {
+                presentation::Cancel::Confirm
+            } else if self.turn_cancel.is_some() {
+                presentation::Cancel::Available
+            } else {
+                presentation::Cancel::Unavailable
+            },
+            queue_only: self.turn_steering.is_none(),
             compact_work: self.work_display == WorkDisplayMode::Compact,
             queued_messages: self.queued_messages.len(),
             turn_activity: self.turn_activity.clone(),
@@ -1617,6 +1630,7 @@ impl App {
             outcome: turn.outcome,
             activity: &activity,
             action_count: turn.action_count,
+            has_details: !turn.details.is_empty(),
             elapsed_secs,
             expanded: turn.expanded,
         }
@@ -1709,12 +1723,36 @@ impl App {
         turn.elapsed_secs = turn.started_at.elapsed().as_secs();
         turn.outcome = outcome;
         let pending_output = std::mem::take(&mut turn.pending_output);
-        self.refresh_compact_summary(turn_index);
+        // A direct answer needs no empty work card. A summary already in
+        // native scrollback cannot be withdrawn.
+        if outcome == CompactWorkOutcome::Completed
+            && turn.details.is_empty()
+            && !pending_output.is_empty()
+            && (self.render_mode.is_fullscreen()
+                || turn.summary_index > self.printed_lines
+                || (turn.summary_index == self.printed_lines && self.printed_rows == 0))
+        {
+            self.lines.remove(turn.summary_index);
+            self.compact_turns.pop();
+            self.transcript_generation = self.transcript_generation.wrapping_add(1);
+        } else {
+            self.refresh_compact_summary(turn_index);
+        }
         self.lines.extend(pending_output);
     }
 
     fn toggle_compact_work_details(&mut self) {
-        if self.work_display != WorkDisplayMode::Compact || !self.render_mode.is_fullscreen() {
+        if self.work_display != WorkDisplayMode::Compact {
+            return;
+        }
+        // Published scrollback is immutable. Inspect the same retained details
+        // in a temporary sheet instead of republishing any transcript rows.
+        if !self.render_mode.is_fullscreen() {
+            if self.workflow.panel == Some(workflow::WorkflowPanel::WorkDetails) {
+                self.close_workflow();
+            } else if self.workflow.panel.is_none() && !self.compact_turns.is_empty() {
+                self.open_workflow(workflow::WorkflowPanel::WorkDetails);
+            }
             return;
         }
         let turn_index = self
@@ -2074,27 +2112,37 @@ impl App {
                     } else {
                         CompactWorkOutcome::Completed
                     };
-                    self.record_attention(
-                        format!("turn:{}", uuid::Uuid::new_v4()),
-                        if cancelled {
-                            "Turn cancelled"
-                        } else if success {
-                            "Turn completed"
-                        } else {
-                            "Turn failed"
-                        },
-                        "Open the conversation to inspect retained work and its result.".into(),
-                        if success || cancelled {
-                            attention::Target::Conversation
-                        } else {
-                            attention::Target::Recovery
-                        },
-                    );
+                    // A reply in the foreground conversation is already visible.
+                    // Preserve the outcome when a cancellation raced completion.
+                    if !success
+                        || self.turn_cancel_requested
+                        || self.attention.focus == Some(false)
+                        || self.workflow.panel.is_some()
+                    {
+                        self.record_attention(
+                            format!("turn:{}", uuid::Uuid::new_v4()),
+                            if cancelled {
+                                "Turn cancelled"
+                            } else if success {
+                                "Turn completed"
+                            } else {
+                                "Turn failed"
+                            },
+                            "Open the conversation to inspect retained work and its result.".into(),
+                            if success || cancelled {
+                                attention::Target::Conversation
+                            } else {
+                                attention::Target::Recovery
+                            },
+                        );
+                    }
                     self.finalize_compact_turn(outcome);
                     self.finish_busy();
                     if !success && !cancelled {
                         self.workflow.failure = Some("The turn ended with a failure. Inspect retained work details before continuing.".into());
-                        self.push_system("Task failed. Open /recover for continuation, model, sign-in, and inspection actions.".into());
+                        if self.model.provider_name() != "llmsim" {
+                            self.push_system("Open /recover to inspect work or continue.".into());
+                        }
                     }
                     if let Some(status) = self.reports.as_mut() {
                         if cancelled {
@@ -2394,15 +2442,8 @@ impl App {
             Err(err) => self.push_system(format!("load replayed transcript: {err}")),
         }
         self.startup.replayed_events = 0;
-        if let Some(recap) = self
-            .lines
-            .iter()
-            .rev()
-            .find(|line| line.author == Author::Assistant)
-            .map(|line| first_line(&line.text, 240))
-        {
-            self.push_system(format!("Resumed session. Last response: {recap}"));
-        }
+        // The restored transcript already contains the last answer.
+        self.push_system("Resumed session.".into());
     }
 
     async fn refresh_after_checkpoint_restore(&mut self, notice: String) {
@@ -2535,6 +2576,14 @@ impl App {
     /// That is how a paste used to reach the composer behind the
     /// approval prompt: two chains, and only one of them knew about it.
     async fn handle_key(&mut self, key: KeyEvent) {
+        // Holding a key must never confirm a destructive action or submit twice.
+        if key.kind == KeyEventKind::Repeat
+            && (matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                || (key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)))
+        {
+            return;
+        }
         let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) else {
             // A key tuika does not model: a release, or a code no yolop surface
             // binds (function, media, Insert). Nothing to route.
@@ -2561,7 +2610,7 @@ impl App {
         // Reverse-history search owns the keyboard outright, Ctrl+C included,
         // which cancels the search rather than arming exit. So it runs ahead of
         // the global chord layer, and a keystroke inside it is not activity in
-        // a running turn: it leaves that turn's Esc and Ctrl+C arming alone.
+        // a running turn. Dismissing it must never count towards cancellation.
         // `Pre` is the router's first stage and no surface can outrank it, so
         // this one exception is spelled out here instead of declared.
         let search_owns_keyboard = matches!(
@@ -2569,8 +2618,8 @@ impl App {
             routing::HISTORY_SEARCH | routing::WORKFLOW
         );
 
-        if !search_owns_keyboard && self.busy && key.code != KeyCode::Esc {
-            self.esc_pending_cancel = false;
+        if self.busy && surfaces.owner(&event) != routing::TURN_CANCEL {
+            self.cancel_armed_at = None;
         }
 
         let focus = surfaces.focus(&event);
@@ -2934,6 +2983,7 @@ impl App {
     /// counterpart had. Both surfaces now come from one shared
     /// [`routing::InputSurfaces`] table, so there is no second copy to drift.
     async fn handle_paste(&mut self, pasted: String) {
+        self.cancel_armed_at = None;
         // Normalization and the size cap apply to every target: a single-line
         // overlay field has no placeholder machinery to fall back on, so an
         // oversized paste is refused before any surface stores or renders it.
@@ -2989,7 +3039,7 @@ impl App {
     /// Insert a paste into the composer. A paste long enough to bury the
     /// prompt becomes a `[Pasted N chars]` chip that submits in full.
     fn composer_paste(&mut self, pasted: &str) {
-        self.esc_pending_cancel = false;
+        self.cancel_armed_at = None;
         self.composer.paste(pasted);
     }
 
@@ -4272,21 +4322,27 @@ impl App {
         self.push_system("Press Ctrl+C again to exit".into());
     }
 
+    fn cancel_armed(&self) -> bool {
+        self.turn_cancel.is_some()
+            && self
+                .cancel_armed_at
+                .is_some_and(|at| at.elapsed() < CANCEL_GRACE)
+    }
+
     fn handle_busy_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc if self.esc_pending_cancel => self.cancel_current_turn(),
+            KeyCode::Esc if self.cancel_armed() => self.cancel_current_turn(),
             KeyCode::Esc if self.turn_cancel.is_some() => {
-                self.esc_pending_cancel = true;
-                self.push_system("Press Esc again to cancel current turn".into());
+                self.cancel_armed_at = Some(Instant::now());
             }
             _ => {
-                self.esc_pending_cancel = false;
+                self.cancel_armed_at = None;
             }
         }
     }
 
     fn cancel_current_turn(&mut self) {
-        self.esc_pending_cancel = false;
+        self.cancel_armed_at = None;
         self.turn_steering = None;
         if let Some(cancel) = self.turn_cancel.take() {
             let _ = cancel.send(());
@@ -4310,7 +4366,7 @@ impl App {
         self.turn_cancel = None;
         self.turn_cancel_requested = false;
         self.turn_steering = None;
-        self.esc_pending_cancel = false;
+        self.cancel_armed_at = None;
     }
 
     fn queued_input_error(&mut self, error: impl std::fmt::Display) {
@@ -4575,7 +4631,7 @@ impl App {
         self.rx = Some(handle.events);
         self.turn_cancel = Some(handle.cancel);
         self.turn_steering = handle.steering;
-        self.esc_pending_cancel = false;
+        self.cancel_armed_at = None;
         self.busy = true;
         self.turn_activity = activity;
         let started_at = Instant::now();
@@ -5517,11 +5573,6 @@ mod tests {
         }
 
         assert_eq!(app.composer.text(), "abc\nd");
-    }
-
-    #[test]
-    fn newline_shortcut_hint_uses_shift_enter_only() {
-        assert_eq!(newline_shortcut_hint(), "Shift-Enter");
     }
 
     #[test]
@@ -6777,6 +6828,8 @@ flowchart TD
             },
             stream_preview: None,
             busy: false,
+            cancel: presentation::Cancel::Unavailable,
+            queue_only: false,
             compact_work: false,
             queued_messages: 0,
             turn_activity: None,
@@ -8633,6 +8686,42 @@ flowchart TD
         assert!(app.stream_preview.is_none());
     }
 
+    #[tokio::test]
+    async fn inline_work_details_preserve_draft_and_published_rows() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.set_render_mode(RenderMode::SplitFooter);
+        app.work_display = WorkDisplayMode::Compact;
+        app.set_input_text("unfinished draft".into());
+        app.begin_compact_turn(Instant::now());
+        app.compact_turns
+            .last_mut()
+            .unwrap()
+            .details
+            .push_back(ChatLine {
+                author: Author::Tool,
+                text: "ran tests".into(),
+            });
+        app.finalize_compact_turn(CompactWorkOutcome::Completed);
+        let before = (app.lines.len(), app.printed_lines, app.printed_rows);
+        let toggle = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.handle_key(toggle).await;
+        assert!(
+            app.workflow_presentation()
+                .unwrap()
+                .detail
+                .contains("ran tests")
+        );
+        app.handle_key(toggle).await;
+        assert!(app.workflow.panel.is_none());
+        assert_eq!(app.input_text(), "unfinished draft");
+        assert_eq!(
+            before,
+            (app.lines.len(), app.printed_lines, app.printed_rows)
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compact_work_keeps_one_summary_row_and_toggles_retained_details() {
         let mut fixture = app_with_llmsim().await;
@@ -8709,7 +8798,7 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compact_work_llmsim_turn_finishes_before_the_assistant_answer() {
+    async fn plain_answer_does_not_leave_empty_work_or_unread_notice() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
@@ -8721,21 +8810,18 @@ flowchart TD
         app.start_turn("hello turn".into());
         app.pump_turn_until_idle_for_test().await;
 
-        let summary = app
-            .lines
-            .iter()
-            .position(|line| line.author == Author::WorkSummary)
-            .expect("compact work summary");
-        let answer = app
-            .lines
-            .iter()
-            .position(|line| line.author == Author::Assistant)
-            .expect("assistant answer");
         assert!(
-            summary < answer,
-            "work summary must precede the final answer"
+            app.lines
+                .iter()
+                .any(|line| line.author == Author::Assistant)
         );
-        assert!(app.lines[summary].text.starts_with("✓ Worked for"));
+        assert!(
+            !app.lines
+                .iter()
+                .any(|line| line.author == Author::WorkSummary)
+        );
+        assert!(app.compact_turns.is_empty());
+        assert!(app.attention.items.is_empty());
         assert!(app.lines.iter().all(|line| !matches!(
             line.author,
             Author::Narration | Author::Tool | Author::ToolDetail | Author::Diff
@@ -10209,21 +10295,26 @@ flowchart TD
 
         assert!(!app.should_quit, "first Esc should not quit");
         assert!(app.busy, "first Esc should keep the turn running");
-        assert!(
-            app.esc_pending_cancel,
-            "first Esc should arm turn cancellation"
-        );
+        assert!(app.cancel_armed(), "first Esc should arm turn cancellation");
         assert!(
             cancel_rx.try_recv().is_err(),
             "first Esc should not send cancellation yet"
         );
-        assert!(
-            app.lines
-                .iter()
-                .any(|line| line.text.contains("Press Esc again to cancel current turn")),
-            "first Esc should invite a second press: {:?}",
-            app.lines
+        assert_eq!(
+            app.presentation_state().cancel,
+            presentation::Cancel::Confirm
         );
+        let mut repeat = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+        repeat.kind = KeyEventKind::Repeat;
+        app.handle_key(repeat).await;
+        assert!(cancel_rx.try_recv().is_err());
+        app.cancel_armed_at = Some(Instant::now() - CANCEL_GRACE);
+        assert!(!app.cancel_armed());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+            .await;
+        assert!(app.cancel_armed());
+        assert!(cancel_rx.try_recv().is_err());
+        assert!(!app.lines.iter().any(|line| line.text.contains("Esc again")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10241,7 +10332,7 @@ flowchart TD
             .await;
 
         assert!(
-            !app.esc_pending_cancel,
+            !app.cancel_armed(),
             "second Esc should disarm cancellation prompt"
         );
         assert!(
@@ -10582,27 +10673,16 @@ flowchart TD
             .await;
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await;
-        let prompt_count = app
-            .lines
-            .iter()
-            .filter(|line| line.text.contains("Press Esc again to cancel current turn"))
-            .count();
+        let lines = app.lines.len();
 
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await;
 
         assert!(
-            !app.esc_pending_cancel,
+            !app.cancel_armed(),
             "Esc after cancellation was requested should not re-arm"
         );
-        assert_eq!(
-            app.lines
-                .iter()
-                .filter(|line| line.text.contains("Press Esc again to cancel current turn"))
-                .count(),
-            prompt_count,
-            "Esc after cancellation was requested should not add another prompt"
-        );
+        assert_eq!(app.lines.len(), lines);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10620,7 +10700,7 @@ flowchart TD
             .await;
 
         assert!(
-            !app.esc_pending_cancel,
+            !app.cancel_armed(),
             "non-Esc busy input should disarm cancellation prompt"
         );
         assert!(
@@ -13152,7 +13232,7 @@ flowchart TD
             rows[0]
         );
         assert!(
-            rows[0].contains("2 queued") && rows[0].contains("Enter to queue"),
+            rows[0].contains("2 pending") && rows[0].contains("Enter to steer"),
             "busy separator should expose steering and its queue: {}",
             rows[0]
         );

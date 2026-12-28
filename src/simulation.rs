@@ -75,6 +75,23 @@ impl Options {
     }
 }
 
+/// The built-in demo needs the same structured completion review as a
+/// scripted journey. Otherwise the engine tries to parse a greeting as JSON.
+pub(crate) fn offline_provider() -> Provider {
+    let config = LlmSimConfig::fixed(
+        "I'm running in offline mode (llmsim). Run yolop setup or set ANTHROPIC_API_KEY or OPENAI_API_KEY for real responses.",
+    ).with_model("llmsim-yolop");
+    Provider::new(
+        "llmsim",
+        Simulation {
+            inner: LlmSimDriver::new(config),
+            steps: None,
+            next: AtomicUsize::new(1),
+            delay: Duration::ZERO,
+        },
+    )
+}
+
 fn shell(command: &str) -> SimToolCall {
     SimToolCall {
         name: "bash".into(),

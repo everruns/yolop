@@ -29,6 +29,10 @@ const WRITE_TODOS: &str = "write_todos";
 /// per-message streaming flag and event-dedup set reset between turns.
 #[derive(Default)]
 pub struct Translator {
+    /// v2 already sends shell output through an agent-owned terminal.
+    pub(super) terminal_updates: bool,
+    pub(super) provider: String,
+    pub(super) recovery: Option<crate::interaction::Recovery>,
     /// Whether the in-flight assistant message has streamed any delta. When
     /// a provider streams (Anthropic), we forward deltas and suppress the
     /// terminal full-text chunk to avoid duplication. When it does not
@@ -43,6 +47,7 @@ pub struct Translator {
     /// completed assistant messages and tool completions, but not the
     /// transient `tool.started` events used by the live bridge.
     started_tool_calls: HashSet<String>,
+    previewed_shell_calls: HashSet<String>,
     /// Replay mode is used only for `session/load`, where ACP requires the
     /// agent to stream the historical user turns back to the client. Live
     /// `session/prompt` handling leaves this off because the client already
@@ -129,6 +134,7 @@ impl Translator {
                     .unwrap_or_default()
             }
             EventData::OutputMessageStarted(_) => {
+                self.recovery = None;
                 self.current_message_streamed = false;
                 Vec::new()
             }
@@ -166,10 +172,10 @@ impl Translator {
                 if data.message.role != RuntimeMessageRole::Agent {
                     return Vec::new();
                 }
-                let recovery_message = (data.error_code.as_deref()
-                    == Some(everruns_contracts::user_facing_error::codes::PROVIDER_MISCONFIGURED))
-                .then(|| provider_authentication_message(data.error_fields.as_ref()));
-                let mut updates = recovery_message
+                self.recovery = crate::interaction::Recovery::for_output(data, &self.provider);
+                let mut updates = self
+                    .recovery
+                    .map(|action| action.editor())
                     .or_else(|| data.message.text())
                     .map(str::trim)
                     .filter(|text| {
@@ -264,6 +270,24 @@ impl Translator {
                         .raw_input(non_null(data.tool_call.arguments.clone())),
                 )]
             }
+            // V1 has replacement updates, not a terminal stream. Show the
+            // first output promptly without resending a growing log every tick.
+            EventData::ToolOutputDelta(data)
+                if !self.terminal_updates
+                    && !self.replay_history
+                    && data.tool_name == "bash"
+                    && !data.delta.trim().is_empty()
+                    && self.started_tool_calls.contains(&data.tool_call_id)
+                    && self.previewed_shell_calls.insert(data.tool_call_id.clone()) =>
+            {
+                let preview = data.delta.chars().take(1024).collect::<String>();
+                let fields = ToolCallUpdateFields::new()
+                    .content(vec![protocol::content(preview.trim_end())]);
+                vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    data.tool_call_id.clone(),
+                    fields,
+                ))]
+            }
             EventData::ToolCompleted(data) => {
                 if data.tool_name == WRITE_TODOS {
                     // The result echoes the authoritative todo list with
@@ -275,7 +299,8 @@ impl Translator {
                         .map(|entries| vec![SessionUpdate::Plan(Plan::new(entries))])
                         .unwrap_or_default();
                 }
-                let command_failed = result_value(data).is_some_and(|value| {
+                let result = result_value(data);
+                let command_failed = result.as_ref().is_some_and(|value| {
                     value.get("success").and_then(Value::as_bool) == Some(false)
                 });
                 let status = if data.success && !command_failed {
@@ -283,7 +308,10 @@ impl Translator {
                 } else {
                     ToolCallStatus::Failed
                 };
-                let content = tool_result_content(data)
+                let shell = (data.tool_name == "bash" && !self.terminal_updates)
+                    .then_some(result.as_ref())
+                    .flatten();
+                let content = tool_result_content(data, shell)
                     .into_iter()
                     .map(|block| ToolCallContent::Content(protocol::Content::new(block)))
                     .collect::<Vec<_>>();
@@ -318,25 +346,6 @@ impl Translator {
                 updates
             }
             _ => Vec::new(),
-        }
-    }
-}
-
-fn provider_authentication_message(
-    fields: Option<&everruns_contracts::user_facing_error::UserFacingErrorFields>,
-) -> &'static str {
-    let provider = fields
-        .and_then(|fields| fields.get("provider"))
-        .and_then(Value::as_str);
-    match provider {
-        Some("codex" | "openai-codex") => {
-            "Codex authentication failed. Run `/setup` to sign in again, or choose another connected model."
-        }
-        Some("openrouter") => {
-            "OpenRouter authentication failed. Run `/setup` to sign in again, or choose another connected model."
-        }
-        _ => {
-            "AI provider authentication failed. API keys cannot be entered securely over ACP; update the provider credentials in the agent process environment and restart it, or choose another connected model."
         }
     }
 }
@@ -393,9 +402,19 @@ pub(super) fn tool_kind(name: &str) -> ToolKind {
 /// stalls the turn until the transcript repairs it as interrupted.
 const MAX_TOOL_IMAGE_BASE64_LEN: usize = 6_000_000;
 
-fn tool_result_content(data: &ToolCompletedData) -> Vec<ContentBlock> {
+fn tool_result_content(data: &ToolCompletedData, shell: Option<&Value>) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
-    let summary = crate::tui::transcript::summarize_tool_result(data);
+    let mut summary = crate::tui::transcript::summarize_tool_result(data);
+    if let Some(shell) = shell {
+        // A v1 tool update replaces its content. Send one bounded snapshot
+        // per call so expanding a command in Paseo reveals its actual output.
+        for key in ["stdout", "stderr"] {
+            if let Some(text) = crate::interaction::shell_stream(shell, key) {
+                summary.push_str(if key == "stderr" { "\nstderr:\n" } else { "\n" });
+                summary.push_str(&text);
+            }
+        }
+    }
     let trimmed = summary.trim();
     if !trimmed.is_empty() {
         blocks.push(protocol::text_block(trimmed));
@@ -651,7 +670,8 @@ mod tests {
         let fields = std::collections::BTreeMap::from([("provider".to_string(), json!("openai"))]);
 
         assert!(
-            provider_authentication_message(Some(&fields))
+            crate::interaction::Recovery::provider(Some(&fields), "")
+                .editor()
                 .contains("cannot be entered securely over ACP")
         );
     }
@@ -661,7 +681,11 @@ mod tests {
         let fields =
             std::collections::BTreeMap::from([("provider".to_string(), json!("openrouter"))]);
 
-        assert!(provider_authentication_message(Some(&fields)).contains("Run `/setup`"));
+        assert!(
+            crate::interaction::Recovery::provider(Some(&fields), "")
+                .editor()
+                .contains("Run `/setup`")
+        );
     }
 
     #[test]
@@ -869,6 +893,29 @@ mod tests {
                 );
             }
             other => panic!("expected tool_call_update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_output_is_visible_once_on_v1_and_left_to_the_terminal_on_v2() {
+        let result = json!({"exit_code": 1, "stdout": "partial", "stderr": "oops"});
+        let completed = event(EventData::ToolCompleted(ToolCompletedData::success(
+            "build".into(),
+            "bash".into(),
+            vec![ContentPart::text(result.to_string())],
+            None,
+        )));
+        for terminal_updates in [false, true] {
+            let mut translator = Translator::new();
+            translator.terminal_updates = terminal_updates;
+            let updates = translator.on_event(&completed);
+            let message = serde_json::to_string(&updates).unwrap();
+            for word in ["partial", "oops"] {
+                assert_eq!(
+                    message.matches(word).count(),
+                    usize::from(!terminal_updates)
+                );
+            }
         }
     }
 

@@ -500,8 +500,29 @@ impl Session {
                     text: response.response.clone(),
                 });
             }
+            // Replace only the typed final error. Keep earlier assistant work
+            // and provider-specific policy and billing remedies intact.
+            let recovery = scoped_events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.data {
+                    everruns_core::EventData::OutputMessageCompleted(data) => Some(data),
+                    _ => None,
+                })
+                .and_then(|data| {
+                    let recovery =
+                        crate::interaction::Recovery::for_output(data, &model.provider_name())?;
+                    let last = out.last_mut()?;
+                    if last.author != Author::Assistant || last.text != data.message.text()?.trim()
+                    {
+                        return None;
+                    }
+                    last.text = recovery.terminal().into();
+                    Some(recovery)
+                });
             if !response.success
                 && let Some(err) = &response.error
+                && !recovery.is_some_and(|action| action.explains(err))
             {
                 out = failed_turn_transcript(out, err, model.reasoning_effort().as_deref());
             }

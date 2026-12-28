@@ -4422,7 +4422,7 @@ fn simulation_inspect_steer_cancel_then_continue() {
     tui.write_input(b"\r");
     visible(&mut tui, "1 pending");
     tui.write_input(b"\x1b");
-    visible(&mut tui, "Press Esc again to cancel current turn");
+    visible(&mut tui, "Esc again to cancel current turn");
     tui.write_input(b"\x1b");
     // The pending correction survives foreground cancellation. Release its
     // response before expecting idle, then require a distinct answer to Continue.

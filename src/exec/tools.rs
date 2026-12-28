@@ -125,6 +125,18 @@ fn bounded_exec_payload(output: &BashRunOutput, mode: &str) -> ExecToolResultPay
     payload
 }
 
+// A foreground command can spend minutes waiting after its first line.
+// Emit one bounded preview, keeping event traffic independent of log volume.
+// Completion carries the authoritative, policy-limited stdout and stderr.
+async fn preview_shell_output(context: &ToolContext, stream: &str, bytes: &[u8]) {
+    let text =
+        everruns_core::tool_output_sanitizer::clean_exec_output(&String::from_utf8_lossy(bytes));
+    let preview = &text[..text.floor_char_boundary(512.min(text.len()))];
+    if !preview.trim().is_empty() {
+        context.emit_tool_output("bash", preview, stream).await;
+    }
+}
+
 fn command_failure_hint(exit_code: i32, stderr: &str) -> Option<&'static str> {
     (exit_code == 127 && stderr.to_ascii_lowercase().contains("command not found")).then_some(
         "Command not found. Use a built-in tool when available (for repository search, use \
@@ -165,6 +177,7 @@ impl BashTool {
         &self,
         command: &str,
         sink: Option<Arc<dyn BackgroundEventSink>>,
+        preview: Option<&ToolContext>,
         cancel: Option<&CancellationToken>,
     ) -> Result<BashRunOutput, ToolExecutionResult> {
         let cwd = match self.ws.host.spawn_cwd() {
@@ -215,6 +228,7 @@ impl BashTool {
         let mut err_buf = Vec::with_capacity(4096);
         let mut out_truncated = false;
         let mut err_truncated = false;
+        let mut preview = preview;
         let run = async {
             let mut o = vec![0u8; 4096];
             let mut e = vec![0u8; 4096];
@@ -232,6 +246,8 @@ impl BashTool {
                                 if let Some(sink) = &sink {
                                     let text = String::from_utf8_lossy(&o[..accepted]);
                                     let _ = sink.output("stdout", &text).await;
+                                } else if let Some(context) = preview.take() {
+                                    preview_shell_output(context, "stdout", &o[..accepted]).await;
                                 }
                             }
                             if accepted < n {
@@ -251,6 +267,8 @@ impl BashTool {
                                 if let Some(sink) = &sink {
                                     let text = String::from_utf8_lossy(&e[..accepted]);
                                     let _ = sink.output("stderr", &text).await;
+                                } else if let Some(context) = preview.take() {
+                                    preview_shell_output(context, "stderr", &e[..accepted]).await;
                                 }
                             }
                             if accepted < n {
@@ -313,6 +331,7 @@ impl BashTool {
         &self,
         command: &str,
         sink: Option<Arc<dyn BackgroundEventSink>>,
+        preview: Option<&ToolContext>,
         cancel: Option<&CancellationToken>,
     ) -> Result<BashRunOutput, ToolExecutionResult> {
         if command_can_signal_yolop(command, std::process::id()) {
@@ -320,7 +339,7 @@ impl BashTool {
                 "refusing to signal the running Yolop host process",
             ));
         }
-        self.run_command(command, sink, cancel).await
+        self.run_command(command, sink, preview, cancel).await
     }
 }
 
@@ -395,7 +414,7 @@ impl Tool for BashTool {
             .with_supports_background(true)
     }
     async fn execute(&self, arguments: Value) -> ToolExecutionResult {
-        self.execute_cancellable(arguments, None).await
+        self.execute_cancellable(arguments, None, None).await
     }
 
     async fn execute_with_context(
@@ -411,7 +430,7 @@ impl Tool for BashTool {
         };
         let registration =
             everruns_core::engine::tool_cancel::shared().register(context.session_id, tool_call_id);
-        self.execute_cancellable(arguments, Some(registration.token()))
+        self.execute_cancellable(arguments, Some(context), Some(registration.token()))
             .await
     }
 
@@ -424,6 +443,7 @@ impl BashTool {
     async fn execute_cancellable(
         &self,
         arguments: Value,
+        context: Option<&ToolContext>,
         cancel: Option<&CancellationToken>,
     ) -> ToolExecutionResult {
         let command = match arguments.get("command").and_then(Value::as_str) {
@@ -447,7 +467,8 @@ impl BashTool {
         } else {
             Value::Null
         };
-        let output = match self.execute_checked(&command, None, cancel).await {
+        let preview = context.filter(|_| output_mode != "silent");
+        let output = match self.execute_checked(&command, None, preview, cancel).await {
             Ok(output) => output,
             Err(err) => return err,
         };
@@ -532,6 +553,7 @@ impl BackgroundExecutableTool for BashTool {
             .execute_checked(
                 &command,
                 Some(sink.clone()),
+                None,
                 registration
                     .as_ref()
                     .map(|registration| registration.token()),
@@ -1107,7 +1129,7 @@ mod tests {
         tool.max_output_bytes = 5;
         let sink = Arc::new(RecordingSink::default());
         let output = tool
-            .run_command("printf 1234567890", Some(sink.clone()), None)
+            .run_command("printf 1234567890", Some(sink.clone()), None, None)
             .await
             .expect("background command should return capped output");
 

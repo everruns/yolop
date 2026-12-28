@@ -30,6 +30,9 @@ add context or redirect the agent without first cancelling useful work.
   of submitting the message again.
 - Engine owns the ordering of admitted steering, completion review and automatic
   continuation. The TUI does not add a second execution loop.
+- The composer names the active Enter action and shows cancellation while
+  work runs. An initial Escape offers confirmation for five seconds. Editing
+  or changing the target disarms it. Auto-repeat cannot confirm cancellation.
 - Pressing `Esc` twice cancels the active turn and stops further steering into
   it. Inputs not yet admitted remain queued for later delivery. Inputs already
   assigned to the cancelled turn remain in its durable history and are not

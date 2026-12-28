@@ -5194,16 +5194,12 @@ pub async fn build_with_options(
         .map_err(|_| anyhow!("catalog initialized twice"))?;
 
     let mut driver_registry = model_driver_registry.clone();
-    let llmsim_config = options.llmsim_override.unwrap_or_else(|| {
-        LlmSimConfig::fixed("I'm running in offline mode (llmsim, no API key set). Set ANTHROPIC_API_KEY or OPENAI_API_KEY for real responses.")
-            .with_model("llmsim-yolop")
-    });
-    driver_registry.register_provider(
+    driver_registry.register_provider(options.simulation.provider().unwrap_or_else(|| {
         options
-            .simulation
-            .provider()
-            .unwrap_or_else(|| everruns_llmsim::llm_sim_provider(llmsim_config)),
-    )?;
+            .llmsim_override
+            .map(everruns_llmsim::llm_sim_provider)
+            .unwrap_or_else(crate::simulation::offline_provider)
+    }))?;
     let mcp_auth: Arc<dyn McpAuthProvider> =
         Arc::new(StoredMcpAuthProvider::new(connections.clone()));
     let services = everruns::hosting::services::HostServices::new()

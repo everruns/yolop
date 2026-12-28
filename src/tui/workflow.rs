@@ -19,6 +19,7 @@ pub enum WorkflowPanel {
     Actions,
     Search,
     Recovery,
+    WorkDetails,
     SideQuestion,
     Checks,
     Tasks,
@@ -414,6 +415,7 @@ impl App {
             self.workflow.hunk = 0;
         }
         match panel {
+            WorkflowPanel::WorkDetails => self.workflow.scroll.jump_to_top(),
             WorkflowPanel::Changes => self.load_review(),
             WorkflowPanel::Sessions => self.load_sessions(),
             WorkflowPanel::Timeline => {
@@ -806,6 +808,9 @@ impl App {
                 "Find in transcript",
                 "Type to search · Up/Down select · Enter jump · Esc close",
             ),
+            WorkflowPanel::WorkDetails => {
+                ("Work details", "PgUp/PgDn scroll · Ctrl+O or Esc close")
+            }
             WorkflowPanel::Recovery => {
                 ("Recover task", "Up/Down select · Enter choose · Esc close")
             }
@@ -871,6 +876,7 @@ impl App {
                 ["Active", "Archived", "All"][usize::from(self.workflow.session_archive)],
                 view.rows.len()
             ),
+            WorkflowPanel::WorkDetails => String::new(),
             _ => format!("{} results", view.rows.len()),
         };
         view.detail = if let Some(command) = self.workflow.command_input.as_ref() {
@@ -941,6 +947,26 @@ impl App {
             )
         } else if panel == WorkflowPanel::Changes {
             self.workflow.diff.clone()
+        } else if panel == WorkflowPanel::WorkDetails {
+            let mut detail = String::new();
+            if let Some(turn) = self.compact_turns.last() {
+                'lines: for line in &turn.details {
+                    for part in [super::compact_detail_prefix(&line.author), &line.text, "\n"] {
+                        let remaining = 64 * 1024 - detail.len();
+                        if part.len() > remaining {
+                            detail.push_str(&part[..part.floor_char_boundary(remaining)]);
+                            detail.push_str("\n… Output truncated.");
+                            break 'lines;
+                        }
+                        detail.push_str(part);
+                    }
+                }
+            }
+            if detail.is_empty() {
+                "No tool output yet.".into()
+            } else {
+                detail
+            }
         } else if panel == WorkflowPanel::Recovery {
             present::recovery_detail(
                 self.workflow
@@ -1076,6 +1102,13 @@ impl App {
     }
 
     pub(super) async fn handle_workflow_key(&mut self, key: KeyEvent) {
+        if self.workflow.panel == Some(WorkflowPanel::WorkDetails)
+            && key.code == KeyCode::Char('o')
+            && key.modifiers == KeyModifiers::CONTROL
+        {
+            self.close_workflow();
+            return;
+        }
         if !self.workflow.actionable && key.code == KeyCode::Enter {
             self.workflow.error =
                 Some("Resize the terminal to review this action before continuing.".into());

@@ -49,8 +49,18 @@ pub(super) fn execution_summary(
     background: usize,
 ) -> String {
     let operation = operation.trim();
+    // The engine repeats the phase in progress messages such as
+    // "iteration 1: writing response". Keep the operation when it adds detail.
+    let operation = operation
+        .strip_prefix("iteration ")
+        .and_then(|text| text.split_once(": "))
+        .filter(|(number, _)| number.parse::<u64>().is_ok())
+        .map_or(operation, |(_, detail)| detail);
     let mut text = phase.label().to_string();
-    if !operation.is_empty() && !operation.eq_ignore_ascii_case(phase.label()) {
+    if !operation.is_empty()
+        && operation != "Working"
+        && !operation.eq_ignore_ascii_case(phase.label())
+    {
         text.push_str(" · ");
         text.push_str(operation);
     }
