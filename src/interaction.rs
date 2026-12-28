@@ -105,9 +105,49 @@ pub(crate) fn shell_stream<'a>(
         Some(text.into())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_offers_an_action_available_in_each_client() {
+        for (provider, login) in [
+            ("openai-codex", "yolop setup login codex"),
+            ("openrouter", "yolop setup login openrouter"),
+            ("custom", "yolop setup"),
+        ] {
+            let fields = serde_json::from_value(serde_json::json!({"provider": provider})).unwrap();
+            let action = Recovery::provider(Some(&fields), "llmsim");
+            assert!(action.cli().contains(login));
+            assert!(action.terminal().contains("/provider"));
+            assert!(action.editor().contains("/setup"));
+            assert!(!action.editor().contains("/provider"));
+        }
+        let offline = Recovery::provider(None, "llmsim");
+        assert!(offline.cli().contains("--simulate conversation"));
+        assert!(offline.editor().contains("Send another prompt"));
+    }
+
+    #[test]
+    fn shell_details_preserve_utf8_and_bound_each_stream_independently() {
+        let prefix = "a".repeat(32 * 1024 - 1);
+        let result = serde_json::json!({
+            "stdout": format!("{prefix}🦀more"),
+            "stderr": format!("{prefix}b\n"),
+            "blank": " \n"
+        });
+        assert_eq!(
+            shell_stream(&result, "stdout").unwrap(),
+            format!("{prefix}\n… Output truncated.")
+        );
+        assert_eq!(
+            shell_stream(&result, "stderr").unwrap(),
+            format!("{prefix}b")
+        );
+        assert!(shell_stream(&result, "blank").is_none());
+        assert!(shell_stream(&result, "absent").is_none());
+    }
 
     #[test]
     fn authentication_guidance_preserves_distinct_provider_diagnostics() {
