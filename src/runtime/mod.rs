@@ -9654,7 +9654,7 @@ mod tests {
             email: None,
             open_source: Some(crate::config::OpenSourceGrant {
                 id_token: None,
-                subject: None,
+                subject: Some("fixture-subject".into()),
                 scopes: vec!["chatgpt.tokens.use.direct".into()],
             }),
         };
