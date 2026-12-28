@@ -820,6 +820,15 @@ fn pick_provider(cli: &Cli, settings: &SettingsStore) -> Result<(ProviderChoice,
     let resolved = if let Some(arg) = cli.provider {
         resolve_for_settings(provider_name_for_arg(arg), &snapshot)
             .expect("ProviderArg names are always valid")
+    } else if snapshot.default_provider.as_deref() == Some("local")
+        && cli.model.is_none()
+        && (cli.acp || uses_interactive_renderer(cli))
+    {
+        // Keep setup reachable without sending work to a different paid account.
+        notes.push(
+            "Local inference is suspended. Using offline mode until you choose /provider.".into(),
+        );
+        resolve_for_settings("llmsim", &snapshot)?
     } else if let Some(saved) = snapshot.default_provider.as_deref() {
         match resolve_for_settings(saved, &snapshot) {
             Ok(resolved) => resolved,
@@ -3726,6 +3735,24 @@ mod tests {
         assert_eq!(
             provider.label(),
             "openrouter/nvidia/nemotron-3-super-120b-a12b"
+        );
+    }
+
+    #[test]
+    fn suspended_saved_provider_keeps_setup_reachable_in_both_clients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        std::fs::write(&path, "default_provider = 'local'\n").unwrap();
+        let settings = SettingsStore::open(path);
+        for args in [vec!["yolop"], vec!["yolop", "--acp"]] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let (choice, notes) = pick_provider(&cli, &settings).unwrap();
+            assert!(matches!(choice, ProviderChoice::Sim));
+            assert!(notes.iter().any(|note| note.contains("/provider")));
+        }
+        assert_eq!(
+            settings.snapshot().default_provider.as_deref(),
+            Some("local")
         );
     }
 

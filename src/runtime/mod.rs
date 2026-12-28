@@ -1267,6 +1267,7 @@ impl Provider {
     pub fn presence_env_vars(self) -> &'static [&'static str] {
         match self {
             Provider::Ollama => &["OLLAMA_BASE_URL", "OLLAMA_API_KEY"],
+            Provider::Custom => &["CUSTOM_BASE_URL", "CUSTOM_API_KEY"],
             _ => self.token_env_vars(),
         }
     }
@@ -8297,11 +8298,27 @@ mod tests {
         let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
 
         assert!(names.contains(&"setup"), "commands: {names:?}");
-        for name in ["provider", "login", "logout"] {
+        for name in ["provider", "logout"] {
             assert!(names.contains(&name));
         }
         settings_for_assert.mock_catalog("openai", &["gpt-6.1-sol", "gpt-5.4"]);
-        for removed in ["token", "model", "onboard"] {
+        for args in ["local", "local Qwen/Qwen3-8B"] {
+            let result = built
+                .handles
+                .session
+                .run_command("provider", Some(args))
+                .await
+                .unwrap();
+            assert!(!result.success, "{args}");
+            assert!(
+                result.message.contains("temporarily disabled"),
+                "{}",
+                result.message
+            );
+            assert_eq!(built.model.provider_name(), "llmsim");
+            assert!(settings_for_assert.snapshot().default_provider.is_none());
+        }
+        for removed in ["token", "model", "login", "onboard"] {
             assert!(
                 !names.contains(&removed),
                 "/{removed} should not be a visible setup command: {names:?}"

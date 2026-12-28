@@ -812,7 +812,7 @@ fn register_session<F: RuntimeFactory>(
     let acp_id = built.handles.session_id.to_string();
     let mut commands = built.startup.capability_commands.clone();
     let skill_commands = built.startup.skill_commands;
-    add_model_command(&mut commands);
+    add_setup_commands(&mut commands);
     commands.extend(skill_commands.clone());
     let task_registry = built.task_registry.clone();
     let session = Arc::new(Session {
@@ -1322,8 +1322,14 @@ async fn respond_prompt<F: RuntimeFactory>(
     }
 }
 
-fn add_model_command(commands: &mut Vec<CommandDescriptor>) {
-    if commands.iter().any(|c| c.name == "setup") && !commands.iter().any(|c| c.name == "model") {
+fn add_setup_commands(commands: &mut Vec<CommandDescriptor>) {
+    if !commands.iter().any(|c| c.name == "setup") {
+        return;
+    }
+    if !commands.iter().any(|c| c.name == "login") {
+        commands.push(crate::capabilities::client_commands::login_command());
+    }
+    if !commands.iter().any(|c| c.name == "model") {
         commands.push(CommandDescriptor {
             name: "model".into(),
             description:
@@ -1977,7 +1983,7 @@ async fn refresh_available_commands(peer: &Arc<Peer>, session: &Arc<Session>) {
     match session.handles.session.commands().await {
         Ok(commands) => {
             let mut commands = crate::runtime::session::command_descriptors(commands);
-            add_model_command(&mut commands);
+            add_setup_commands(&mut commands);
             commands.extend(session.skill_commands.clone());
             *session.commands.lock().unwrap() = commands.clone();
             notify_available_commands(peer, &session.acp_id, &commands);

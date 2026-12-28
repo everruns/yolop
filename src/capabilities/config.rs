@@ -447,6 +447,12 @@ impl ConfigCapability {
                 };
                 let entry = &models[index];
                 if let Err(error) =
+                    crate::runtime::ProviderChoice::default_for_provider_name(&entry.provider)
+                        .and_then(|choice| crate::ensure_provider_is_built_in(&choice))
+                {
+                    return ToolExecutionResult::tool_error(error.to_string());
+                }
+                if let Err(error) =
                     settings.set_configured_model(entry.provider.clone(), entry.model.clone())
                 {
                     return ToolExecutionResult::tool_error(error.to_string());

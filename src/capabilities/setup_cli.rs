@@ -1049,6 +1049,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn custom_logout_warns_about_an_inherited_endpoint() {
+        let _guard = crate::testing::test_env::lock();
+        let old = std::env::var_os("CUSTOM_BASE_URL");
+        unsafe {
+            std::env::set_var("CUSTOM_BASE_URL", "https://fixture.test/v1");
+        }
+        let name = SetupCliCapability::logout_env_name("custom");
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("CUSTOM_BASE_URL", value),
+                None => std::env::remove_var("CUSTOM_BASE_URL"),
+            }
+        }
+        assert_eq!(name.as_deref(), Some("CUSTOM_BASE_URL"));
+    }
+
     #[tokio::test]
     async fn detached_logout_clears_custom_endpoint() {
         let settings = test_settings();

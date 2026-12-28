@@ -223,6 +223,7 @@ pub(crate) async fn validate_selection(
     settings: &Settings,
     store: &Arc<SettingsStore>,
 ) -> Result<bool> {
+    crate::ensure_provider_is_built_in(choice)?;
     choice.model_with_provider(settings)?;
     let provider = choice.provider_name();
     let models = tokio::time::timeout(

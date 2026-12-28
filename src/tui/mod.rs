@@ -3568,6 +3568,10 @@ impl App {
                     self.start_setup_for_provider(&provider, reauthenticate)
                         .await;
                 }
+                None if reauthenticate => {
+                    let current = self.current_provider_name();
+                    self.start_setup_for_provider(&current, true).await;
+                }
                 None => self.start_setup(),
             },
             UiCommand::SetExtensionStatus { ext, status } => {
@@ -4481,29 +4485,20 @@ impl App {
                     self.open_web_setup().await;
                     return;
                 }
-                if descriptor.name == "login"
-                    || (descriptor.name == "setup"
-                        && (trimmed == "login" || trimmed.starts_with("login ")))
+                if descriptor.name == "setup"
+                    && (trimmed == "login" || trimmed.starts_with("login "))
                 {
-                    let provider = if descriptor.name == "login" {
-                        trimmed
-                    } else {
-                        trimmed.strip_prefix("login").unwrap_or_default().trim()
-                    };
+                    let provider = trimmed.strip_prefix("login").unwrap_or_default().trim();
                     let current = self.current_provider_name();
-                    if provider == "codex --device" {
-                        self.start_codex_login(CodexLoginMethod::Device, 0);
-                    } else {
-                        self.start_setup_for_provider(
-                            if provider.is_empty() {
-                                &current
-                            } else {
-                                provider
-                            },
-                            true,
-                        )
-                        .await;
-                    }
+                    self.start_setup_for_provider(
+                        if provider.is_empty() {
+                            &current
+                        } else {
+                            provider
+                        },
+                        true,
+                    )
+                    .await;
                     return;
                 }
                 if descriptor.name == "provider"
@@ -12407,6 +12402,13 @@ flowchart TD
         app.settings
             .set_token("openai".into(), "fixture".into())
             .unwrap();
+        app.handle_command("provider local").await;
+        assert!(app.setup.is_none());
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("inference is suspended"))
+        );
         app.handle_command("provider openai").await;
         assert!(matches!(app.setup, Some(SetupStep::PickModel { .. })));
         app.handle_setup_key(key('r')).await;
@@ -12418,7 +12420,7 @@ flowchart TD
                 .iter()
                 .any(|m| m.provider == "openai")
         );
-        app.handle_command("login openai").await;
+        app.dispatch_command_for_test("login openai").await;
         assert!(matches!(app.setup, Some(SetupStep::Credential { .. })));
         app.handle_setup_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await;

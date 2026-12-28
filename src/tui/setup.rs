@@ -271,7 +271,7 @@ impl App {
     ) -> (bool, String) {
         match provider {
             "llmsim" | "ollama" => (true, "✓ no key needed".to_string()),
-            "local" => (true, "inference suspended".to_string()),
+            "local" => (false, "inference suspended".to_string()),
             "custom" => {
                 if crate::runtime::custom_base_url(settings).is_some() {
                     (true, "✓ base URL set".to_string())
@@ -1027,6 +1027,10 @@ impl App {
             .unwrap_or(&PROVIDER_OPTIONS[0]);
         match option.name {
             "llmsim" => {}
+            "local" => {
+                self.setup = None;
+                self.push_system("Local inference is suspended. Choose another /provider.".into());
+            }
             "custom" => self.open_base_url_step(),
             _ => {
                 self.setup = Some(SetupStep::Credential {
@@ -1677,6 +1681,13 @@ impl App {
             return;
         };
         let settings = self.settings.snapshot();
+        if entry.provider == "local" {
+            self.setup = Some(SetupStep::PickListedModel {
+                selected,
+                error: Some("Local inference is suspended. Choose another model.".into()),
+            });
+            return;
+        }
         if !crate::capabilities::model_discovery::provider_is_usable(&settings, &entry.provider) {
             // Picking a model is a request to use it, so sign-in is part of the
             // same gesture: authenticate, then apply the model that was picked
@@ -1891,6 +1902,10 @@ impl App {
 impl App {
     pub(crate) async fn start_setup_for_provider(&mut self, provider: &str, reauthenticate: bool) {
         self.pending_list_model = None;
+        if reauthenticate && provider == "codex --device" {
+            self.start_codex_login(CodexLoginMethod::Device, 0);
+            return;
+        }
         let Some(selected) = PROVIDER_OPTIONS
             .iter()
             .position(|option| option.name.eq_ignore_ascii_case(provider))

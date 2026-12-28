@@ -274,14 +274,15 @@ attached model commands and adjacent configuration surfaces.
 
 Configuration is distinct from the neighbouring personalization surfaces:
 durable preferences are **memory**, behavioral rules are **hooks**, and
-guided provider setup is **`/setup`** in the TUI and **`yolop setup`** when
-attached from another terminal. The attached family also provides `setup status`,
-`setup login PROVIDER`, and `setup reauthenticate PROVIDER`. Live model selection
-uses `yolop model use`; persistent selection and model-list edits remain under
-the attached `config` command.
-guided provider setup is **`/setup`**. Model selection and model-list edits go
-through the attached `config` command; other settings retain their dedicated
-setup and control surfaces.
+guided provider setup is **`/setup`**. The TUI and ACP clients own
+`/login` because sign-in needs a secure input surface. Both offer
+`/setup web` and model menu edits through `/model`. From a shell, use
+`yolop setup web` or the `setup` and `config` subcommands.
+
+A saved default of `local` cannot run while inference is suspended.
+Interactive and ACP startup use the offline simulator with a notice so the
+user can choose another provider. Explicit local requests still fail and
+setup cannot save a new suspended selection.
 
 Hook configuration is managed under the configuration command: `yolop config hooks list|get|set|remove|trust`. Skill packages use the separate top-level `yolop skills ...` management command.
 

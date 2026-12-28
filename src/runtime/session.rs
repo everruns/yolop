@@ -650,6 +650,8 @@ pub fn turn_failure_message(error: &str) -> String {
         "refresh_token",
         "authorization:",
         "?key=",
+        "&key=",
+        "auth_token",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -1059,6 +1061,27 @@ mod tests {
             turn_failure_message(&error),
             "OpenRouter (503 Service Unavailable): The backend is temporarily overloaded. Please retry."
         );
+    }
+
+    #[test]
+    fn extracted_gateway_errors_hide_query_credentials_and_bearers() {
+        let render = |message: &str| {
+            turn_failure_message(&format!(
+                "LLM error: provider 'openrouter': API error (400 Bad Request): {}",
+                serde_json::json!({"error":{"message":message}})
+            ))
+        };
+        for message in [
+            "https://example.test/?alt=json&key=secret",
+            "?key=secret",
+            "auth_token=secret",
+            "Bearer secret",
+        ] {
+            let text = render(message);
+            assert!(text.contains("sensitive details hidden"), "{text}");
+            assert!(!text.contains("secret"));
+        }
+        assert!(render("unsupported parameter").contains("unsupported parameter"));
     }
 
     #[test]

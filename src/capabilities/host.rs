@@ -807,7 +807,6 @@ impl Capability for ModelsCapability {
         }];
         for (name, description) in [
             ("provider", "Choose a provider or inspect connection status"),
-            ("login", "Sign in to a provider"),
             ("logout", "Forget a provider's saved login"),
         ] {
             commands.push(CommandDescriptor {
@@ -971,7 +970,9 @@ impl SetupController {
                     current.provider_name()
                 )];
                 for name in SUPPORTED_PROVIDERS {
-                    let state = if super::model_discovery::provider_is_usable(&settings, name) {
+                    let state = if *name == "local" {
+                        "inference suspended"
+                    } else if super::model_discovery::provider_is_usable(&settings, name) {
                         "configured"
                     } else {
                         "needs setup"
@@ -1092,6 +1093,9 @@ impl SetupController {
             }
         };
         let next = if model_spec.is_empty() {
+            if let Err(err) = crate::ensure_provider_is_built_in(&next) {
+                return Ok(failed_result(err.to_string()));
+            }
             match super::model_discovery::reconcile_provider_with_catalog(
                 next,
                 &snapshot,

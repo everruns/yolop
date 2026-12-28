@@ -284,7 +284,11 @@ Invalid explicit selections fail without substituting another model.
 
 **Custom.** Point any OpenAI compatible endpoint at yolop via `CUSTOM_BASE_URL` (plus `CUSTOM_API_KEY` when needed), or store it in a profile. The model comes from your profile pick, falling back to the provider default.
 
-**Local (temporarily disabled for security).** The current engine has unfixed security advisories, so inference remains disabled. Listing and removing installed weights work in every build. Weight downloads require the `local-inference` feature, for example `cargo install yolop --locked --features local-inference`. The default Homebrew build omits weight downloads. Enabling this feature leaves inference disabled.
+**Local (temporarily disabled for security).** If you previously saved `local`
+as the default, the terminal and ACP start in offline mode. Use `/provider`
+to choose a working provider.
+
+The current engine has unfixed security advisories, so inference remains disabled. Listing and removing installed weights work in every build. Weight downloads require the `local-inference` feature, for example `cargo install yolop --locked --features local-inference`. The default Homebrew build omits weight downloads. Enabling this feature leaves inference disabled.
 
 </details>
 

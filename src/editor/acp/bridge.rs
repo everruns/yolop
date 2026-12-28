@@ -136,9 +136,23 @@ impl Translator {
                 if data.delta.is_empty() {
                     return Vec::new();
                 }
+                // Hold only a possible apology prefix. On divergence send the
+                // whole prefix once, then stream subsequent deltas normally.
+                let text = if self.current_message_streamed || data.accumulated.is_empty() {
+                    &data.delta
+                } else {
+                    if crate::runtime::attestation::could_be_provider_apology(&data.accumulated)
+                        || crate::runtime::attestation::is_generic_provider_apology(
+                            &data.accumulated,
+                        )
+                    {
+                        return Vec::new();
+                    }
+                    &data.accumulated
+                };
                 self.current_message_streamed = true;
                 vec![SessionUpdate::AgentMessageChunk(
-                    protocol::text_chunk(&data.delta).message_id(
+                    protocol::text_chunk(text).message_id(
                         agent_client_protocol::v1::schema::MessageId::new(
                             data.message_id.to_string(),
                         ),
@@ -491,6 +505,60 @@ mod tests {
                 )
             )]
         );
+    }
+
+    #[test]
+    fn streamed_apology_is_hidden_but_a_shared_prefix_is_delivered_once() {
+        for (parts, expected) in [
+            (
+                [
+                    "I encountered ",
+                    "an error while processing your request.",
+                    " Please try again later.",
+                ],
+                "",
+            ),
+            (
+                ["I encountered ", "a build problem", "."],
+                "I encountered a build problem.",
+            ),
+        ] {
+            let mut translator = Translator::new();
+            let message_id = MessageId::new();
+            let mut accumulated = String::new();
+            let mut received = String::new();
+            for delta in parts {
+                accumulated.push_str(delta);
+                let updates = translator.on_event(&event(EventData::OutputMessageDelta(
+                    OutputMessageDeltaData {
+                        turn_id: TurnId::new(),
+                        message_id,
+                        delta: delta.into(),
+                        accumulated: accumulated.clone(),
+                        phase: None,
+                    },
+                )));
+                for update in updates {
+                    let json = serde_json::to_value(update).unwrap();
+                    received.push_str(json["content"]["text"].as_str().unwrap());
+                }
+            }
+            assert_eq!(received, expected);
+            assert!(
+                translator
+                    .on_event(&event(EventData::OutputMessageCompleted(
+                        OutputMessageCompletedData {
+                            message: RuntimeMessage::assistant(accumulated),
+                            metadata: None,
+                            usage: None,
+                            error_code: None,
+                            error_fields: None,
+                            error_disclosure: None,
+                        }
+                    )))
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
