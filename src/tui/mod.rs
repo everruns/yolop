@@ -7885,7 +7885,7 @@ flowchart TD
         settings.mock_catalog(
             "openai",
             &[
-                "gpt-6.1-sol",
+                "gpt-6.2-sol",
                 "gpt-6-luna",
                 "gpt-5.4",
                 "gpt-5.4-mini",
@@ -12351,7 +12351,7 @@ flowchart TD
         ));
         // The curated list must remain usable after a failed fetch.
         let options = app.model_options("openai");
-        assert_eq!(options[0].spec.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(options[0].spec.as_deref(), Some("gpt-6.2-sol"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12860,7 +12860,7 @@ flowchart TD
         app.lines.clear();
         app.dispatch_command_for_test("model gpt-5.4 high").await;
 
-        assert_eq!(app.model.provider_label(), "openai/gpt-6.1-sol medium");
+        assert_eq!(app.model.provider_label(), "openai/gpt-6.2-sol medium");
         assert!(matches!(
             app.setup,
             Some(SetupStep::PickModel {

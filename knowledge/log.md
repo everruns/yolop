@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2026-12-28, GPT-6.2 model conventions
+
+- [Model list](specs/model-list.md): GPT-6.2 Sol is the current default and GPT-6.2 Astra the capable alternative in setup and suggestions. Saved explicit IDs and GPT-6 Luna evaluation policies remain unchanged. Full capability metadata follows the published Everruns profile registry.
+
 ## 2026-12-28, Provider setup and model recovery
 
 - [Model list](specs/model-list.md) and [ACP](specs/acp.md) describe local

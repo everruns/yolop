@@ -186,7 +186,7 @@ fn command_group_help_includes_realistic_examples() {
         ),
         (
             &["config", "models", "--help"][..],
-            "yolop config models add codex gpt-5.6-sol --label sol",
+            "yolop config models add codex gpt-6.2-sol --label sol",
         ),
     ];
 
