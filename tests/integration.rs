@@ -2819,6 +2819,10 @@ struct AcpHandshake {
 /// callers can assert per-provider behaviour. Exercises the binary's actual
 /// ACP wiring, not just the in-process `serve` tests.
 fn run_acp_handshake(provider: &str, prompt_text: &str) -> AcpHandshake {
+    run_acp_with(&["--provider", provider], prompt_text, 1)
+}
+
+fn run_acp_with(args: &[&str], prompt_text: &str, version: u8) -> AcpHandshake {
     use std::io::BufRead;
     use std::process::{Command as StdCommand, Stdio};
 
@@ -2826,10 +2830,9 @@ fn run_acp_handshake(provider: &str, prompt_text: &str) -> AcpHandshake {
     let workspace = tempfile::tempdir().expect("workspace tempdir");
 
     let mut child = StdCommand::new(yolop_binary())
+        .args(args)
         .args([
             "--acp",
-            "--provider",
-            provider,
             "--session-dir",
             session_dir.path().to_str().unwrap(),
         ])
@@ -2878,6 +2881,8 @@ fn run_acp_handshake(provider: &str, prompt_text: &str) -> AcpHandshake {
     // along the way are accumulated into `assistant_text`.
     let assistant_text = std::cell::RefCell::new(String::new());
     let await_response = |rx: &Receiver<String>, id: i64| -> serde_json::Value {
+        let mut receipt = None;
+        let mut states = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(500)) {
@@ -2890,9 +2895,25 @@ fn run_acp_handshake(provider: &str, prompt_text: &str) -> AcpHandshake {
                     {
                         assistant_text.borrow_mut().push_str(text);
                     }
+                    // v2 acknowledges admission before work completes. Continue
+                    // reading to idle so a receipt alone can never pass this test.
+                    let update = &value["params"]["update"];
+                    if version == 2 && id == 2 && update["sessionUpdate"] == "state_update" {
+                        states.push(update["state"].as_str().unwrap().to_owned());
+                        if update["state"] == "idle" {
+                            assert_eq!(states, ["running", "idle"]);
+                            assert_eq!(update["stopReason"], "end_turn");
+                            return receipt.expect("idle preceded the prompt receipt");
+                        }
+                    }
                     if value.get("id").and_then(serde_json::Value::as_i64) == Some(id)
                         && (value.get("result").is_some() || value.get("error").is_some())
                     {
+                        if version == 2 && id == 2 {
+                            assert!(value["result"]["messageId"].is_string(), "{value}");
+                            receipt = Some(value);
+                            continue;
+                        }
                         return value;
                     }
                 }
@@ -2909,9 +2930,10 @@ fn run_acp_handshake(provider: &str, prompt_text: &str) -> AcpHandshake {
             "jsonrpc": "2.0",
             "id": 0,
             "method": "initialize",
-            "params": {
-                "protocolVersion": 1,
-                "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": true } }
+            "params": if version == 2 {
+                serde_json::json!({"protocolVersion":2,"info":{"name":"gallery","version":"1"},"capabilities":{}})
+            } else {
+                serde_json::json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true}}})
             }
         }),
     );
@@ -4253,4 +4275,180 @@ fn tui_attention_alerts_are_opt_in_generic_focus_aware_and_restore_reporting() {
     assert!(tui.wait_or_kill(Duration::from_secs(5)).success());
     let output = tui.output_text();
     assert!(output.rfind("\x1b[?1004l") > output.rfind("\x1b[?1004h"));
+}
+
+#[test]
+fn simulation_coding_journey_agrees_across_terminals_and_acp() {
+    const REQUEST: &str = "Check expiration";
+    const ANSWER: &str = "Fixture review complete.";
+    let timeout = Duration::from_secs(15);
+    for inline in [false, true] {
+        let steps = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tui = spawn_tui_llmsim_with(
+            &yolop_binary(),
+            TuiSpawnOptions {
+                inline,
+                compact_work: !inline,
+                cols: 110,
+                rows: 30,
+                workspace: Some(workspace.path().into()),
+                simulation: Some(("coding-task", steps.path().into())),
+                ..Default::default()
+            },
+        );
+        assert!(
+            tui.wait_for_output("Enter to send", timeout),
+            "{:?}",
+            tui.screen_lines()
+        );
+        tui.write_input(format!("{REQUEST}\r").as_bytes());
+        assert!(tui.wait_for_output(REQUEST, timeout));
+        tui.write_input(b"unsent boundary case");
+        assert!(tui.wait_for_output("unsent boundary case", timeout));
+        assert!(!tui.shows(ANSWER));
+        std::fs::write(steps.path().join("run"), "").unwrap();
+        assert!(
+            tui.wait_for_output(ANSWER, timeout),
+            "{:?}",
+            tui.screen_lines()
+        );
+        let screen = tui.wait_for_screen(timeout, |lines| {
+            lines.iter().any(|l| l.contains("Enter to send"))
+        });
+        assert!(
+            screen.iter().any(|l| l.contains("unsent boundary case")),
+            "{screen:?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("Enter to send")),
+            "{screen:?}"
+        );
+        tui.write_input(b"\x03\x03\x03");
+        assert!(tui.wait_or_kill(timeout).success());
+    }
+    for version in [1, 2] {
+        let acp = run_acp_with(
+            &["--simulate", "coding-task", "--simulation-delay-ms", "0"],
+            REQUEST,
+            version,
+        );
+        assert_eq!(acp.init["result"]["protocolVersion"], version);
+        let auth = &acp.init["result"]["authMethods"];
+        assert!(auth.is_null() || auth == &serde_json::json!([]), "{auth}");
+        if version == 1 {
+            assert_eq!(acp.prompt["result"]["stopReason"], "end_turn");
+        }
+        assert_eq!(
+            acp.assistant_text.matches(ANSWER).count(),
+            1,
+            "{}",
+            acp.assistant_text
+        );
+        assert!(acp.exited_cleanly);
+    }
+}
+
+#[test]
+fn simulation_question_returns_to_the_original_draft() {
+    let steps = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut tui = spawn_tui_llmsim_with(
+        &yolop_binary(),
+        TuiSpawnOptions {
+            inline: false,
+            compact_work: true,
+            cols: 110,
+            rows: 30,
+            workspace: Some(workspace.path().into()),
+            simulation: Some(("question", steps.path().into())),
+            ..Default::default()
+        },
+    );
+    let timeout = Duration::from_secs(15);
+    assert!(tui.wait_for_output("Enter to send", timeout));
+    tui.write_input(b"Review the sample\r");
+    assert!(tui.wait_for_output("Enter to steer", timeout));
+    tui.write_input(b"draft before prompt");
+    assert!(tui.wait_for_output("draft before prompt", timeout));
+    std::fs::write(steps.path().join("1"), "").unwrap();
+    assert!(
+        tui.wait_for_output("Which checks should run?", timeout),
+        "{:?}",
+        tui.screen_lines()
+    );
+    tui.write_input(b"\r");
+    std::fs::write(steps.path().join("run"), "").unwrap();
+    assert!(
+        tui.wait_for_output("simulated question has settled", timeout),
+        "{:?}",
+        tui.screen_lines()
+    );
+    tui.write_input(b" after prompt");
+    let expected = "draft before prompt after prompt";
+    let screen = tui.wait_for_screen(timeout, |lines| lines.iter().any(|l| l.contains(expected)));
+    assert!(screen.iter().any(|l| l.contains(expected)), "{screen:?}");
+    tui.write_input(b"\x03\x03\x03");
+    assert!(tui.wait_or_kill(timeout).success());
+}
+
+#[test]
+fn simulation_inspect_steer_cancel_then_continue() {
+    let steps = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut tui = spawn_tui_llmsim_with(
+        &yolop_binary(),
+        TuiSpawnOptions {
+            inline: false,
+            compact_work: true,
+            cols: 110,
+            rows: 30,
+            workspace: Some(workspace.path().into()),
+            simulation: Some(("long-running-tool", steps.path().into())),
+            ..Default::default()
+        },
+    );
+    let timeout = Duration::from_secs(20);
+    let visible = |tui: &mut support::tui_harness::TuiHarness, text: &str| {
+        let screen = tui.wait_for_screen(timeout, |lines| lines.iter().any(|l| l.contains(text)));
+        assert!(
+            screen.iter().any(|l| l.contains(text)),
+            "missing {text:?}: {screen:?}"
+        );
+    };
+    visible(&mut tui, "Enter to send");
+    tui.write_input(b"Review the sample\r");
+    visible(&mut tui, "Enter to steer");
+    std::fs::write(steps.path().join("1"), "").unwrap();
+    visible(&mut tui, "Running · printf");
+    tui.write_input(b"Include expiration\x10");
+    visible(&mut tui, "Actions");
+    tui.write_input(b"/context\r");
+    visible(&mut tui, "Context and usage");
+    tui.write_input(b"\x1b");
+    let screen = tui.wait_for_screen(timeout, |lines| {
+        lines.iter().any(|l| l.contains("Include expiration"))
+            && !lines.iter().any(|l| l.contains("Context and usage"))
+    });
+    assert!(
+        !screen.iter().any(|l| l.contains("Context and usage")),
+        "{screen:?}"
+    );
+    visible(&mut tui, "Include expiration");
+    tui.write_input(b"\r");
+    visible(&mut tui, "1 pending");
+    tui.write_input(b"\x1b");
+    visible(&mut tui, "Press Esc again to cancel current turn");
+    tui.write_input(b"\x1b");
+    // The pending correction survives foreground cancellation. Release its
+    // response before expecting idle, then require a distinct answer to Continue.
+    visible(&mut tui, "Cancelled");
+    std::fs::write(steps.path().join("run"), "").unwrap();
+    visible(&mut tui, "Fixture review complete.");
+    visible(&mut tui, "Enter to send");
+    tui.write_input(b"Continue the review\r");
+    visible(&mut tui, "Simulation continued.");
+    visible(&mut tui, "Enter to send");
+    tui.write_input(b"\x03\x03\x03");
+    assert!(tui.wait_or_kill(timeout).success());
 }

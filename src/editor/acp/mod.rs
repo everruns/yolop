@@ -72,6 +72,7 @@ pub(crate) fn advertised_auth_methods(setup_page: bool) -> Vec<AuthMethod> {
 /// and session-log directory come from the CLI invocation and are shared
 /// across every session the client opens.
 struct ConfigRuntimeFactory {
+    simulation: crate::simulation::Options,
     provider: ProviderChoice,
     provider_was_explicit: bool,
     settings: Arc<SettingsStore>,
@@ -95,10 +96,17 @@ impl RuntimeFactory for ConfigRuntimeFactory {
     }
 
     fn auth_methods(&self) -> Vec<AuthMethod> {
+        if self.simulation.enabled() {
+            return Vec::new();
+        }
         advertised_auth_methods(self.setup_page.is_some())
     }
 
     async fn authenticate(&self, method_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.simulation.enabled(),
+            "authentication is disabled in simulation"
+        );
         match method_id {
             "codex_browser" => {
                 let auth = crate::auth::codex::sign_in_with_browser(&self.settings).await?;
@@ -120,6 +128,10 @@ impl RuntimeFactory for ConfigRuntimeFactory {
     }
 
     async fn codex_device_login(&self, on_code: server::DeviceCodeSink) -> Result<()> {
+        anyhow::ensure!(
+            !self.simulation.enabled(),
+            "authentication is disabled in simulation"
+        );
         let client_id = crate::auth::codex::device_sign_in_client_id(&self.settings.snapshot())?;
         let pending = crate::auth::codex::start_device_login(&client_id).await?;
         on_code(&pending.verification_uri, &pending.user_code);
@@ -128,6 +140,10 @@ impl RuntimeFactory for ConfigRuntimeFactory {
     }
 
     async fn logout(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.simulation.enabled(),
+            "authentication is disabled in simulation"
+        );
         // The two browser logins store a Codex OAuth grant and an OpenRouter
         // key; logging out forgets both. Keys from the environment stay, since
         // yolop never stored them.
@@ -202,6 +218,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
             self.sessions_dir.clone(),
             self.settings.clone(),
             BuildOptions {
+                simulation: self.simulation.clone(),
                 client_ui: ClientUiContext::Acp,
                 ask_user_responder: Some(ask_user),
                 acp_allow_hosted_provider_fallback: !self.provider_was_explicit,
@@ -238,8 +255,10 @@ pub async fn run_stdio(
     setup_page: bool,
     extra_environment_context: Vec<(String, String)>,
     coordinator: bool,
+    simulation: crate::simulation::Options,
 ) -> Result<()> {
     let factory = Arc::new(ConfigRuntimeFactory {
+        simulation,
         provider,
         provider_was_explicit,
         setup_page: setup_page.then(|| setup_page::SetupPageService::new(settings.clone())),

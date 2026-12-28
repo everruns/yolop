@@ -34,6 +34,10 @@ other:
   output, live activity, or status values assert the terminal-independent
   presentation model; terminal-buffer tests are layout coverage, not proof of
   visible semantics.
+- **Interaction changes.** Select the [journeys](../../../knowledge/specs/interaction-journeys.md)
+  affected by the change. Exercise the real binary with `--simulate`, including
+  an event during a draft and the first input after settlement. Check ACP
+  receipts separately from completion. Record which hosts were exercised.
 - **The smoke test.** Run the affected flow end to end. Agent-loop changes go
   through a live provider (`doppler run -- cargo run -- --provider openai -p
   "<focused prompt>"`); for offline-safe changes, `--provider llmsim` proving
