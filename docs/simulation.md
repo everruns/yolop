@@ -138,6 +138,18 @@ python3 scripts/review_journeys.py /tmp/before /tmp/after > review.html
 
 ## Check an actual client
 
+Run `python3 scripts/provider_smoke.py` to exercise provider setup and saved
+model menus without an account. A loopback model chooses between two fixed
+shell commands in response to add and remove requests. The CLI, fullscreen,
+light, inline and ACP v1 each run both requests. A separate process reads
+the resulting menu. This tests delivery and persistence. It cannot measure
+how a live model interprets different wording.
+
+The ACP check opens the setup link from an empty profile, edits the menu,
+connects the loopback provider and explicitly selects its model in the open
+thread. It waits for an answer from that provider before logging out. Saving
+the form alone can leave an existing thread on its previous model.
+
 For Paseo, put the Paseo CLI on PATH (tested with `@getpaseo/cli@0.22.4`)
 and run `python3 scripts/paseo_smoke.py` on Linux. It registers Yolop under a
 temporary home, adds simulation arguments, and starts a private daemon on a

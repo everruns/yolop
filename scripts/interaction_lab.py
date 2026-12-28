@@ -401,7 +401,10 @@ def terminal_case(command, env, cwd, trace, case, host, seed):
             t.see("Parallel fixture review complete", "Enter to send")
             if host != "expanded":
                 t.key("C-o")
-                frame = t.see("unit checks", "integration checks")
+                # The inline panel can span multiple writes. Wait for its
+                # footer before counting output rows in the captured frame.
+                ready = "Esc close" if host == "inline" else "Enter to send"
+                frame = t.see("unit checks", "integration checks", ready)
                 assert frame.count("stdout:") == 2, (
                     "command labels alone are not output"
                 )
