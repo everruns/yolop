@@ -127,9 +127,10 @@ fn command_descriptors() -> Vec<CommandDescriptor> {
                 &["compact", "expanded", "toggle"],
             )],
         ),
+        login_command(),
         cmd(
             "model",
-            "show the current model or open the model picker",
+            "open the model picker or manage the menu with add, remove, move, search, test (paid)",
             &[opt("id", "Model ID to select; omit to open the picker.")],
         ),
         cmd(
@@ -252,10 +253,27 @@ pub(crate) fn ui_command_for(name: &str, arg: Option<String>) -> Option<UiComman
             command: arg.unwrap_or_default(),
         }),
         "quit" => Some(UiCommand::Quit),
+        "login" => Some(UiCommand::OpenSetup {
+            provider: arg,
+            reauthenticate: true,
+        }),
         "model" => Some(UiCommand::OpenModelOverlay { arg }),
         "effort" => Some(UiCommand::OpenEffortOverlay { arg }),
         _ => None,
     }
+}
+
+/// Sign-in needs a client capable of showing a secure prompt or browser.
+pub(crate) fn login_command() -> CommandDescriptor {
+    cmd(
+        "login",
+        "Sign in to a provider",
+        &[opt_with_suggestions(
+            "provider",
+            "Provider name",
+            crate::runtime::SUPPORTED_PROVIDERS,
+        )],
+    )
 }
 
 fn cmd(name: &str, description: &str, args: &[CommandArg]) -> CommandDescriptor {

@@ -1267,6 +1267,7 @@ impl Provider {
     pub fn presence_env_vars(self) -> &'static [&'static str] {
         match self {
             Provider::Ollama => &["OLLAMA_BASE_URL", "OLLAMA_API_KEY"],
+            Provider::Custom => &["CUSTOM_BASE_URL", "CUSTOM_API_KEY"],
             _ => self.token_env_vars(),
         }
     }
@@ -1711,7 +1712,45 @@ pub(crate) fn registered_drivers(settings: Arc<SettingsStore>) -> DriverRegistry
     driver_registry
 }
 
+type ValidationKey = (String, String, [u8; 32]);
+
 impl ResolvedModel {
+    /// Keep the issuing OAuth route and rotation policy on every driver path.
+    pub(crate) fn driver_config(&self) -> everruns_contracts::ProviderConfig {
+        let mut config = everruns_contracts::ProviderConfig::new(self.provider_type.clone());
+        if let Some(key) = &self.api_key {
+            config = config.with_api_key(key);
+        }
+        if let Some(url) = &self.base_url {
+            config = config.with_base_url(url);
+        }
+        if let Some(metadata) = &self.provider_metadata {
+            config = config.with_metadata(metadata.clone());
+        }
+        config
+    }
+
+    // Never retain a second copy of the bearer in the availability cache.
+    fn validation_key(&self) -> ValidationKey {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in [&self.base_url, &self.api_key] {
+            let bytes = field.as_deref().unwrap_or_default().as_bytes();
+            hash.update(bytes.len().to_le_bytes());
+            hash.update(bytes);
+        }
+        if let Some(meta) = &self.provider_metadata {
+            hash.update(
+                serde_json::to_vec(&(&meta.account_id, &meta.extra)).expect("JSON metadata"),
+            );
+        }
+        (
+            self.provider_type.to_string(),
+            self.model.clone(),
+            hash.finalize().into(),
+        )
+    }
+
     pub(crate) fn provider_key(&self) -> everruns_contracts::runtime_provider::ProviderKey {
         self.provider_metadata
             .as_ref()
@@ -3485,7 +3524,7 @@ pub struct ModelState {
     provider_store: Arc<dyn RuntimeProviderStore>,
     settings: Arc<SettingsStore>,
     driver_registry: DriverRegistry,
-    validated_models: Arc<AsyncRwLock<HashSet<(String, String)>>>,
+    validated_models: Arc<AsyncRwLock<HashSet<ValidationKey>>>,
 }
 
 impl ModelState {
@@ -3528,7 +3567,7 @@ impl ModelState {
         let resolved = selected.model_with_provider(&self.settings.snapshot())?;
         let provider_name = resolved.provider_type.to_string();
         let model_id = resolved.model.clone();
-        let cache_key = (provider_name.clone(), model_id.clone());
+        let cache_key = resolved.validation_key();
         if self.validated_models.read().await.contains(&cache_key) {
             return Ok(());
         }
@@ -3547,17 +3586,7 @@ impl ModelState {
             return Ok(());
         }
 
-        // Upstream removed its ResolvedModel -> ProviderConfig helper when it
-        // split credentials from model selection; build the config here.
-        let mut config = everruns_contracts::driver_registry::ProviderConfig::new(
-            resolved.provider_type.clone(),
-        );
-        if let Some(key) = &resolved.api_key {
-            config = config.with_api_key(key);
-        }
-        if let Some(base_url) = &resolved.base_url {
-            config = config.with_base_url(base_url);
-        }
+        let config = resolved.driver_config();
         let driver = self.driver_registry.create_chat_driver(&config)?;
         let discovered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let models = driver
@@ -3571,7 +3600,10 @@ impl ModelState {
             .await
         })
             .await
-            .map_err(|_| anyhow!("{provider_name} model availability check timed out; the turn was not started and is safe to resume"))??;
+            .map_err(|_| anyhow!("{provider_name} model availability check timed out; the turn was not started and is safe to resume"))?
+        .map_err(|err| {
+            crate::capabilities::model_discovery::catalog_error(selected.provider_name(), &err)
+        })?;
 
         // The catalog this check already paid for is also where a gateway
         // describes models the curated registry has never seen, so keep it
@@ -3651,8 +3683,15 @@ impl ModelState {
             .find(|entry| entry.provider == provider && entry.model == model)
             .map(|entry| entry.spec())
             .unwrap_or_else(|| model.to_string());
-        let selected =
-            ProviderChoice::default_for_provider_name(provider)?.resolve_model_spec(&spec)?;
+        let selected = resolve_for_settings(provider, &settings)?
+            .choice
+            .resolve_model_spec(&spec)?;
+        crate::capabilities::model_discovery::validate_selection(
+            &selected,
+            &settings,
+            &self.settings,
+        )
+        .await?;
         let resolved = selected.model_with_provider(&settings)?;
         self.provider_store
             .set_default_model_spec(resolved.model_spec())
@@ -4052,16 +4091,7 @@ impl everruns_core::ProviderStore for YolopProviderStore {
         if resolved.provider_type == DriverId::LlmSim {
             return Ok(None);
         }
-        let mut config = everruns_contracts::driver_registry::ProviderConfig::new(
-            resolved.provider_type.clone(),
-        );
-        if let Some(key) = &resolved.api_key {
-            config = config.with_api_key(key);
-        }
-        if let Some(base_url) = &resolved.base_url {
-            config = config.with_base_url(base_url);
-        }
-        Ok(Some(config))
+        Ok(Some(resolved.driver_config()))
     }
 }
 
@@ -8256,7 +8286,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn setup_is_the_only_provider_configuration_command() {
+    async fn setup_and_provider_shortcuts_are_available_without_token_commands() {
         let workspace = tempfile::tempdir().expect("workspace");
         let sessions = tempfile::tempdir().expect("sessions");
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
@@ -8276,7 +8306,27 @@ mod tests {
         let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
 
         assert!(names.contains(&"setup"), "commands: {names:?}");
-        for removed in ["provider", "token", "model", "onboard"] {
+        for name in ["provider", "logout"] {
+            assert!(names.contains(&name));
+        }
+        settings_for_assert.mock_catalog("openai", &["gpt-6.1-sol", "gpt-5.4"]);
+        for args in ["local", "local Qwen/Qwen3-8B"] {
+            let result = built
+                .handles
+                .session
+                .run_command("provider", Some(args))
+                .await
+                .unwrap();
+            assert!(!result.success, "{args}");
+            assert!(
+                result.message.contains("temporarily disabled"),
+                "{}",
+                result.message
+            );
+            assert_eq!(built.model.provider_name(), "llmsim");
+            assert!(settings_for_assert.snapshot().default_provider.is_none());
+        }
+        for removed in ["token", "model", "login", "onboard"] {
             assert!(
                 !names.contains(&removed),
                 "/{removed} should not be a visible setup command: {names:?}"
@@ -8510,6 +8560,7 @@ mod tests {
         );
 
         // … and the wizard's atomic `provider custom <model>` form succeeds.
+        settings_for_assert.mock_catalog("custom", &["qwen3-coder"]);
         let model = run("provider custom qwen3-coder").await;
         assert!(model.success, "{}", model.message);
         assert_eq!(built.model.provider_label(), "custom/qwen3-coder");
@@ -9609,6 +9660,59 @@ mod tests {
     }
 
     #[test]
+    fn provider_store_preserves_chatgpt_route_and_validation_identity() {
+        use everruns_core::ProviderStore;
+        let _guard = crate::testing::test_env::lock();
+        let old = std::env::var_os("CODEX_ACCESS_TOKEN");
+        unsafe {
+            std::env::remove_var("CODEX_ACCESS_TOKEN");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(dir.path().join("settings.toml")));
+        let choice = ProviderChoice::default_for_provider_name("codex").unwrap();
+        let auth = crate::config::CodexAuth {
+            access_token: "fixture".into(),
+            account_id: Some("acct".into()),
+            client_id: Some("client".into()),
+            refresh_token: Some("rotate".into()),
+            expires_at: None,
+            email: None,
+            open_source: Some(crate::config::OpenSourceGrant {
+                id_token: None,
+                subject: Some("fixture-subject".into()),
+                scopes: vec!["chatgpt.tokens.use.direct".into()],
+            }),
+        };
+        settings.save_chatgpt_login(None, auth).unwrap();
+        let store = YolopProviderStore {
+            provider: Arc::new(RwLock::new(choice)),
+            settings,
+        };
+        let mut resolved = store.resolved().unwrap();
+        let config = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(store.get_provider_config(&resolved.provider_key()))
+            .unwrap()
+            .unwrap();
+        if let Some(old) = old {
+            unsafe {
+                std::env::set_var("CODEX_ACCESS_TOKEN", old);
+            }
+        }
+        assert_eq!(config.metadata.extra.unwrap()["flow"], "open-source");
+        assert_eq!(config.metadata.refresh_token.as_deref(), Some("rotate"));
+        assert_eq!(config.metadata.account_id.as_deref(), Some("acct"));
+        let first = resolved.validation_key();
+        resolved.api_key = Some("second".into());
+        assert_ne!(first, resolved.validation_key());
+        let second = resolved.validation_key();
+        resolved.base_url = Some("http://localhost".into());
+        assert_ne!(second, resolved.validation_key());
+    }
+
+    #[test]
     fn codex_model_with_provider_uses_external_driver_metadata() {
         let _guard = crate::testing::test_env::lock();
         unsafe {
@@ -9638,7 +9742,7 @@ mod tests {
             DriverId::external(crate::drivers::codex::CODEX_DRIVER_ID)
         );
         assert_eq!(model.api_key.as_deref(), Some("access-token"));
-        let metadata = model.provider_metadata.expect("metadata");
+        let metadata = model.driver_config().metadata;
         assert_eq!(metadata.refresh_token.as_deref(), Some("refresh-token"));
         assert_eq!(metadata.account_id.as_deref(), Some("acc_123"));
         assert_eq!(
@@ -9688,7 +9792,7 @@ mod tests {
             std::env::remove_var("CODEX_ACCESS_TOKEN");
         }
         assert_eq!(model.api_key.as_deref(), Some("environment-access-token"));
-        let metadata = model.provider_metadata.expect("metadata");
+        let metadata = model.driver_config().metadata;
         assert_eq!(metadata.refresh_token, None);
         assert_eq!(metadata.account_id, None);
         assert_eq!(

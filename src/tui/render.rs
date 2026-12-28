@@ -978,7 +978,7 @@ pub(crate) fn setup_overlay_content(
             // No spacer before the footer here, unlike the other steps: that
             // row is worth more as a tenth provider than as whitespace.
             lines.push(setup_footer(
-                "Enter select · c configure · x log out · ↑/↓ move · Esc cancel",
+                "Enter select · c configure · x log out · w web setup · Esc cancel",
             ));
         }
         Some(SetupStep::BaseUrlInput { value, error }) => {
@@ -1175,7 +1175,9 @@ pub(crate) fn setup_overlay_content(
                 }
             }
             push_setup_error(&mut lines, error.as_deref());
-            lines.push(setup_footer("Enter confirm · ↑/↓ move · Esc back"));
+            lines.push(setup_footer(
+                "Enter use · a add · r refresh · t paid test · Esc back",
+            ));
         }
         Some(SetupStep::PickListedModel { selected, error }) => {
             lines.push(setup_title("Models"));
@@ -1196,7 +1198,7 @@ pub(crate) fn setup_overlay_content(
             }
             push_setup_error(&mut lines, error.as_deref());
             lines.push(setup_footer(
-                "Enter confirm · ↑/↓ move · Esc cancel · `yolop config models` to edit",
+                "Enter use · a browse · d remove · J/K reorder · t paid test · Esc cancel",
             ));
         }
         Some(SetupStep::PickEffort { selected, error }) => {
@@ -1277,7 +1279,7 @@ pub(crate) fn setup_picker(app: &App) -> Option<SetupPicker> {
                 })
                 .collect();
             let footer = vec![setup_footer(
-                "Enter select · c configure · x log out · ↑/↓ move · Esc cancel",
+                "Enter select · c configure · x log out · w web setup · Esc cancel",
             )];
             Some(SetupPicker {
                 header,
@@ -1372,7 +1374,7 @@ pub(crate) fn setup_picker(app: &App) -> Option<SetupPicker> {
             let mut footer = Vec::new();
             push_setup_error(&mut footer, error.as_deref());
             footer.push(setup_footer(
-                "Enter confirm · ↑/↓ move · Esc cancel · `yolop config models` to edit",
+                "Enter use · a browse · d remove · J/K reorder · t paid test · Esc cancel",
             ));
             Some(SetupPicker {
                 header,
@@ -1418,7 +1420,9 @@ pub(crate) fn setup_picker(app: &App) -> Option<SetupPicker> {
                 .collect();
             let mut footer = Vec::new();
             push_setup_error(&mut footer, error.as_deref());
-            footer.push(setup_footer("Enter confirm · ↑/↓ move · Esc back"));
+            footer.push(setup_footer(
+                "Enter use · a add · r refresh · t paid test · Esc back",
+            ));
             Some(SetupPicker {
                 header,
                 options,

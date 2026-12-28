@@ -144,6 +144,10 @@ for the next sign-in.
 
 ### Inference
 
+Catalog browsing, explicit model checks, preflight, test calls and inference
+must carry the same issuing client, flow, account and credential source.
+Stored grants use the shared rotation store for discovery as well as chat.
+
 The `codex` provider name and existing browser/device UX stay in Yolop. A saved
 `flow = "open-source"` selects Everruns' ChatGPT-plan driver on the public
 Responses API; other logins select the shared legacy Codex driver. Everruns

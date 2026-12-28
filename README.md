@@ -74,6 +74,7 @@ that version are unaffected.
 ```bash
 yolop
 # > /setup    connect a provider (guided)
+# > /setup web    open settings in your browser
 # > /model    pick a model any time
 ```
 
@@ -201,6 +202,33 @@ Transparent authorship: commits yolop creates keep your git identity with a `Co-
 
 ## Providers and models
 
+Click the provider in the terminal footer or type `/provider`. Press `c` to
+configure the selected provider, `x` to log out, or `w` for web setup.
+From a shell, run `yolop setup web`. The temporary link opens on the machine
+running Yolop. Keep it private. In an editor, use `/setup web` unless the
+agent runs with `--no-acp-setup-page`.
+
+These commands work in the terminal and ACP editor chat even when the
+current model cannot answer.
+
+| Command | Effect |
+|---|---|
+| `/provider openrouter` | Choose OpenRouter. The terminal opens its model or credential picker. |
+| `/login codex` | Sign in again. For device sign-in use `/login codex --device`. |
+| `/logout codex` | Forget the saved login. Unset any reported environment variable and restart Yolop to remove inherited credentials. |
+| `/model` | Open the terminal picker or list the menu in an editor. |
+| `/model search nemotron --provider openrouter` | Look up provider model IDs. |
+| `/model add openrouter/vendor/model` | Add a catalog ID to the menu. Replace `vendor/model` with the real ID. |
+| `/model move openrouter/vendor/model 1` | Put the entry first. |
+| `/model remove openrouter/vendor/model` | Remove a menu entry. |
+| `/model test` | Send one potentially **billable** ping to the current model. Append a reference to test another model. |
+
+In the picker use `a` to browse, then `a` on a catalog entry to add it.
+Use `r` to refresh the catalog. In the menu use `d` to remove an entry and
+`J` or `K` to reorder. Catalog checks do not send a chat request.
+The web form saves defaults for new sessions. Use the model picker to
+switch an open session.
+
 Fourteen backends, one switch. Set a key once with `/setup`, override per run with flags.
 
 | Provider | Default model | Key |
@@ -258,7 +286,11 @@ Invalid explicit selections fail without substituting another model.
 
 **Custom.** Point any OpenAI compatible endpoint at yolop via `CUSTOM_BASE_URL` (plus `CUSTOM_API_KEY` when needed), or store it in a profile. The model comes from your profile pick, falling back to the provider default.
 
-**Local (temporarily disabled for security).** The current engine has unfixed security advisories, so inference remains disabled. Listing and removing installed weights work in every build. Weight downloads require the `local-inference` feature, for example `cargo install yolop --locked --features local-inference`. The default Homebrew build omits weight downloads. Enabling this feature leaves inference disabled.
+**Local (temporarily disabled for security).** If you previously saved `local`
+as the default, the terminal and ACP start in offline mode. Use `/provider`
+to choose a working provider.
+
+The current engine has unfixed security advisories, so inference remains disabled. Listing and removing installed weights work in every build. Weight downloads require the `local-inference` feature, for example `cargo install yolop --locked --features local-inference`. The default Homebrew build omits weight downloads. Enabling this feature leaves inference disabled.
 
 </details>
 

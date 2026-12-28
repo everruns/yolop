@@ -789,6 +789,8 @@ pub(crate) fn save_table_to(path: &Path, table: &Table) -> Result<()> {
 /// optional sparse profile stay separate in memory; snapshots merge them for
 /// reads, while mutations flush only their owning layer via atomic rename.
 pub struct SettingsStore {
+    #[cfg(test)]
+    pub(crate) test_catalogs: Mutex<BTreeMap<String, Vec<String>>>,
     path: PathBuf,
     inner: Mutex<SettingsState>,
 }
@@ -829,6 +831,7 @@ fn load_fingerprinted<T>(
     Ok((load(path)?, fingerprint))
 }
 
+#[derive(Clone)]
 struct SettingsState {
     base: Settings,
     base_fingerprint: Option<FileFingerprint>,
@@ -847,11 +850,21 @@ impl SettingsState {
 }
 
 impl SettingsStore {
+    #[cfg(test)]
+    pub(crate) fn mock_catalog(&self, provider: &str, models: &[&str]) {
+        self.test_catalogs.lock().unwrap().insert(
+            provider.into(),
+            models.iter().map(|m| m.to_string()).collect(),
+        );
+    }
+
     pub fn open(path: PathBuf) -> Self {
         let base_fingerprint = file_fingerprint(&path);
         let settings = load_from(&path);
         Self {
             path,
+            #[cfg(test)]
+            test_catalogs: Default::default(),
             inner: Mutex::new(SettingsState {
                 base: settings,
                 base_fingerprint,
@@ -870,6 +883,8 @@ impl SettingsStore {
         )?;
         Ok(Self {
             path,
+            #[cfg(test)]
+            test_catalogs: Default::default(),
             inner: Mutex::new(SettingsState {
                 base: settings,
                 base_fingerprint,
@@ -1237,6 +1252,59 @@ impl SettingsStore {
         )
     }
 
+    /// Commit a validated form without exposing intermediate changes to watchers.
+    /// API keys stay global even when a profile owns the model selection.
+    pub(crate) fn save_provider_form(
+        &self,
+        provider: &str,
+        key: &str,
+        url: &str,
+        model: &str,
+    ) -> Result<()> {
+        let mut state = self.lock_fresh_for_update()?;
+        let mut next = (*state).clone();
+        if !key.is_empty() {
+            next.base.tokens.insert(provider.into(), key.into());
+        }
+        if let Some(profile) = &mut next.profile {
+            profile.overlay.default_provider = Some(Some(provider.into()));
+            if !url.is_empty() {
+                profile
+                    .overlay
+                    .base_urls
+                    .insert(provider.into(), Some(url.into()));
+            }
+            if !model.is_empty() {
+                profile
+                    .overlay
+                    .default_models
+                    .insert(provider.into(), Some(model.into()));
+            }
+            if !key.is_empty() {
+                self.save_base_locked(&mut next)?;
+            }
+            if let Err(err) = self.save_overlay_locked(&mut next) {
+                if !key.is_empty() {
+                    self.save_base_locked(&mut state)?;
+                }
+                return Err(err);
+            }
+        } else {
+            next.base.default_provider = Some(provider.into());
+            if !url.is_empty() {
+                next.base.base_urls.insert(provider.into(), url.into());
+            }
+            if !model.is_empty() {
+                next.base
+                    .default_models
+                    .insert(provider.into(), model.into());
+            }
+            self.save_base_locked(&mut next)?;
+        }
+        *state = next;
+        Ok(())
+    }
+
     pub fn set_token(&self, provider: String, token: String) -> Result<()> {
         let mut guard = self.lock_fresh_for_update()?;
         guard.base.tokens.insert(provider, token);
@@ -1375,6 +1443,7 @@ impl SettingsStore {
     }
 
     /// Returns whether a Codex login was actually present before removal.
+    #[cfg(test)]
     pub fn clear_codex_auth(&self) -> Result<bool> {
         let _lease = oauth_store::rotation_lock(&self.path)?;
         self.clear_codex_auth_under_lease()
@@ -1589,6 +1658,33 @@ mod tests {
         std::fs::create_dir_all(&profiles).expect("profiles dir");
         std::fs::write(profiles.join(format!("{name}.toml")), body).expect("profile");
         SettingsStore::open_with_profile(dir.join("settings.toml"), name).expect("open")
+    }
+
+    #[test]
+    fn provider_form_keeps_secrets_global_and_defaults_in_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = store_with_profile(dir.path(), "review", "");
+        let path = dir.path().join("settings.toml");
+        let endpoint = "https://example.test/v1";
+        settings
+            .save_provider_form("custom", "fixture-key", endpoint, "first")
+            .unwrap();
+        settings
+            .save_provider_form("custom", "", "", "second")
+            .unwrap();
+        let global = SettingsStore::open(path.clone()).snapshot();
+        assert_eq!(global.token_for("custom"), Some("fixture-key"));
+        assert!(global.default_provider.is_none());
+        assert!(global.base_url_for("custom").is_none());
+        assert!(global.model_for("custom").is_none());
+        let profile = SettingsStore::open_with_profile(path, "review").unwrap();
+        let saved = profile.snapshot();
+        assert_eq!(saved.default_provider.as_deref(), Some("custom"));
+        assert_eq!(saved.model_for("custom"), Some("second"));
+        assert_eq!(saved.base_url_for("custom"), Some(endpoint));
+        assert_eq!(saved.token_for("custom"), Some("fixture-key"));
+        let overlay = std::fs::read_to_string(profile.active_profile_path().unwrap()).unwrap();
+        assert!(!overlay.contains("fixture-key"));
     }
 
     #[test]

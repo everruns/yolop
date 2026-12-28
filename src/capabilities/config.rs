@@ -446,6 +446,9 @@ impl ConfigCapability {
                     Err(error) => return ToolExecutionResult::tool_error(error),
                 };
                 let entry = &models[index];
+                if let Err(error) = validate_default_provider(&entry.provider) {
+                    return ToolExecutionResult::tool_error(error.to_string());
+                }
                 if let Err(error) =
                     settings.set_configured_model(entry.provider.clone(), entry.model.clone())
                 {
@@ -744,6 +747,11 @@ impl ConfigWriter {
     }
 }
 
+fn validate_default_provider(provider: &str) -> anyhow::Result<()> {
+    let choice = crate::runtime::ProviderChoice::default_for_provider_name(provider)?;
+    crate::ensure_provider_is_built_in(&choice)
+}
+
 impl ConfigWriter {
     fn apply(&self, target: &KeyTarget, value: &str, clearing: bool) -> Result<String, String> {
         let path = if is_profileable_target(target) {
@@ -783,6 +791,7 @@ impl ConfigWriter {
                         SUPPORTED_PROVIDERS.join(", ")
                     ));
                 }
+                validate_default_provider(&provider).map_err(|err| err.to_string())?;
                 self.settings
                     .set_default_provider(Some(provider.clone()))
                     .map_err(map_err)?;
@@ -1425,6 +1434,13 @@ mod tests {
             settings.snapshot().default_provider.as_deref(),
             Some("anthropic")
         );
+
+        let rejected = tool
+            .execute(json!({ "key": "default_provider", "value": "LOCAL" }))
+            .await;
+        assert!(matches!(rejected, ToolExecutionResult::ToolError(_)));
+        let saved = SettingsStore::open(settings.path().into()).snapshot();
+        assert_eq!(saved.default_provider.as_deref(), Some("anthropic"));
 
         tool.execute(json!({ "key": "models.anthropic", "value": "claude-opus-4-5" }))
             .await;

@@ -225,12 +225,28 @@ pub(crate) fn openrouter_error_hints(message: &str) -> Vec<String> {
     Vec::new()
 }
 
+const PROVIDER_APOLOGIES: [&str; 3] = [
+    "There is a misconfiguration with the AI provider. Please contact support.",
+    "I encountered an error while processing your request.",
+    "The AI provider is not set up correctly.",
+];
+
 /// Generic everruns apologies that hide a classified, user-fixable error.
 pub(crate) fn is_generic_provider_apology(text: &str) -> bool {
-    let text = text.trim();
-    text.eq_ignore_ascii_case(
-        "There is a misconfiguration with the AI provider. Please contact support.",
-    ) || text.starts_with("I encountered an error while processing your request.")
+    let text = text.trim_start();
+    PROVIDER_APOLOGIES.iter().any(|phrase| {
+        text.get(..phrase.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(phrase))
+    })
+}
+
+pub(crate) fn could_be_provider_apology(text: &str) -> bool {
+    let text = text.trim_start();
+    PROVIDER_APOLOGIES.iter().any(|phrase| {
+        phrase
+            .get(..text.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(text))
+    })
 }
 
 fn markdown_link(label: &str, url: &str) -> String {

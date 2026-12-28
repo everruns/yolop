@@ -18,7 +18,7 @@ mod modes;
 mod protocol;
 mod questions;
 mod server;
-mod setup_page;
+pub(crate) mod setup_page;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,6 +95,10 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         crate::runtime::saved_sessions::exists(&session_dir, session_id).await
     }
 
+    fn simulation_enabled(&self) -> bool {
+        self.simulation.enabled()
+    }
+
     fn auth_methods(&self) -> Vec<AuthMethod> {
         if self.simulation.enabled() {
             return Vec::new();
@@ -147,8 +151,11 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         // The two browser logins store a Codex OAuth grant and an OpenRouter
         // key; logging out forgets both. Keys from the environment stay, since
         // yolop never stored them.
-        self.settings.clear_codex_auth()?;
-        self.settings.clear_token("openrouter")?;
+        for provider in ["codex", "openrouter"] {
+            crate::capabilities::setup_cli::SetupCliCapability::logout(&self.settings, provider)
+                .await
+                .map_err(anyhow::Error::msg)?;
+        }
         Ok(())
     }
 
@@ -1248,6 +1255,7 @@ mod tests {
     async fn standard_config_options_select_the_live_session_model() {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let settings = SettingsStore::open(sessions.path().join("settings.toml"));
+        settings.mock_catalog("ollama", &["llama3.2", "qwen2.5-coder"]);
         settings
             .set_token("ollama".to_string(), "local".to_string())
             .expect("mark Ollama configured");
@@ -1265,8 +1273,11 @@ mod tests {
                 },
             ])
             .expect("write the model list");
-        let (mut w, mut reader, _server) =
-            start_raw_server(fixed("unused"), sessions.path().to_path_buf());
+        let (mut w, mut reader, _server) = start_raw_server_with_settings(
+            fixed("unused"),
+            sessions.path().to_path_buf(),
+            Arc::new(settings),
+        );
         send_json(
             &mut w,
             json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": 1 } }),
@@ -1380,6 +1391,7 @@ mod tests {
     async fn openrouter_muse_accepts_xhigh_before_discovery() {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        settings.mock_catalog("openrouter", &["meta/muse-spark-1.3-contributor"]);
         settings
             .set_token("openrouter".to_string(), "test-token".to_string())
             .expect("mark OpenRouter configured");
@@ -1947,14 +1959,15 @@ mod tests {
             .expect("setup command");
         assert_eq!(
             setup["description"],
-            "Configure provider, API key, and model. Arguments: action (optional): status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>"
+            "Configure providers or open /setup web. Arguments: action (optional): web | login | logout | status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>"
         );
         assert_eq!(setup["input"]["hint"], "<action>");
         let suggestions = setup["_meta"]["yolop.dev/command"]["args"][0]["suggestions"]
             .as_array()
             .expect("setup suggestions");
         assert!(
-            suggestions.iter().any(|s| s == "login")
+            suggestions.iter().any(|s| s == "web")
+                && suggestions.iter().any(|s| s == "login")
                 && suggestions.iter().any(|s| s == "status")
                 && suggestions.iter().any(|s| s == "provider openai"),
             "expected setup choices in command metadata, got: {setup:?}"
@@ -2028,6 +2041,74 @@ mod tests {
             offered, expected,
             "setup link should be offered exactly when no provider is connected"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_web_setup_gives_a_shell_command_without_inference() {
+        let run = with_sdk_client(fixed("unwanted inference"), |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+            SdkClient::prompt(&mut session, "/setup web").await
+        })
+        .await;
+        assert!(run.assistant_text().contains("yolop setup web"));
+        assert!(!run.assistant_text().contains("unwanted inference"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_setup_shows_the_link_in_the_editor() {
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        settings
+            .set_token("openai".into(), "fixture".into())
+            .unwrap();
+        let url = "http://127.0.0.1:65000/setup?t=explicit";
+        let factory = Arc::new(SetupHintFactory {
+            inner: ScriptedFactory {
+                config: fixed("unwanted inference"),
+                sessions_dir: sessions.path().into(),
+                settings,
+            },
+            url: url.into(),
+        });
+        let run = with_factory(factory, |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+            SdkClient::prompt(&mut session, "/setup web").await
+        })
+        .await;
+        assert!(run.assistant_text().contains(url));
+        assert!(!run.assistant_text().contains("unwanted inference"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn management_commands_do_not_call_the_model() {
+        let runs = with_sdk_client(fixed("unwanted inference"), |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+            let mut runs = Vec::new();
+            for command in [
+                "/provider",
+                "/model add openrouter/vendor/demo:free",
+                "/model move openrouter/vendor/demo:free 1",
+                "/model remove openrouter/vendor/demo:free",
+                "/logout openrouter",
+            ] {
+                runs.push(SdkClient::prompt(&mut session, command).await?);
+            }
+            Ok(runs)
+        })
+        .await;
+        for run in runs {
+            assert!(!run.assistant_text().contains("unwanted inference"));
+            assert!(
+                run.updates_of_kind("tool_call_update")
+                    .iter()
+                    .any(|u| u["status"] == "completed"),
+                "{:?}",
+                run.updates_of_kind("tool_call_update")
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
