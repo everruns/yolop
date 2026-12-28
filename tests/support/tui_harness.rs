@@ -45,6 +45,7 @@ pub struct TuiSpawnOptions {
     /// Tracing filter passed to the spawned binary.
     pub rust_log: Option<String>,
     pub editor: Option<String>,
+    pub simulation: Option<(&'static str, PathBuf)>,
 }
 
 impl Default for TuiSpawnOptions {
@@ -60,6 +61,7 @@ impl Default for TuiSpawnOptions {
             workspace: None,
             rust_log: None,
             editor: None,
+            simulation: None,
         }
     }
 }
@@ -243,12 +245,15 @@ pub fn spawn_tui_llmsim_with_settings(
     let cols = options.cols;
     let session_dir = tempfile::tempdir().expect("session tempdir");
     let home = tempfile::tempdir().expect("home tempdir");
-    for settings_dir in [
-        home.path().join(".config/yolop"),
-        home.path().join("Library/Application Support/yolop"),
-    ] {
-        std::fs::create_dir_all(&settings_dir).expect("create settings dir");
-        std::fs::write(settings_dir.join("settings.toml"), settings_toml).expect("write settings");
+    if options.simulation.is_none() {
+        for settings_dir in [
+            home.path().join(".config/yolop"),
+            home.path().join("Library/Application Support/yolop"),
+        ] {
+            std::fs::create_dir_all(&settings_dir).expect("create settings dir");
+            std::fs::write(settings_dir.join("settings.toml"), settings_toml)
+                .expect("write settings");
+        }
     }
     let pty_system = NativePtySystem::default();
     let pair = pty_system
@@ -261,7 +266,19 @@ pub fn spawn_tui_llmsim_with_settings(
         .expect("open pty");
 
     let mut cmd = CommandBuilder::new(binary);
-    cmd.args(["--provider", "llmsim", "--session-dir"]);
+    if let Some((scenario, steps)) = options.simulation {
+        cmd.args([
+            "--simulate",
+            scenario,
+            "--simulation-delay-ms",
+            "0",
+            "--simulation-steps",
+        ]);
+        cmd.arg(steps);
+    } else {
+        cmd.args(["--provider", "llmsim"]);
+    }
+    cmd.arg("--session-dir");
     cmd.arg(session_dir.path());
     if options.inline {
         cmd.arg("--inline");

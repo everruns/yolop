@@ -72,6 +72,7 @@ pub(crate) fn advertised_auth_methods(setup_page: bool) -> Vec<AuthMethod> {
 /// and session-log directory come from the CLI invocation and are shared
 /// across every session the client opens.
 struct ConfigRuntimeFactory {
+    simulation: crate::simulation::Options,
     provider: ProviderChoice,
     provider_was_explicit: bool,
     settings: Arc<SettingsStore>,
@@ -202,6 +203,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
             self.sessions_dir.clone(),
             self.settings.clone(),
             BuildOptions {
+                simulation: self.simulation.clone(),
                 client_ui: ClientUiContext::Acp,
                 ask_user_responder: Some(ask_user),
                 acp_allow_hosted_provider_fallback: !self.provider_was_explicit,
@@ -238,8 +240,10 @@ pub async fn run_stdio(
     setup_page: bool,
     extra_environment_context: Vec<(String, String)>,
     coordinator: bool,
+    simulation: crate::simulation::Options,
 ) -> Result<()> {
     let factory = Arc::new(ConfigRuntimeFactory {
+        simulation,
         provider,
         provider_was_explicit,
         setup_page: setup_page.then(|| setup_page::SetupPageService::new(settings.clone())),

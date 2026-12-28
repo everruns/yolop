@@ -10,6 +10,8 @@ and [`docs/`](../docs/); it must not link back into this internal bundle.
 
 ## Product direction and interaction
 
+- [Interaction journeys](specs/interaction-journeys.md), shared terminal and editor outcomes under asynchronous work.
+
 - [Task completion](specs/task-completion.md), the engine completion check and its continuation budget.
 
 - [Conversational control](specs/conversational-control.md), steering and interruption behavior.

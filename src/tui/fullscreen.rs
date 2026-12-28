@@ -463,3 +463,63 @@ mod theme_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+    use crate::tui::draft::restore_composer;
+    use tuika::testing::TestSession;
+    use tuika::{Application, ScopedElement, Signal, UpdateResult};
+
+    // Drive the same editor and layout as the async host without a PTY.
+    struct Composer {
+        editor: TextAreaState,
+        input: RectProbe,
+    }
+
+    impl Application for Composer {
+        fn update(&mut self, signal: Signal) -> UpdateResult {
+            if let Signal::Event(event) = signal {
+                let _ = self.editor.handle(&event);
+            }
+            UpdateResult::Dirty
+        }
+
+        fn view(&self, _: u64) -> ScopedElement<'_> {
+            composer_row(&self.editor, &self.input)
+        }
+    }
+
+    #[test]
+    fn restored_paste_stays_collapsed_across_resize_and_edit() {
+        let start = || {
+            let mut editor = TextAreaState::new();
+            restore_composer(
+                &mut editor,
+                "see [paste]",
+                &[("[paste]".into(), "payload".into())],
+            );
+            TestSession::from_app(
+                Composer {
+                    editor,
+                    input: RectProbe::new(),
+                },
+                40,
+                2,
+            )
+        };
+        let mut session = start();
+        session.assert_visible("> see [paste]");
+        session.resize(10, 3);
+        session.assert_in_bounds(session.state().input.rect());
+        session.type_text(" ok");
+        session.resize(40, 2);
+        session.assert_visible("> see [paste] ok");
+        assert_eq!(session.state().editor.text(), "see payload ok");
+
+        let mut replay = start();
+        replay.replay(session.recording());
+        assert_eq!(replay.snapshot(), session.snapshot());
+        assert_eq!(replay.state().editor.text(), "see payload ok");
+    }
+}

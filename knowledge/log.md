@@ -1,5 +1,12 @@
 # Knowledge Log
 
+## 2026-12-28, Reproducible interaction journeys
+
+- [Interaction journeys](specs/interaction-journeys.md) defines ten observable
+  outcomes across terminal and ACP sessions and maps them to simulation evidence.
+- The composer replay uses Tuika's new `TestSession`. All four [Tuika](specs/tuika.md)
+  crates track main until the API is published. Restore registry pins before release.
+
 ## 2026-12-27, Maintenance pass
 
 - [Configuration](specs/configuration.md), [extensions](specs/extensions.md),

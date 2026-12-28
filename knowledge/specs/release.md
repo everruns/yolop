@@ -202,6 +202,9 @@ The agent verifies before opening the release PR:
       an unpublished `yolop-yep` are validated by CI once it is live, see
       § Agent Steps).
 - [ ] `X.Y.Z` is greater than the latest crates.io version.
+- [ ] For changes to input, session lifecycle or editor events, run affected
+      [interaction journeys](interaction-journeys.md) and report which hosts
+      were verified automatically, manually or only through the wire.
 - [ ] Terminal verification current (see below) if the TUI renderer changed,
       Tier 1 green on the release commit, Tier 2 walked by a human.
 
