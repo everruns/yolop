@@ -1693,7 +1693,7 @@ pub(crate) mod test_support {
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let settings = Arc::new(SettingsStore::open(dir.path().join("settings.toml")));
-        settings.mock_catalog("openai", &["gpt-5.4", "gpt-5.5", "gpt-6.1-sol"]);
+        settings.mock_catalog("openai", &["gpt-5.4", "gpt-5.5", "gpt-6.2-sol"]);
         settings.mock_catalog("anthropic", &["claude-opus-4-8"]);
         // Seed credentials in the settings file so model resolution never depends
         // on ambient env vars (other tests in this binary clear API keys). This
