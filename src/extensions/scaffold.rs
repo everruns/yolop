@@ -127,8 +127,8 @@ fn validate(req: &ScaffoldRequest) -> Result<(), String> {
         && !req.skills
     {
         return Err(
-            "an extension must contribute something: pass at least one of `tools`, `hooks`, \
-             `commands`, `prompt`, `status`, or `skills`"
+            "an extension must contribute something: pass at least one of `--tool`, \
+             `--hook`, `--command`, `--prompt`, `--status`, or `--skills`"
                 .into(),
         );
     }
@@ -136,6 +136,13 @@ fn validate(req: &ScaffoldRequest) -> Result<(), String> {
         if hook.event != "pre_tool_use" && hook.event != "post_tool_use" {
             return Err(format!(
                 "invalid hook event `{}`: use `pre_tool_use` or `post_tool_use`",
+                hook.event
+            ));
+        }
+        // An empty glob matches every tool, the opposite of a scoped guard.
+        if hook.tool_name_glob.trim().is_empty() {
+            return Err(format!(
+                "hook `{}:` has an empty tool glob: name a tool, or drop the `:` to match all",
                 hook.event
             ));
         }

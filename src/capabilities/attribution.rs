@@ -58,7 +58,11 @@ impl Capability for AttributionCapability {
     fn category(&self) -> Option<&str> {
         Some("Examples")
     }
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         self.config.attribution_enabled().then(attribution_prompt)
     }
     fn system_prompt_preview(&self) -> Option<String> {
@@ -82,7 +86,7 @@ mod tests {
             SystemPromptContext::without_file_store(everruns_contracts::typed_id::SessionId::new());
 
         let enabled = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("enabled attribution prompt");
         assert!(enabled.contains(YOLOP_ATTRIBUTION_TRAILER));
@@ -97,6 +101,11 @@ mod tests {
         settings
             .set_attribution(false)
             .expect("disable attribution");
-        assert!(capability.system_prompt_contribution(&ctx).await.is_none());
+        assert!(
+            capability
+                .system_prompt_contribution(&ctx, &serde_json::Value::Null)
+                .await
+                .is_none()
+        );
     }
 }

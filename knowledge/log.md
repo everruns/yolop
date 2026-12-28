@@ -1,8 +1,174 @@
 # Knowledge Log
 
-## 2026-11-17, GPT-6.2 model conventions
+## 2026-12-28, GPT-6.2 model conventions
 
 - [Model list](specs/model-list.md): GPT-6.2 Sol is the current default and GPT-6.2 Astra the capable alternative in setup and suggestions. Saved explicit IDs and GPT-6 Luna evaluation policies remain unchanged. Full capability metadata follows the published Everruns profile registry.
+
+## 2026-12-28, Provider setup and model recovery
+
+- [Model list](specs/model-list.md) and [ACP](specs/acp.md) describe local
+  menu editing, per-provider logout and explicit web setup.
+- [ChatGPT sign-in](specs/chatgpt-sign-in.md) and [configuration](specs/configuration.md)
+  cover consistent driver credentials and availability checks.
+
+## 2026-12-28, Reproducible interaction journeys
+
+- [Interaction journeys](specs/interaction-journeys.md) defines ten observable
+  outcomes across terminal and ACP sessions and maps them to simulation evidence.
+- The composer replay uses Tuika's new `TestSession`. All four [Tuika](specs/tuika.md)
+  crates track main until the API is published. Restore registry pins before release.
+
+## 2026-12-27, Maintenance pass
+
+- [Configuration](specs/configuration.md), [extensions](specs/extensions.md),
+  [connectors](specs/connectors.md), [LSP](specs/lsp.md) and others name the
+  `yolop config` and `yolop extensions` commands instead of the retired agent
+  tools. The code behind those commands no longer implements the tool
+  interface, and `yolop extensions scaffold --hook` restores hook scaffolding,
+  which was reachable only through the old tool.
+- [Session coordination](specs/session-coordination.md) and
+  [background](specs/background.md) use the current upstream names (`threads`,
+  `coordinator`, `ask_parent`, `spawn_agents`).
+- [Configuration](specs/configuration.md): `yolop config` validates capability
+  refs against the full catalog outside a session too.
+- [Maintenance](specs/maintenance.md): a pass fixes its findings instead of
+  filing issues (owner decision).
+- Rust 1.101.0 is synchronized across CI, local builds and the evals.
+
+## 2026-12-18, Everruns main as a git source
+
+- [Maintenance](specs/maintenance.md): between everruns releases the
+  `everruns-*` family may track everruns `main` (owner decision); it returns to
+  exact crates.io pins before a yolop release. Adopted from main: core
+  `tool_argument_validation`, upstream `cancel_task` monitor disarming, the
+  engine's `WorkspacePolicy` write guard, and upstream's bounded disk grep for
+  the raw session store. Yolop's copies of each are removed. Model-facing grep
+  goes through the engine's `PolicyFileStore`, which walks the policy-filtered
+  listing with its own 5 MiB scan cap.
+
+## 2026-12-16, Codex device sign-in over ACP
+
+- [ACP](specs/acp.md): `/setup login codex --device` runs the Codex device
+  flow in the editor chat, and `/setup login <provider>` accepts a provider
+  name. A Codex login rejected by access enforcement now has a recovery path
+  inside ACP.
+- [ACP](specs/acp.md): the local setup page is on by default (owner decision).
+  `--no-acp-setup-page` or `acp_setup_page = false` turns it off;
+  `--acp-setup-page` is gone.
+
+## 2026-12-15, Approval is soft only
+
+- [Approval](specs/approval.md): Yolop is "anti-approve" (owner decision).
+  Soft approval is the only layer in the TUI and ACP. The ACP tool gate
+  (`session/request_permission`), the memory approval gate, the TUI hard
+  approval prompt, session grants and the thread approval relay are removed.
+  [ACP](specs/acp.md), [memory](specs/memory.md),
+  [session coordination](specs/session-coordination.md),
+  [shell execution](specs/sandboxing.md), [terminal workflows](specs/terminal-workflows.md),
+  [tuika](specs/tuika.md), [native edit tools](specs/native-edit-tools.md) and
+  [maintenance](specs/maintenance.md) follow.
+
+## 2026-12-15, Shell sandbox removed
+
+- [Shell execution](specs/sandboxing.md) replaces the sandboxing spec: shell
+  commands run on the host without containment, and `--sandbox`,
+  `sandbox_mode` and `approval_policy` are gone. The hard approval gate now
+  covers durable memory only. [Approval](specs/approval.md),
+  [configuration](specs/configuration.md), [ACP](specs/acp.md),
+  [background](specs/background.md), [session coordination](specs/session-coordination.md),
+  [system prompt](specs/system-prompt.md) and [maintenance](specs/maintenance.md)
+  drop sandbox claims.
+
+## 2026-12-08, Memory runs on everruns agent_memory
+
+- [Memory](specs/memory.md): yolop's own `memory` capability is replaced by
+  everruns `agent_memory` over two mounted stores (`/memory/user` in the config
+  dir, `/memory/agent` in the repository). Earlier `MEMORY.md` and
+  `memories.json` import once. Yolop keeps an approval gate on every memory
+  mutation. [System prompt](specs/system-prompt.md) no longer cites memory as
+  the reveal-gated example, and `tool_reveal` is removed.
+
+## 2026-12-08, Sessions saved before the SQLite authority are not imported
+
+- [Engine execution](specs/engine-execution.md): the saved-session cutover
+  (JSONL source reader, compaction-attempt import, `sessions migration-check`)
+  is removed. A JSONL-only session refuses to open and is skipped by search,
+  history and ACP. [Session coordination](specs/session-coordination.md) no
+  longer imports the `everruns-local` database, and
+  [checkpointing](specs/checkpointing.md) drops the import-only files.
+
+## 2026-12-07, Adopting tuika 0.15
+
+- [Tuika](specs/tuika.md): yolop may track tuika's `main` between releases on
+  unreleased `main` only; this adoption did so, then moved to the published
+  tuika 0.15.0 (mermaid 0.7, html 0.5, codeformatters 0.10) before merging. The custom loop adopts the runner's reporting through
+  its custom-loop halves (status with task records, title, resume, notifier);
+  runner-only features (color scheme, OSC 5522 reads, screen reader) are
+  recorded as waiting on a runner migration. The boundary table now covers the
+  composer (TextArea and chips), prompt history (InputHistory), badges, colors
+  and images. Program status records now carry the activity line, todo
+  progress, the blocked reason, and the failure text, for Rex and other OSC
+  7501 terminals.
+- [Terminal workflows](specs/terminal-workflows.md): attachments and long
+  pastes are text chips; notifications carry fixed event wording.
+
+## 2026-11-29, Presence probes leave sessions available
+
+Idle-session presence probes release their temporary lease before returning,
+even when a child inherits the descriptor. The live-status fixture uses the
+production lease guard. A duplicate-descriptor regression proves a new owner
+can acquire the session immediately after a probe.
+
+## 2026-11-29, ACP Preview admission and recovery
+
+ACP v2 keys reuse native Everruns admission receipts and message identities.
+The adapter holds busy prompts until insertion, cancels held retries together,
+and marks replay's end. Live command receipt limits reject new keys without
+forgetting earlier retries.
+Retained user message IDs survive reconnects. Failure states, absolute diff
+paths, input validation, and resumed client environment replacement follow the
+Preview contract. The adapter stays on its aligned published dependency family
+and matches the native key contract through existing admission receipts.
+
+## 2026-11-24, Auxiliary usage consumers
+
+Trajectory totals and Mira event accounting include tool-less completion usage
+without extra conversation steps. The context gauge retains the coding prompt's
+size. Old sessions retain their original accounting limits.
+
+## 2026-11-24, Inspectable terminal workspace
+
+Added recorded check evidence and freshness, native task inspection, effective
+context browsing, fuzzy attachments, asynchronous side questions, attention,
+session labels and permission revocation. Dialogs reserve visible body content
+and route input according to visible ownership. Tuika 0.14 supplies notification
+encoders and scoped focus reporting. See [Terminal workflows](specs/terminal-workflows.md).
+
+## 2026-11-23, Retained coding evidence
+
+- [Progress guard](specs/progress-guard.md): bounded command outcomes and accepted investigation checkpoints survive context replacement and session reopen. Later possible mutations mark checks stale; native history revisions prevent evidence from returning from abandoned branches.
+- [Task completion](specs/task-completion.md): retained command outcomes inform verification without replacing the engine's completion policy.
+- [Steering](specs/steering.md): the TUI durably admits corrections into the active Engine turn and observes accepted follow-ups when admission races with completion.
+
+## 2026-11-23, Current Rust and download-client migration
+
+- [Local inference](specs/local-inference.md): weight pulls use the async hf-hub 1.0 client with atomic per-file installation and cumulative Xet progress accounting. Inference remains suspended independently of the downloader.
+- [Maintenance](specs/maintenance.md): Rust 1.100.0 is synchronized across CI and local build gates. The standalone studies move to Mira 0.5 and SQLite 0.43, with both included in the offline CI gate. The host SQLite native-link constraint and MXC fallback requirement remain explicit upgrade pins.
+
+## 2026-11-23, Terminal workflow views
+
+- [Terminal workflow views](specs/terminal-workflows.md): review comparisons, visual restoration, session switching with private drafts, inspectable attachments, scoped approval, recovery, and action discovery share existing runtime controls and tuika views.
+
+## 2026-11-23, Published upstream ownership and current build guidance
+
+- [Maintenance](specs/maintenance.md): recheck adapter ownership against Everruns 0.53.1, share the upstream tool cancellation registry, and reuse its post-cancellation task snapshot. Retain host monitor, partial-output, workspace checkpoint and capability-control contracts.
+- [ACP](specs/acp.md): saved sessions replay canonical history, not a continuous JSONL export.
+- [Release](specs/release.md): backend feature names currently enable downloads only while inference is suspended. Contributor guidance covers all three workspace packages. Package versions are independent and the publish order comes from Cargo metadata.
+- [Tool search](specs/tool-search.md): replace the historical tool list with the owning runtime allowlist and current disclosure contract.
+
+## 2026-11-21, Continuations stay inside their Engine turn
+
+- [Engine execution](specs/engine-execution.md): frontend admission notifications exclude inputs already attached to a turn, preventing completion continuations from producing phantom background wakes.
 
 ## 2026-11-16, Everruns 0.53.1
 

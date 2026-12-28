@@ -13,7 +13,7 @@ use super::*;
 /// Step a picker selection up one row, clamping at the top. Routes the
 /// transition through tuika's [`SelectState`](tuika::components::SelectState) so every setup
 /// picker shares one tested navigation source instead of open-coding the clamp
-/// (see the `draw_setup_picker` note in `fullscreen.rs`).
+/// (see the shared picker in `dialog.rs`).
 fn select_up(selected: usize) -> usize {
     let mut state = tuika::components::SelectState::new();
     state.select(Some(selected));
@@ -30,7 +30,48 @@ fn select_down(selected: usize, len: usize) -> usize {
 }
 
 impl App {
+    pub(crate) async fn open_web_setup(&mut self) {
+        self.setup = None;
+        let page = self.setup_page.clone();
+        match page.url().await {
+            Err(err) => self.push_system(format!("Could not open setup: {err}")),
+            Ok(url) => {
+                self.push_system(format!("Open local setup: {url}"));
+                #[cfg(not(test))]
+                let _ = crate::auth::oauth_flow::open_browser(&url);
+                if self.web_result.is_none() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    self.web_result = Some(rx);
+                    tokio::spawn(async move {
+                        let message = match page.wait().await {
+                            Ok(summary) => format!("{summary}. Use /model to switch this session."),
+                            Err(err) => format!("Web setup: {err}"),
+                        };
+                        let _ = tx.send(message);
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_web_setup_result(&mut self) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(rx) = &mut self.web_result else {
+            return false;
+        };
+        let message = match rx.try_recv() {
+            Ok(message) => message,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Closed) => "Web setup stopped. Retry with /setup web.".into(),
+        };
+        self.web_result = None;
+        self.model_catalog.clear();
+        self.push_system(message);
+        true
+    }
+
     pub(crate) fn start_setup(&mut self) {
+        self.pending_list_model = None;
         self.setup = Some(SetupStep::Provider {
             selected: self.current_provider_index(),
         });
@@ -98,6 +139,19 @@ impl App {
 
     pub(crate) async fn start_model_setup_with_arg(&mut self, raw: &str) {
         let spec = raw.trim();
+        if matches!(
+            spec.split_whitespace().next(),
+            Some("list" | "add" | "remove" | "rm" | "move" | "search" | "test")
+        ) {
+            let result = self
+                .execute_setup_command(Some(&format!("menu {spec}")))
+                .await;
+            self.push_system(match result {
+                Ok(out) => out.message,
+                Err(err) => err,
+            });
+            return;
+        }
         if spec.is_empty() {
             self.start_model_setup();
             return;
@@ -105,17 +159,16 @@ impl App {
         // `/model <id>` names a model, and the list is where the named models
         // are: apply it directly when it is on the list rather than opening a
         // picker the user then has to confirm.
-        let listed = self
-            .listed_model_rows()
-            .into_iter()
-            .filter_map(|row| row.entry)
-            .find(|entry| {
-                entry.model == spec
+        let listed = self.listed_model_rows().into_iter().position(|row| {
+            row.entry.is_some_and(|entry| {
+                entry.label.as_deref() == Some(spec)
+                    || entry.model == spec
                     || entry.key() == spec
                     || format!("{}/{}", entry.provider, entry.model) == spec
-            });
-        if let Some(entry) = listed {
-            self.apply_listed_model(&entry, 0).await;
+            })
+        });
+        if let Some(index) = listed {
+            self.confirm_listed_model(index).await;
             return;
         }
         let provider = self.current_provider_name();
@@ -218,10 +271,7 @@ impl App {
     ) -> (bool, String) {
         match provider {
             "llmsim" | "ollama" => (true, "✓ no key needed".to_string()),
-            // Usable without configuration, but the first turn pays for a
-            // multi-gigabyte weight download, so say so rather than implying
-            // it is ready to go.
-            "local" => (true, "✓ no key needed (downloads weights)".to_string()),
+            "local" => (false, "inference suspended".to_string()),
             "custom" => {
                 if crate::runtime::custom_base_url(settings).is_some() {
                     (true, "✓ base URL set".to_string())
@@ -262,79 +312,6 @@ impl App {
                     (false, "needs API key".to_string())
                 }
             }
-        }
-    }
-
-    /// Message for logging out of one provider from the Provider step.
-    /// `x` calls this without leaving the picker so logout stays visible
-    /// next to the status it clears. Codex clears its OAuth file, the custom
-    /// endpoint clears its base URL plus token, every other keyed provider
-    /// clears its saved token. A set env var keeps the provider connected
-    /// after the saved credential is gone, so the message names it instead
-    /// of claiming a logout that the status row would contradict.
-    pub(crate) async fn logout_provider_message(
-        settings: &crate::config::SettingsStore,
-        provider: &str,
-    ) -> String {
-        if matches!(provider, "llmsim" | "ollama" | "local") {
-            return "setup: no login to clear here".to_string();
-        }
-        if provider == "codex" {
-            return match crate::auth::siwc::clear_login(settings).await {
-                Ok(true) => match Self::detected_env_var(provider) {
-                    Some(env) => format!(
-                        "setup: logged out of Codex (cleared login) \u{b7} still signed in via {env} (unset it to fully sign out)"
-                    ),
-                    None => "setup: logged out of Codex".to_string(),
-                },
-                Ok(false) => match Self::detected_env_var(provider) {
-                    Some(env) => format!(
-                        "setup: Codex is signed in via {env} (no saved login to clear, unset it to sign out)"
-                    ),
-                    None => "setup: Codex is not logged in".to_string(),
-                },
-                Err(error) => format!("setup: logout failed: {error}"),
-            };
-        }
-        if provider == "custom" {
-            let snapshot = settings.snapshot();
-            let had_saved = snapshot.has_token(provider)
-                || crate::runtime::custom_base_url(&snapshot).is_some();
-            if !had_saved {
-                return match Self::detected_env_var(provider) {
-                    Some(env) => format!(
-                        "setup: custom endpoint is set via {env} (nothing saved to clear, unset it to sign out)"
-                    ),
-                    None => "setup: custom endpoint is not configured".to_string(),
-                };
-            }
-            if let Err(error) = settings.clear_token(provider) {
-                return format!("setup: logout failed: {error}");
-            }
-            if let Err(error) = settings.clear_base_url(provider) {
-                return format!("setup: logout failed: {error}");
-            }
-            return match Self::detected_env_var(provider) {
-                Some(env) => format!(
-                    "setup: logged out of custom (cleared endpoint) \u{b7} still signed in via {env} (unset it to fully sign out)"
-                ),
-                None => "setup: logged out of custom (cleared endpoint)".to_string(),
-            };
-        }
-        match settings.clear_token(provider) {
-            Ok(true) => match Self::detected_env_var(provider) {
-                Some(env) => format!(
-                    "setup: logged out of {provider} (cleared saved key) \u{b7} still signed in via {env} (unset it to fully sign out)"
-                ),
-                None => format!("setup: logged out of {provider} (cleared saved key)"),
-            },
-            Ok(false) => match Self::detected_env_var(provider) {
-                Some(env) => format!(
-                    "setup: {provider} is signed in via {env} (no saved key to clear, unset it to sign out)"
-                ),
-                None => format!("setup: {provider} is not logged in"),
-            },
-            Err(error) => format!("setup: logout failed: {error}"),
         }
     }
 
@@ -681,8 +658,8 @@ impl App {
         let choice = if self.current_provider_name() == provider {
             self.model.provider_choice()
         } else {
-            match crate::runtime::ProviderChoice::default_for_provider_name(provider) {
-                Ok(choice) => choice,
+            match crate::runtime::resolve_for_settings(provider, &self.settings.snapshot()) {
+                Ok(resolved) => resolved.choice,
                 Err(_) => return,
             }
         };
@@ -701,6 +678,7 @@ impl App {
                 crate::capabilities::model_discovery::discover_provider_models(
                     &choice,
                     &settings.snapshot(),
+                    &settings,
                 ),
             )
             .await
@@ -718,7 +696,11 @@ impl App {
                     )))
                 }
                 Ok(Ok(None)) => Ok(None),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok(Err(err)) => Err(crate::capabilities::model_discovery::catalog_error(
+                    &provider_name,
+                    &err,
+                )
+                .to_string()),
                 Err(_) => Err("models API request timed out".to_string()),
             };
             let _ = tx.send(ModelDiscovery {
@@ -770,13 +752,13 @@ impl App {
                     },
                 );
             }
-            Err(mut err) => {
+            Err(err) => {
                 if let Some(SetupStep::PickModel {
                     provider, error, ..
                 }) = self.setup.as_mut()
                     && *provider == discovery.provider
                 {
-                    err.truncate(120);
+                    let err: String = err.chars().take(120).collect();
                     *error = Some(format!("model list unavailable: {err}"));
                 }
             }
@@ -887,7 +869,7 @@ impl App {
     pub(crate) async fn handle_setup_mouse<B: Backend>(
         &mut self,
         mouse: MouseEvent,
-        area: Rect,
+        _area: Rect,
         terminal: &mut Terminal<B>,
     ) -> bool {
         if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -900,35 +882,11 @@ impl App {
         if len == 0 {
             return false;
         }
-        // Mirror draw_setup_picker: bordered panel, one column of horizontal
-        // padding, header lines, then the option rows.
-        let panel = setup_panel_rect(area);
-        let list_top = panel
-            .y
-            .saturating_add(1)
-            .saturating_add(picker.header.len() as u16);
-        let content_bottom = panel.y.saturating_add(panel.height.saturating_sub(1));
-        let list_height = picker
-            .viewport
-            .unwrap_or(len as u16)
-            .min(content_bottom.saturating_sub(list_top));
-        if list_height == 0 {
-            return false;
+        let bounds = self.dialog_list_area;
+        if !self.dialog_answer_visible || bounds.width == 0 || bounds.height == 0 {
+            return true;
         }
-        let bounds = Rect {
-            x: panel.x.saturating_add(2),
-            y: list_top,
-            width: panel.width.saturating_sub(4),
-            height: list_height,
-        };
-        // The renderer centers the scroll window on the selection, so derive
-        // the same first visible row before hit-testing.
-        let first_visible = tuika::components::VirtualWindow::around(
-            len,
-            list_height as usize,
-            Some(picker.selected),
-        )
-        .start();
+        let first_visible = self.dialog_list_start;
         let Some(event) = tuika::translate_event(CrosstermEvent::Mouse(mouse)) else {
             return false;
         };
@@ -1011,12 +969,20 @@ impl App {
                     selected: select_down(selected, PROVIDER_OPTIONS.len()),
                 });
             }
+            KeyCode::Char('w' | 'W') => self.open_web_setup().await,
             KeyCode::Char('c') => {
                 self.open_provider_config(selected);
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
                 if let Some(option) = PROVIDER_OPTIONS.get(selected) {
-                    let message = Self::logout_provider_message(&self.settings, option.name).await;
+                    self.model_catalog.remove(option.name);
+                    let message = match self
+                        .execute_setup_command(Some(&format!("logout {}", option.name)))
+                        .await
+                    {
+                        Ok(result) => result.message,
+                        Err(err) => err,
+                    };
                     self.push_system(message);
                 }
             }
@@ -1032,8 +998,7 @@ impl App {
         }
     }
 
-    /// Enter on a provider row. Already-connected providers switch
-    /// immediately and jump straight to model selection; the rest go
+    /// Enter on a provider row. Already-connected providers jump straight to model selection; the rest go
     /// through credential (or base URL) configuration first.
     pub(crate) async fn confirm_provider(&mut self, selected: usize) {
         let option = PROVIDER_OPTIONS
@@ -1059,31 +1024,8 @@ impl App {
             return;
         }
 
-        if option.name == "custom" {
-            // Best-effort switch: it fails harmlessly when no model is saved
-            // yet, and the model step right after sets provider + model
-            // atomically via `provider custom <model>`.
-            let _ = self.run_setup_command(Some("provider custom")).await;
-            self.finish_auth_step("custom").await;
-            return;
-        }
-
-        match self
-            .run_setup_command(Some(&format!("provider {}", option.name)))
-            .await
-        {
-            Ok(()) => self.finish_auth_step(option.name).await,
-            Err(error) => {
-                // A connected-looking provider that still fails to switch
-                // (stale key, unreachable endpoint) lands on the credential
-                // step where the user can fix it.
-                self.setup = Some(SetupStep::Credential {
-                    provider: option.name.to_string(),
-                    selected: 0,
-                    error: Some(error),
-                });
-            }
-        }
+        // Browsing must not change the live selection before confirmation.
+        self.finish_auth_step(option.name).await;
     }
 
     /// `c` on a provider row: configure credentials (or the endpoint base
@@ -1095,6 +1037,10 @@ impl App {
             .unwrap_or(&PROVIDER_OPTIONS[0]);
         match option.name {
             "llmsim" => {}
+            "local" => {
+                self.setup = None;
+                self.push_system("Local inference is suspended. Choose another /provider.".into());
+            }
             "custom" => self.open_base_url_step(),
             _ => {
                 self.setup = Some(SetupStep::Credential {
@@ -1203,6 +1149,7 @@ impl App {
         let options = Self::credential_options(&provider);
         match key.code {
             KeyCode::Esc => {
+                self.pending_list_model = None;
                 self.setup = Some(SetupStep::Provider {
                     selected: PROVIDER_OPTIONS
                         .iter()
@@ -1243,28 +1190,7 @@ impl App {
             .map(|option| option.id)
             .unwrap_or(CredentialAction::UseEnv);
         match action {
-            CredentialAction::UseEnv => {
-                // The custom provider can't be switched to until a model is
-                // chosen, so the validation switch is deferred to the model
-                // step (its key is optional anyway).
-                if provider == "custom" {
-                    self.finish_auth_step("custom").await;
-                    return;
-                }
-                match self
-                    .run_setup_command(Some(&format!("provider {provider}")))
-                    .await
-                {
-                    Ok(()) => self.finish_auth_step(&provider).await,
-                    Err(error) => {
-                        self.setup = Some(SetupStep::Credential {
-                            provider,
-                            selected,
-                            error: Some(error),
-                        });
-                    }
-                }
-            }
+            CredentialAction::UseEnv => self.finish_auth_step(&provider).await,
             CredentialAction::BrowserLogin => match provider.as_str() {
                 "codex" => self.start_codex_login(CodexLoginMethod::Browser, selected),
                 "openrouter" => self.start_openrouter_login(selected),
@@ -1326,7 +1252,7 @@ impl App {
         }
     }
 
-    fn start_codex_login(&mut self, method: CodexLoginMethod, selected: usize) {
+    pub(super) fn start_codex_login(&mut self, method: CodexLoginMethod, selected: usize) {
         if self.codex_login.is_some() {
             return;
         }
@@ -1461,14 +1387,6 @@ impl App {
                                     selected,
                                     error: Some(error.to_string()),
                                 });
-                            } else if let Err(error) =
-                                self.run_setup_command(Some("provider codex")).await
-                            {
-                                self.setup = Some(SetupStep::Credential {
-                                    provider: "codex".to_string(),
-                                    selected,
-                                    error: Some(error),
-                                });
                             } else {
                                 self.finish_auth_step("codex").await;
                             }
@@ -1508,14 +1426,6 @@ impl App {
                             provider: "openrouter".to_string(),
                             selected,
                             error: Some(error.to_string()),
-                        });
-                    } else if let Err(error) =
-                        self.run_setup_command(Some("provider openrouter")).await
-                    {
-                        self.setup = Some(SetupStep::Credential {
-                            provider: "openrouter".to_string(),
-                            selected,
-                            error: Some(error),
                         });
                     } else {
                         self.finish_auth_step("openrouter").await;
@@ -1574,16 +1484,7 @@ impl App {
                         });
                         return;
                     }
-                    match self.run_setup_command(Some("provider codex")).await {
-                        Ok(()) => self.finish_auth_step("codex").await,
-                        Err(error) => {
-                            self.setup = Some(SetupStep::TokenInput {
-                                provider,
-                                token: String::new(),
-                                error: Some(error),
-                            });
-                        }
-                    }
+                    self.finish_auth_step("codex").await;
                     return;
                 }
                 let save_arg = format!("token {provider} {trimmed}");
@@ -1595,26 +1496,7 @@ impl App {
                     });
                     return;
                 }
-                // Custom defers the provider switch to the model step (no
-                // model is known yet); other providers validate the new key
-                // by switching now.
-                if provider == "custom" {
-                    self.finish_auth_step("custom").await;
-                    return;
-                }
-                match self
-                    .run_setup_command(Some(&format!("provider {provider}")))
-                    .await
-                {
-                    Ok(()) => self.finish_auth_step(&provider).await,
-                    Err(error) => {
-                        self.setup = Some(SetupStep::TokenInput {
-                            provider,
-                            token: String::new(),
-                            error: Some(error),
-                        });
-                    }
-                }
+                self.finish_auth_step(&provider).await;
             }
             KeyCode::Backspace => {
                 token.pop();
@@ -1725,6 +1607,23 @@ impl App {
                     self.confirm_model(provider, index).await;
                 }
             }
+            KeyCode::Char('r') => {
+                self.model_catalog.remove(&provider);
+                self.request_model_discovery(&provider);
+            }
+            KeyCode::Char('a' | 't') => {
+                if let Some(spec) = options.get(selected).and_then(|o| o.spec.as_deref()) {
+                    let verb = if key.code == KeyCode::Char('a') {
+                        "add"
+                    } else {
+                        "test"
+                    };
+                    let model = spec.split_whitespace().next().unwrap_or_default();
+                    self.setup = None;
+                    self.start_model_setup_with_arg(&format!("{verb} {provider}/{model}"))
+                        .await;
+                }
+            }
             KeyCode::Enter => {
                 self.confirm_model(provider, selected).await;
             }
@@ -1753,6 +1652,23 @@ impl App {
                     self.confirm_listed_model(index).await;
                 }
             }
+            KeyCode::Char('a') => self.start_setup(),
+            KeyCode::Char(ch @ ('d' | 't' | 'K' | 'J')) => {
+                if let Some(entry) = rows.get(selected).and_then(|row| row.entry.as_ref()) {
+                    let target = format!("{}/{}", entry.provider, entry.model);
+                    let command = match ch {
+                        'd' => format!("remove {target}"),
+                        'K' => format!("move {target} {}", selected.max(1)),
+                        'J' => format!("move {target} {}", (selected + 2).min(rows.len() - 1)),
+                        _ => format!("test {target}"),
+                    };
+                    self.setup = None;
+                    self.start_model_setup_with_arg(&command).await;
+                    if ch != 't' {
+                        self.start_model_setup();
+                    }
+                }
+            }
             KeyCode::Enter => self.confirm_listed_model(selected).await,
             _ => {}
         }
@@ -1775,6 +1691,13 @@ impl App {
             return;
         };
         let settings = self.settings.snapshot();
+        if entry.provider == "local" {
+            self.setup = Some(SetupStep::PickListedModel {
+                selected,
+                error: Some("Local inference is suspended. Choose another model.".into()),
+            });
+            return;
+        }
         if !crate::capabilities::model_discovery::provider_is_usable(&settings, &entry.provider) {
             // Picking a model is a request to use it, so sign-in is part of the
             // same gesture: authenticate, then apply the model that was picked
@@ -1827,6 +1750,7 @@ impl App {
             self.apply_listed_model(&entry, 0).await;
             return;
         }
+        self.model_catalog.remove(provider);
         self.open_model_step(provider);
     }
 
@@ -1883,21 +1807,21 @@ impl App {
             });
             return;
         }
-        // `model <spec>` resolves against the current provider. For the
-        // custom endpoint the wizard reaches this step before any switch
-        // could succeed (a first-time custom provider has no model yet), so
-        // it switches provider and model atomically instead.
-        let command = if provider == "custom" {
-            format!("provider custom {spec}")
-        } else {
-            format!("model {spec}")
-        };
-        match self.run_setup_command(Some(&command)).await {
-            Ok(()) => {
+        let command = format!("provider {provider} {spec}");
+        match self.execute_setup_command(Some(&command)).await {
+            Ok(result) if result.success => {
                 self.setup = None;
-                self.push_system(format!("setup complete: {}", self.model.provider_label()));
+                if result.message.contains("catalog unsupported") {
+                    self.push_system(format!(
+                        "Configured {}. No catalog available. /model test sends a paid request.",
+                        self.model.provider_label()
+                    ));
+                } else {
+                    self.push_system(format!("setup complete: {}", self.model.provider_label()));
+                }
             }
-            Err(error) => {
+            result => {
+                let error = result.map_or_else(|err| err, |out| out.message);
                 self.setup = Some(SetupStep::PickModel {
                     provider: provider.to_string(),
                     selected,
@@ -1987,6 +1911,11 @@ impl App {
 
 impl App {
     pub(crate) async fn start_setup_for_provider(&mut self, provider: &str, reauthenticate: bool) {
+        self.pending_list_model = None;
+        if reauthenticate && provider == "codex --device" {
+            self.start_codex_login(CodexLoginMethod::Device, 0);
+            return;
+        }
         let Some(selected) = PROVIDER_OPTIONS
             .iter()
             .position(|option| option.name.eq_ignore_ascii_case(provider))
@@ -2072,7 +2001,9 @@ mod tests {
         store
             .set_token("openai".to_string(), "sk-test".to_string())
             .expect("save token");
-        let message = App::logout_provider_message(&store, "openai").await;
+        let message = crate::capabilities::setup_cli::SetupCliCapability::logout(&store, "openai")
+            .await
+            .unwrap();
         assert!(
             message.contains("logged out"),
             "logout should confirm: {message}"
@@ -2081,7 +2012,9 @@ mod tests {
             !store.snapshot().has_token("openai"),
             "saved key should be gone after logout"
         );
-        let again = App::logout_provider_message(&store, "openai").await;
+        let again = crate::capabilities::setup_cli::SetupCliCapability::logout(&store, "openai")
+            .await
+            .unwrap();
         assert!(
             again.contains("not logged in"),
             "second logout should report nothing to clear: {again}"
@@ -2097,7 +2030,9 @@ mod tests {
         unsafe { std::env::set_var("MISTRAL_API_KEY", "sk-env") };
         let dir = tempfile::tempdir().expect("temp dir");
         let store = crate::config::SettingsStore::open(dir.path().join("settings.toml"));
-        let message = App::logout_provider_message(&store, "mistral").await;
+        let message = crate::capabilities::setup_cli::SetupCliCapability::logout(&store, "mistral")
+            .await
+            .unwrap();
         assert!(
             message.contains("MISTRAL_API_KEY"),
             "logout should name the env var that keeps the provider signed in: {message}"
@@ -2124,7 +2059,10 @@ mod tests {
         store
             .set_token("fireworks".to_string(), "sk-saved".to_string())
             .expect("save token");
-        let message = App::logout_provider_message(&store, "fireworks").await;
+        let message =
+            crate::capabilities::setup_cli::SetupCliCapability::logout(&store, "fireworks")
+                .await
+                .unwrap();
         assert!(
             message.contains("still signed in via FIREWORKS_API_KEY"),
             "logout must warn that the env var keeps the provider signed in: {message}"
@@ -2150,7 +2088,9 @@ mod tests {
         store
             .set_base_url("custom".to_string(), "https://example.test/v1".to_string())
             .expect("save base url");
-        let message = App::logout_provider_message(&store, "custom").await;
+        let message = crate::capabilities::setup_cli::SetupCliCapability::logout(&store, "custom")
+            .await
+            .unwrap();
         assert!(
             message.contains("logged out"),
             "custom logout should confirm: {message}"
@@ -2175,7 +2115,9 @@ mod tests {
     async fn provider_logout_needs_nothing_for_keyless_providers() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = crate::config::SettingsStore::open(dir.path().join("settings.toml"));
-        let message = App::logout_provider_message(&store, "llmsim").await;
+        let message = crate::capabilities::setup_cli::SetupCliCapability::logout(&store, "llmsim")
+            .await
+            .unwrap();
         assert!(
             message.contains("no login"),
             "llmsim needs no key: {message}"

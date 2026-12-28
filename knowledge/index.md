@@ -10,10 +10,13 @@ and [`docs/`](../docs/); it must not link back into this internal bundle.
 
 ## Product direction and interaction
 
+- [Interaction journeys](specs/interaction-journeys.md), shared terminal and editor outcomes under asynchronous work.
+
 - [Task completion](specs/task-completion.md), the engine completion check and its continuation budget.
 
 - [Conversational control](specs/conversational-control.md), steering and interruption behavior.
 - [Presentation](specs/presentation.md), terminal-independent presentation semantics.
+- [Terminal workflow views](specs/terminal-workflows.md), changes, rewind, sessions, draft context, recovery, and action discovery.
 - [Commands](specs/commands.md), client command behavior.
 - [Mid-turn steering](specs/steering.md), input received during execution.
 - [System prompt composition](specs/system-prompt.md), what earns a place in the per-turn prefix.
@@ -45,7 +48,7 @@ and [`docs/`](../docs/); it must not link back into this internal bundle.
 - [ACP](specs/acp.md), Agent Client Protocol support.
 - [AST editing](specs/ast_edit.md), previewed structural rewrites.
 - [Herdr](specs/herdr.md), cloud execution integration.
-- [Local inference](specs/local-inference.md), the in-process inference provider and its build gate.
+- [Local inference](specs/local-inference.md), weight downloads, the suspended engine and its restoration bar.
 - [Native edit tools](specs/native-edit-tools.md), opt-in model-native edit shapes (`apply_patch` for OpenAI models).
 - [LSP](specs/lsp.md), language-server integration.
 - [MCP](specs/mcp.md), Model Context Protocol client support.
@@ -58,7 +61,7 @@ and [`docs/`](../docs/); it must not link back into this internal bundle.
 - [Engine-owned execution](specs/engine-execution.md), native Session APIs, application policy, and retained-session import.
 - [Crash reporting](specs/crash-reporting.md), local privacy-preserving panic diagnostics.
 - [Progress guard](specs/progress-guard.md), host-enforced trajectory transitions and evidence reuse.
-- [Sandboxing](specs/sandboxing.md), filesystem and process boundaries.
+- [Shell execution](specs/sandboxing.md), shell commands run uncontained on the host; why the sandbox was removed.
 - [Tool output](specs/tool-output.md), retained command output and bounded model-visible recovery.
 
 ## Engineering processes

@@ -1,6 +1,5 @@
-//! Read retained sessions from their authority, with legacy journal import support.
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+//! Read retained sessions from their SQLite authority. Sessions saved before
+//! it (JSONL only) are no longer listed or imported.
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -28,7 +27,7 @@ pub(crate) fn modified(directory: &Path, session: SessionId) -> std::time::Syste
     {
         // A committed WAL write need not touch the session directory or main DB.
         Some(database) => vec![database.with_extension("sqlite-wal"), database],
-        None => vec![legacy_journal(directory, session)],
+        None => Vec::new(),
     };
     files
         .into_iter()
@@ -54,6 +53,8 @@ pub(super) fn visit_native(
     Ok(None)
 }
 
+/// A JSONL journal written by a Yolop that predates the SQLite authority.
+/// Only used to refuse opening such a session instead of starting over it.
 pub(crate) fn legacy_journal(directory: &Path, session: SessionId) -> PathBuf {
     let path = directory.join("events.jsonl");
     if path.exists() {
@@ -68,7 +69,7 @@ pub(crate) fn legacy_journal(directory: &Path, session: SessionId) -> PathBuf {
 
 pub(crate) async fn exists(directory: &Path, session: SessionId) -> bool {
     let paths = databases(directory, session);
-    if paths[..2].iter().any(|path| path.exists()) || legacy_journal(directory, session).exists() {
+    if paths[..2].iter().any(|path| path.exists()) {
         return true;
     }
     if !paths[2].exists() {
@@ -96,21 +97,7 @@ pub(crate) fn visit_records(
     })? {
         return Ok(Some(path));
     }
-    let path = legacy_journal(directory, session);
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read legacy journal {}", path.display()));
-        }
-    };
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        if let Ok(record) = serde_json::from_str(&line) {
-            visit(record);
-        }
-    }
-    Ok(Some(path))
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -160,11 +147,7 @@ mod tests {
         let session = SessionId::new();
         let directory = root.path().join(session.to_string());
         std::fs::create_dir(&directory).unwrap();
-        let journal = directory.join("events.jsonl");
-        std::fs::write(&journal, "{}").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(journal)
+        std::fs::File::open(&directory)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
             .unwrap();
@@ -172,35 +155,6 @@ mod tests {
         assert_eq!(
             modified(&directory, session),
             std::time::SystemTime::UNIX_EPOCH
-        );
-    }
-
-    #[test]
-    fn legacy_sources_are_read_in_place_with_folder_precedence() {
-        let root = tempfile::tempdir().unwrap();
-        let session = SessionId::new();
-        let directory = root.path().join(session.to_string());
-        let flat = root.path().join(format!("{session}.jsonl"));
-        std::fs::write(&flat, "{\"text\":\"flat\"}\n").unwrap();
-        let mut records = Vec::new();
-        assert_eq!(
-            visit_records(&directory, session, |value| records.push(value)).unwrap(),
-            Some(flat.clone())
-        );
-        assert_eq!(records[0]["text"], "flat");
-        assert!(!directory.exists());
-        std::fs::create_dir(&directory).unwrap();
-        let current = directory.join("events.jsonl");
-        std::fs::write(&current, "{\"text\":\"folder\"}\n").unwrap();
-        records.clear();
-        assert_eq!(
-            visit_records(&directory, session, |value| records.push(value)).unwrap(),
-            Some(current)
-        );
-        assert_eq!(records[0]["text"], "folder");
-        assert_eq!(
-            std::fs::read_to_string(flat).unwrap(),
-            "{\"text\":\"flat\"}\n"
         );
     }
 }

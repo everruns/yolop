@@ -17,7 +17,7 @@ yolop
 
 ## Origin of the name
 
-`yolop` comes from the Ukrainian `Йолоп`: a dummy, fool, or not-too-bright person. The name was meant to sound clever and funny in Ukrainian while also describing the agent's starting point: Yolop avoids per-tool approval pop-ups. Routine workspace work runs automatically; hard prompts are reserved for the configured shell boundary, with [soft approval](#trust-and-guardrails) for critical moments that need spoken consent and an audit trail.
+`yolop` comes from the Ukrainian `Йолоп`: a dummy, fool, or not-too-bright person. The name was meant to sound clever and funny in Ukrainian while also describing the agent's starting point: Yolop avoids approval pop-ups entirely. Work runs automatically, and [soft approval](#trust-and-guardrails) covers the critical moments: the agent asks in the conversation and records your yes.
 
 ## Contents
 
@@ -62,25 +62,20 @@ cargo build --release
 ./target/release/yolop --help
 ```
 
-Prefer a prebuilt binary, including accelerated local inference builds (`metal` on macOS, `cuda` on Linux)? Grab one from [releases](https://github.com/everruns/yolop/releases).
+Prefer a prebuilt binary? Grab one from [releases](https://github.com/everruns/yolop/releases).
 
 Linux prebuilt binaries require glibc 2.39 or newer. Build from source on older
 systems to link against their installed libc.
 The 0.23.2 Linux download accidentally requires glibc 2.43; source installs of
 that version are unaffected.
 
-On macOS, sandboxed attached administration requires the Yolop executable to
-be outside the shell's writable directories. A source build inside the active
-workspace therefore cannot run shell commands in `workspace-write` mode.
-Install or build it in a protected location, or use `read-only` when appropriate.
-See [sandbox setup requirements](docs/features/sandboxing/sandboxing.md#macos-executable-location).
-
 ## Quickstart
 
 ```bash
 yolop
-# /setup    connect a provider (guided)
-/model      # pick a model any time
+# > /setup    connect a provider (guided)
+# > /setup web    open settings in your browser
+# > /model    pick a model any time
 ```
 
 Then give it a real task:
@@ -124,7 +119,7 @@ yolop into buzz    # wire up Buzz Desktop
 yolop --acp        # speak ACP over stdio, for any other ACP client
 ```
 
-`yolop --acp` speaks ACP v1 and the draft v2, picking whichever the client asks for, so clients that only accept v2 agents, such as Zed's Delta, can run it too.
+`yolop --acp` speaks ACP v1 and v2 Preview, picking whichever the client asks for, so clients that only accept v2 agents, such as Zed's Delta, can run it too. V2 prompt retries reuse the original native message identity, including after reconnecting, and history replay preserves those identities.
 
 The same agent, hosted where your code already is.
 
@@ -134,9 +129,14 @@ The flagship: a full screen chat with a scrolling transcript, syntax highlighted
 
 Type a task and watch it read, edit, and run commands. Ask side questions with `/btw` without touching history, recover unfinished work through bounded automatic continuation, and track long work in the `Ctrl+B` activity rail.
 
+While the agent works, type a correction and press `Enter`. It receives the
+message after its current tool calls finish and adjusts within the same turn.
+Press `Esc` twice to cancel the active turn.
+
 | Key | Action |
 | --- | ------ |
-| `Ctrl+C` | Interrupt the running turn |
+| `Ctrl+C` | Clear the draft; press twice to quit |
+| `Esc`, `Esc` | Cancel the active turn |
 | `Ctrl+D` | Quit |
 | `Ctrl+R` | Search history (`↑` / `↓` recall, persisted across sessions) |
 | `Ctrl+B` | Activity rail for agents, background commands, and monitors |
@@ -146,6 +146,17 @@ Type a task and watch it read, edit, and run commands. Ask side questions with `
 The composer takes `!<command>` for direct shell runs, `@` for file path completion, and slash commands: `/setup`, `/model`, `/effort`, `/shell`, `/background`, `/tools`, `/mcp`, `/cwd`, `/status`, `/clear`, plus `/rewind`, `/undo`, `/checkpoint`, `/coordinator`, and `/extensions`. Plans run through `write_todos`, with loop detection stopping repeated failing calls.
 
 Prefer a compact layout? `yolop --inline` runs the TUI inline instead of the alternate screen, handy in short terminals and tmux panes.
+
+Press `Ctrl+P` for searchable actions, `Ctrl+X F` to find transcript text, or `Ctrl+X D` to
+review changes. `/checks` inspects validation evidence, `/tasks` follows background
+logs, `/files` finds attachments, and `/attention` collects unread outcomes.
+`/permissions` shows the approval level and access. `/btw` asks a side question while
+work continues. `/timeline` previews rewind and redo, `/sessions` finds earlier
+work, `/attachments` inspects draft context, and `/recover` offers failure
+recovery. `Ctrl+G` opens your external prompt editor. See
+[Terminal workflows](docs/features/terminal-workflows.md).
+
+Try [offline interaction simulations](docs/simulation.md) with `yolop --simulate coding-task` to practice steering, cancellation and recovery without a provider key.
 
 ### Print mode for scripts and CI
 
@@ -175,25 +186,48 @@ Inside the TUI:
 
 A coordinator session can hand work to threads that run as their own Yolop processes, and any session can message another with `yolop sessions send`: see [docs/session-coordination.md](docs/session-coordination.md).
 
-Sessions run on the Everruns Engine with a local SQLite authority. Reopening an older session imports its full history, branches and rewind state automatically. Every session, including a child, has its own database at `sessions/<session-id>/engine.sqlite`. Back up the session directories and the private root `engine.key` together. History, search and resume read SQLite directly; no `events.jsonl` copy is maintained. Background artifacts live under `<session-id>/background/`. Stop older Yolop hosts before the first upgrade import, then use the updated binary for all resumed sessions.
-
-`yolop sessions migration-check <session-id>` checks a closed session's saved history, branches, and compaction records. It reports a source fingerprint and counts without printing conversation content or transferring ownership.
+Sessions run on the Everruns Engine with a local SQLite authority. Sessions saved by a Yolop that predates it (an `events.jsonl` without `engine.sqlite`) are no longer imported: they do not appear in search or history and cannot be resumed. Every session, including a child, has its own database at `sessions/<session-id>/engine.sqlite`. Back up the session directories and the private root `engine.key` together. History, search and resume read SQLite directly; no `events.jsonl` copy is maintained. Background artifacts live under `<session-id>/background/`.
 
 ## Trust and guardrails
 
-The paradigm here is relaxed security, stated plainly: yolop trusts the agent with your machine so work flows without pop-ups. Shell commands run with full host access unless you opt into containment. What stands between that trust and regret is approvals: anything destructive, irreversible, or outward facing pauses for a yes.
+The paradigm here is relaxed security, stated plainly: yolop trusts the agent with your machine so work flows without pop-ups. Shell commands run with your account's full host access; Yolop does not contain them, so run it in a container or VM when you want isolation. What stands between that trust and regret is soft approval: anything destructive, irreversible, or outward facing pauses for a yes in the conversation. Nothing is blocked behind a permission prompt, in the terminal or in an editor.
 
 | Control | What it does |
 | ------- | ------------ |
-| Sandbox modes | `read-only`, `workspace-write`, or `danger-full-access` (the default). Sandboxed commands run under Seatbelt on macOS or Landlock plus seccomp on Linux. |
-| Approval policies | `untrusted`, `on-failure`, `on-request` (the default), or `never`, set independently of the sandbox mode. |
-| Soft approval | A spoken-consent layer on top, not a hard gate: `protective` pauses before any state change, `normal` only before destructive or outward facing steps, `off` runs fully autonomous. You approve in plain language. |
+| Soft approval | A spoken-consent layer, not a hard gate: `protective` pauses before any state change, `normal` only before destructive or outward facing steps, `off` runs fully autonomous. You approve in plain language. |
 
-Set the level with `/setup approval <protective|normal|off>`, or just tell yolop to be more or less careful. Details: [docs/features/sandboxing/sandboxing.md](docs/features/sandboxing/sandboxing.md) and [docs/features/approvals.md](docs/features/approvals.md).
+Set the level with `/setup approval <protective|normal|off>`, or just tell yolop to be more or less careful. Details: [docs/features/sandboxing/sandboxing.md](docs/features/sandboxing/sandboxing.md) (shell isolation) and [docs/features/approvals.md](docs/features/approvals.md).
 
 Transparent authorship: commits yolop creates keep your git identity with a `Co-Authored-By: yolop` trailer, and PRs made through `gh` get a `Produced by yolop` footer. Disable with `/setup attribution off`.
 
 ## Providers and models
+
+Click the provider in the terminal footer or type `/provider`. Press `c` to
+configure the selected provider, `x` to log out, or `w` for web setup.
+From a shell, run `yolop setup web`. The temporary link opens on the machine
+running Yolop. Keep it private. In an editor, use `/setup web` unless the
+agent runs with `--no-acp-setup-page`.
+
+These commands work in the terminal and ACP editor chat even when the
+current model cannot answer.
+
+| Command | Effect |
+|---|---|
+| `/provider openrouter` | Choose OpenRouter. The terminal opens its model or credential picker. |
+| `/login codex` | Sign in again. For device sign-in use `/login codex --device`. |
+| `/logout codex` | Forget the saved login. Unset any reported environment variable and restart Yolop to remove inherited credentials. |
+| `/model` | Open the terminal picker or list the menu in an editor. |
+| `/model search nemotron --provider openrouter` | Look up provider model IDs. |
+| `/model add openrouter/vendor/model` | Add a catalog ID to the menu. Replace `vendor/model` with the real ID. |
+| `/model move openrouter/vendor/model 1` | Put the entry first. |
+| `/model remove openrouter/vendor/model` | Remove a menu entry. |
+| `/model test` | Send one potentially **billable** ping to the current model. Append a reference to test another model. |
+
+In the picker use `a` to browse, then `a` on a catalog entry to add it.
+Use `r` to refresh the catalog. In the menu use `d` to remove an entry and
+`J` or `K` to reorder. Catalog checks do not send a chat request.
+The web form saves defaults for new sessions. Use the model picker to
+switch an open session.
 
 Fourteen backends, one switch. Set a key once with `/setup`, override per run with flags.
 
@@ -211,7 +245,7 @@ Fourteen backends, one switch. Set a key once with `/setup`, override per run wi
 | `cloudflare` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | `CLOUDFLARE_API_TOKEN` plus `CLOUDFLARE_ACCOUNT_ID` |
 | `mai` | `mai-1-preview` | `AZURE_AI_API_KEY` plus `AZURE_AI_ENDPOINT` |
 | `ollama` | `llama3.2` | none; `OLLAMA_BASE_URL` / `OLLAMA_API_KEY` for remote servers |
-| `local` | Qwen3-30B-A3B, Q4 (`~19 GB`) | none; weights via `yolop weights pull` |
+| `local` | Qwen3-30B-A3B, Q4 (`~19 GB`); inference disabled | none; downloads require `local-inference` |
 | `custom` | provider default | `CUSTOM_BASE_URL` plus optional `CUSTOM_API_KEY` |
 
 ```bash
@@ -252,7 +286,11 @@ Invalid explicit selections fail without substituting another model.
 
 **Custom.** Point any OpenAI compatible endpoint at yolop via `CUSTOM_BASE_URL` (plus `CUSTOM_API_KEY` when needed), or store it in a profile. The model comes from your profile pick, falling back to the provider default.
 
-**Local (temporarily disabled for security).** `--provider local` currently fails with a disabled message: the mistralrs engine depended on zip 7.2.0 with unfixed advisories, with no fixed upstream release yet. `yolop weights pull` still downloads, but inference stays off until mistralrs ships candle-core 0.11.1+ / zip 9.0.5+.
+**Local (temporarily disabled for security).** If you previously saved `local`
+as the default, the terminal and ACP start in offline mode. Use `/provider`
+to choose a working provider.
+
+The current engine has unfixed security advisories, so inference remains disabled. Listing and removing installed weights work in every build. Weight downloads require the `local-inference` feature, for example `cargo install yolop --locked --features local-inference`. The default Homebrew build omits weight downloads. Enabling this feature leaves inference disabled.
 
 </details>
 
@@ -285,7 +323,10 @@ This budget applies to turn preparation; explicit context inspection and
 The manual path for remote HTTP servers is `.mcp.json` at the repo root. Local
 stdio servers must be added to user-owned global configuration with
 `yolop mcp add <name> --scope global --type stdio ...`, because
-repository-controlled commands are not executed:
+repository-controlled commands are not executed. `/mcp`, `/mcp reload` and
+`yolop mcp list` explain when a workspace stdio entry was not loaded.
+
+For a workspace HTTP server:
 
 ```jsonc
 // .mcp.json
@@ -328,7 +369,7 @@ Full protocol and SDK guide: [docs/extensions.md](docs/extensions.md).
 ## Skills, memory, and hooks
 
 - **Skills** are reusable workflows you invoke by name. Ship them in `.agents/skills/` (repo) or `~/.agents/skills` (global, shared across agents) and they load on demand. Manage packages with `yolop skills`; newly installed skills work immediately.
-- **Memory** is a structured `MEMORY.md` of durable, cross-session memories, managed in natural language ("remember that I prefer terse answers") with `remember`, `recall`, and `forget`. Only titles load each turn; bodies recall on demand, and mutations require explicit approval.
+- **Memory** runs on Everruns memory: durable entries under `~/.config/yolop/memory/` (personal) and `<repo>/.yolop/memory/` (this repository), managed in natural language ("remember that I prefer terse answers") with `remember`, `recall`, `forget` and friends. An earlier `MEMORY.md` or `.yolop/memories.json` is imported once and renamed to `*.imported`.
 - **Hooks** run your commands on agent lifecycle events (before a tool runs, after it finishes, on session stop). They live in `hooks.json` under the config dir: [docs/features/hooks.md](docs/features/hooks.md).
 
 Opt into local skill or memory reports independently in `settings.toml`:
@@ -347,9 +388,7 @@ Skill catalogs and activations include reports tied to the raw `SKILL.md`.
 Successful memory writes and selected recalls include reports tied to the note's
 content, version and observed origin. Automatic disclosure checks only titles
 already shown. Inspection never deletes notes, contacts external scanners or
-replaces mutation approval. It is heuristic, not guaranteed injection protection.
-This requires the shared inspector in the pinned Everruns source revision;
-published Everruns 0.49.0 does not contain it.
+replaces soft approval. It is heuristic, not guaranteed injection protection.
 
 ## Reference
 
@@ -369,9 +408,8 @@ Run `yolop --help` for the full list. These are the flags you will reach for dai
 | `--inline` | Single-screen inline TUI instead of the alternate screen. |
 | `--no-compact-work` | Retain ordinary transcript rows instead of compact work summaries. |
 | `--acp` | Speak Agent Client Protocol over stdio. |
-| `--sandbox` | Attach the sandbox dashboard sidecar when one is provisioned for the run. |
 | `--image <path>` | Attach an image (multimodal models). Repeatable. |
-| `--trajectory-out <file>` | Write the full transcript JSONL, for bug reports and replays. |
+| `--trajectory-out <file>` | Export the session as one ATIF v1.7 JSON document. |
 | `--config-dir`, `--data-dir` | Override the settings home / session-plus-model home (or `YOLOP_CONFIG_DIR`, `YOLOP_DATA_DIR`). |
 | Subcommands | `yolop into (paseo|zed|buzz)`, `yolop mcp ...`, `yolop weights ...`, `yolop version`. Full list: `yolop --help`. |
 
@@ -387,7 +425,7 @@ Environment: `EVERRUNS_CLI_MODEL` overrides the model; provider keys are `OPENAI
 | `/shell` | Run a shell command, with tab completion |
 | `/background` | Manage background tasks |
 | `/tools`, `/mcp` | List tools, manage MCP connections |
-| `/status`, `/cwd` | Show session state, show or change directory |
+| `/status`, `/cwd` | Show session state, show the workspace root |
 | `/rewind`, `/undo` | Restore a checkpoint, revert the last file change |
 | `/checkpoint`, `/coordinator` | Milestones and multi agent handoffs |
 | `/extensions` | List and enable extensions |
@@ -407,7 +445,7 @@ yolop --session fix-422
 # > /rewind
 
 # Share a run for a bug report
-yolop --trajectory-out /tmp/run.jsonl -p "reproduce the flake"
+yolop --trajectory-out /tmp/run.json -p "reproduce the flake"
 ```
 
 ## How can I support this project?

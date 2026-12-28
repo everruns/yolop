@@ -474,7 +474,6 @@ impl ControlCapability for SkillManagementCapability {
         ControlRoute {
             resource: "skills",
             cli_subcommand: "skills",
-            read_only_operations: &["list", "read", "search"],
             summary: "installed skill management",
         }
     }

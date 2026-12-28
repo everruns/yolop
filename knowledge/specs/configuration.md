@@ -45,15 +45,13 @@ Keys are addressed the way a human would name them:
 | `tokens.<provider>`       | secret | Provider API token (owner-only on disk; env vars override). OpenRouter PKCE browser login stores the minted key as `tokens.openrouter`. |
 | `base_urls.<provider>`    | text   | Endpoint base URL (used by the `custom` provider).             |
 | `approval_mode`           | text   | Soft-approval paranoia level (`protective` / `normal` / `off`). |
-| `approval_policy`         | text   | Hard shell approval policy (`untrusted` / `on-failure` / `on-request` / `never`). |
 | `attribution`             | bool   | Commit/PR attribution on/off.                                  |
 | `continuation_max_turns` | integer | Maximum automatic continuations, default 5. |
 | `continuation_max_tokens` | integer | Budget-weighted tokens across continuations, default 256000. Cache reads count tenfold discounted. |
 | `continuation_max_seconds` | integer | Seconds without a productive continuation turn (tools ran without an unrecoverable failure), default 600. Each productive turn restarts the window; idle loops stay on the original clock. Compound worst case is about `continuation_max_turns` times this window, since each of the allowed repairs can restart it. |
 | `proactive_wake`          | bool   | Auto-start a turn when a background task finishes (TUI); on by default. |
-| `acp_setup_page`          | bool   | Offer the loopback provider setup page to ACP clients; off by default (see [ACP](acp.md)). |
+| `acp_setup_page`          | bool   | Offer the loopback provider setup page to ACP clients; on by default (see [ACP](acp.md)). |
 | `worktrees`               | text   | Worktree isolation (`auto` / `always` / `off`).             |
-| `sandbox_mode`            | text   | Shell containment (`read-only` / `workspace-write` / `danger-full-access`). |
 | `capabilities`            | list   | Ordered `[[capabilities]]` harness overrides; `capabilities.<ref>` for schema metadata. |
 
 `default_provider` is persisted under that name on disk; the legacy `provider`
@@ -62,7 +60,8 @@ working. Model preferences are provider-scoped; a disconnected provider's
 preference is never treated as a usable active model. At startup and on `/setup provider`
 switches, yolop may also query the provider's models API when credentials
 exist. Before a turn is checkpointed or sent, Yolop validates the selected model
-once per process against that API when it is available. Unavailable models fail
+against that API when available. Successful checks are cached by provider,
+model, endpoint and authentication identity. Unavailable models fail
 without persisting the ask, so the user can select an advertised model and
 submit the same turn. OpenAI-compatible endpoints with a base URL use their
 `GET /models` fallback when the driver declines discovery. Providers without a
@@ -82,6 +81,8 @@ field, `set <key> <value>` applies scalar and provider-scoped values, and
 `set capabilities --json '<object>'`; this keeps object input distinct from
 scalar values and appends through the same schema and settings service used by
 the other forms. `clear capabilities` removes all stored overrides.
+Detached execution validates refs against the same capability catalog a session
+exposes, assembled without starting an engine.
 
 The same command also owns `model show|set|clear` and the `models` list editor.
 It replaces the former `get_config` and `set_config` agent tools, which are no
@@ -138,7 +139,7 @@ precedence where read (credentials and `CUSTOM_BASE_URL`). ACP's standard
 session.
 
 The profileable keys are `default_provider`, `models`, `default_models`, `base_urls`,
-`approval_mode`, `approval_policy`, `sandbox_mode`, `worktrees`,
+`approval_mode`, `worktrees`,
 `continuation_max_turns`, `continuation_max_tokens`, `continuation_max_seconds`,
 `capabilities`, `capabilities_mode`, `mcp`, `mcp_mode`, `instructions`,
 `instructions_file`, and `skills_dir`. Credentials (`tokens`, `codex_auth`, and
@@ -212,11 +213,11 @@ are edited in the profile file.
 only returns their merged effective `Settings` snapshot. It never serializes
 that merged snapshot into a profile, so inherited credentials cannot leak into
 the profile file. Profileable writes from `/setup`, ACP mode selection, and
-`set_config` target the active profile; global-only writes always target
+`yolop config set` target the active profile; global-only writes always target
 `settings.toml`. Clearing a profile override removes it and reveals the global
 value.
 
-The active profile is printed at startup, returned by `get_config`, and
+The active profile is printed at startup, returned by `yolop config get`, and
 included in the terminal-independent safety status. Missing or malformed
 profiles fail before session construction.
 
@@ -273,14 +274,15 @@ attached model commands and adjacent configuration surfaces.
 
 Configuration is distinct from the neighbouring personalization surfaces:
 durable preferences are **memory**, behavioral rules are **hooks**, and
-guided provider setup is **`/setup`** in the TUI and **`yolop setup`** when
-attached from another terminal. The attached family also provides `setup status`,
-`setup login PROVIDER`, and `setup reauthenticate PROVIDER`. Live model selection
-uses `yolop model use`; persistent selection and model-list edits remain under
-the attached `config` command.
-guided provider setup is **`/setup`**. Model selection and model-list edits go
-through the attached `config` command; other settings retain their dedicated
-setup and control surfaces.
+guided provider setup is **`/setup`**. The TUI and ACP clients own
+`/login` because sign-in needs a secure input surface. Both offer
+`/setup web` and model menu edits through `/model`. From a shell, use
+`yolop setup web` or the `setup` and `config` subcommands.
+
+A saved default of `local` cannot run while inference is suspended.
+Interactive and ACP startup use the offline simulator with a notice so the
+user can choose another provider. Explicit local requests still fail and
+setup cannot save a new suspended selection.
 
 Hook configuration is managed under the configuration command: `yolop config hooks list|get|set|remove|trust`. Skill packages use the separate top-level `yolop skills ...` management command.
 

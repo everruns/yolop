@@ -10,12 +10,13 @@ mod control;
 mod crash_report;
 mod drivers;
 mod editor;
+mod event_usage;
 mod exec;
 mod extensions;
 mod models;
 mod runtime;
-mod sandbox_approval;
 mod session_state;
+mod simulation;
 mod tui;
 mod utils;
 mod version;
@@ -91,6 +92,8 @@ impl Write for BoundedTraceWriter {
     about = "Yolop coding agent, embedded terminal agent built on everruns-core"
 )]
 struct Cli {
+    #[command(flatten)]
+    simulation: simulation::Options,
     #[command(subcommand)]
     command: Option<Commands>,
 
@@ -110,7 +113,7 @@ struct Cli {
 
     /// Load a named profile from `profiles/<name>.toml` under the config
     /// directory (see `--config-dir`): an
-    /// overlay of provider, model, approval, sandbox, and worktree settings plus
+    /// overlay of provider, model, approval, and worktree settings plus
     /// the profile's own capabilities, extensions, MCP servers, skills, and
     /// system-prompt instructions.
     #[arg(long, value_name = "NAME")]
@@ -196,17 +199,15 @@ struct Cli {
     #[arg(long = "env-context", global = true, value_name = "KEY=VALUE")]
     env_context: Vec<String>,
 
-    /// Offer the loopback provider setup page to ACP clients for this run: an
-    /// extra authentication method, plus a link posted when a session opens
-    /// with no provider connected. ACP has no secure way to ask for an API key,
-    /// so the page is where one can be typed. Off unless this flag or the
-    /// `acp_setup_page` setting is on. See `knowledge/specs/acp.md`.
-    #[arg(long = "acp-setup-page", requires = "acp")]
-    acp_setup_page: bool,
+    /// Do not offer the loopback provider setup page to ACP clients for this
+    /// run. The page is on by default: an extra authentication method, plus a
+    /// link posted when a session opens with no provider connected, because
+    /// ACP has no secure way to ask for an API key. The `acp_setup_page = false`
+    /// setting turns it off for every launch. See `knowledge/specs/acp.md`.
+    #[arg(long = "no-acp-setup-page", requires = "acp")]
+    no_acp_setup_page: bool,
 
-    /// Resume an Engine session, importing saved legacy history when needed.
-    /// Canonical history lives in the local Engine authority; JSONL remains an
-    /// export. A new session starts with this id when none exists.
+    /// Resume a session by name or id, or start one under it when none exists.
     /// Without `--session`, a fresh id is generated each run.
     #[arg(long)]
     session: Option<String>,
@@ -259,11 +260,6 @@ struct Cli {
     /// comes from settings when unset.
     #[arg(long, value_name = "NAME")]
     theme: Option<String>,
-
-    /// Enable shell sandboxing for this run. Commands may write only in the
-    /// workspace and temporary directories, and network access is blocked.
-    #[arg(long)]
-    sandbox: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -284,22 +280,6 @@ enum Commands {
     /// Deterministic local helpers for scripts and agents (`utils rg` text
     /// search, more to come). Always installed, unlike external binaries.
     Utils(UtilsArgs),
-    /// Internal Linux Landlock/seccomp worker. Not a user-facing command.
-    #[cfg(target_os = "linux")]
-    #[command(name = "__sandbox-exec", hide = true)]
-    SandboxExec {
-        #[arg(long)]
-        cwd: PathBuf,
-        #[arg(long)]
-        temp: PathBuf,
-        #[arg(long)]
-        mode: config::SandboxMode,
-        /// An additional workspace folder, writable like `cwd`.
-        #[arg(long = "root")]
-        roots: Vec<PathBuf>,
-        #[arg(long, allow_hyphen_values = true)]
-        script: String,
-    },
 }
 
 #[derive(Args, Debug)]
@@ -587,7 +567,7 @@ enum McpCommand {
     },
     /// List configured MCP servers.
     #[command(
-        after_help = "Examples:\n  See every server this workspace would load:\n    yolop mcp list\n\n  See only global servers:\n    yolop mcp list --scope global"
+        after_help = "Examples:\n  See effective servers and workspace stdio entries blocked before loading:\n    yolop mcp list\n\n  See only global servers:\n    yolop mcp list --scope global"
     )]
     List {
         /// Scope to inspect (`global`, `workspace`, or `effective`).
@@ -843,6 +823,15 @@ fn pick_provider(cli: &Cli, settings: &SettingsStore) -> Result<(ProviderChoice,
     let resolved = if let Some(arg) = cli.provider {
         resolve_for_settings(provider_name_for_arg(arg), &snapshot)
             .expect("ProviderArg names are always valid")
+    } else if snapshot.default_provider.as_deref() == Some("local")
+        && cli.model.is_none()
+        && (cli.acp || uses_interactive_renderer(cli))
+    {
+        // Keep setup reachable without sending work to a different paid account.
+        notes.push(
+            "Local inference is suspended. Using offline mode until you choose /provider.".into(),
+        );
+        resolve_for_settings("llmsim", &snapshot)?
     } else if let Some(saved) = snapshot.default_provider.as_deref() {
         match resolve_for_settings(saved, &snapshot) {
             Ok(resolved) => resolved,
@@ -972,6 +961,10 @@ fn pick_provider(cli: &Cli, settings: &SettingsStore) -> Result<(ProviderChoice,
 }
 
 fn main() -> Result<()> {
+    // Before anything else, while the process is single-threaded: take the
+    // terminal's OSC 7577 resume token out of the environment so no child
+    // process inherits it.
+    tui::terminal_reports::take_resume_token();
     // First: the crash reporter below, and the CLI registry that builds the
     // command line, both resolve global paths, so the directory overrides have
     // to be known before either runs.
@@ -1110,7 +1103,10 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         }
         return invocation.execute().await;
     }
-    let cli = Cli::from_arg_matches_mut(&mut matches)?;
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+    if cli.simulation.enabled() {
+        cli.provider = Some(ProviderArg::Sim);
+    }
     let interactive = uses_interactive_renderer(&cli);
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1153,9 +1149,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     ) {
         eprintln!("yolop: profile `{name}` loaded from {}", path.display());
     }
-    let sandbox_mode_override = cli.sandbox.then_some(config::SandboxMode::WorkspaceWrite);
-    let effective_sandbox_mode =
-        sandbox_mode_override.unwrap_or_else(|| settings.snapshot().sandbox_mode());
     let provider_was_explicit = cli.provider.is_some() || cli.model.is_some();
     let (mut provider, mut notes) = pick_provider(&cli, &settings)?;
     ensure_provider_is_built_in(&provider)?;
@@ -1164,6 +1157,7 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         capabilities::model_discovery::reconcile_provider_with_catalog(
             provider,
             &snapshot,
+            &settings,
             cli.model.is_some(),
         )
         .await?;
@@ -1193,25 +1187,25 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     // ACP mode builds runtimes per session (cwd arrives via `session/new`), so
     // it bypasses the up-front runtime build and the TUI.
     if cli.acp {
-        if let Some(warning) = exec::sandbox::danger_warning(effective_sandbox_mode) {
-            eprintln!("yolop: {warning}");
-        }
         if cli.trajectory_out.is_some() {
             eprintln!("yolop: --trajectory-out is ignored in --acp mode");
         }
-        // The flag turns the page on for one run; the setting turns it on for
-        // every editor launch, which is what matters when the editor owns the
-        // spawn arguments.
-        let setup_page = cli.acp_setup_page || settings.snapshot().acp_setup_page_enabled();
+        // On by default: an editor user with no key in the agent's environment
+        // has no other way to connect an API-key provider. The flag turns it off
+        // for one run; the setting turns it off for every editor launch, which
+        // is what matters when the editor owns the spawn arguments.
+        let setup_page = !cli.simulation.enabled()
+            && !cli.no_acp_setup_page
+            && settings.snapshot().acp_setup_page_enabled();
         return editor::acp::run_stdio(
             provider,
             provider_was_explicit,
             settings,
             sessions_dir,
-            sandbox_mode_override,
             setup_page,
             extra_environment_context,
             cli.coordinator,
+            cli.simulation,
         )
         .await;
     }
@@ -1220,9 +1214,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     // transcript clear, quit), so only it enables `ClientCommandsCapability`.
     // `--print` is one-shot and never dispatches them.
     let interactive = cli.print.is_none() && !cli.serve;
-    if let Some(warning) = exec::sandbox::danger_warning(effective_sandbox_mode) {
-        eprintln!("yolop: {warning}");
-    }
     // Captured before `settings` is moved into the runtime build below; used to
     // resolve the TUI theme once the runtime is ready.
     let saved_theme = settings.snapshot().theme().map(str::to_string);
@@ -1261,6 +1252,7 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         sessions_dir,
         settings,
         runtime::BuildOptions {
+            simulation: cli.simulation.clone(),
             client_commands: interactive,
             mcp_readiness_budget: cli.mcp_readiness_ms.map(std::time::Duration::from_millis),
             client_ui: if interactive {
@@ -1276,7 +1268,6 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
                 runtime::session_log::SessionKind::Print
             },
             initial_prompt: cli.print.clone(),
-            sandbox_mode_override,
             extra_environment_context,
             serve_release: serve_release.clone(),
             coordinator: cli.coordinator,
@@ -1664,13 +1655,17 @@ async fn run_mcp_command(command: McpCommand) -> Result<()> {
                     .map_err(anyhow::Error::msg)?
                     .servers
                     .into_iter()
-                    .filter(|server| server.effective)
+                    .filter(|server| server.effective || server.workspace_stdio_blocked())
                     .collect(),
             };
             if servers.is_empty() {
                 println!("no MCP servers configured");
             } else {
                 for server in servers {
+                    if server.workspace_stdio_blocked() {
+                        println!("{}", config::mcp::workspace_stdio_diagnostic(&server.name));
+                        continue;
+                    }
                     let enabled = if server.enabled {
                         "enabled"
                     } else {
@@ -1845,14 +1840,6 @@ async fn run_command(command: Commands) -> Result<()> {
         Commands::Mcp(args) => run_mcp_command(*args.command).await,
         Commands::Weights(args) => run_weights_command(args.command).await,
         Commands::Utils(args) => run_utils_command(args),
-        #[cfg(target_os = "linux")]
-        Commands::SandboxExec {
-            cwd,
-            temp,
-            mode,
-            roots,
-            script,
-        } => exec::sandbox::run_linux_worker(&cwd, &temp, mode, &roots, &script),
         Commands::Into(into) => match into.target {
             IntoTarget::Buzz(args) => {
                 let command = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yolop"));
@@ -1972,9 +1959,16 @@ fn detached_cli_registry(sessions_dir: Option<PathBuf>) -> Result<control::CliRe
         connections_path.clone(),
     )));
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let capability = Arc::new(
+    let sessions_dir = sessions_dir
+        .or_else(|| runtime::session_log::default_sessions_dir().ok())
+        .unwrap_or_else(|| workspace.join(".yolop").join("sessions"));
+    let coordination_store = match capabilities::CoordinationStore::open(&sessions_dir) {
+        Ok(store) => store,
+        Err(_) => capabilities::CoordinationStore::ephemeral()?,
+    };
+    let extensions = Arc::new(
         extensions::ExtensionsCapability::new(
-            extensions_dir,
+            extensions_dir.clone(),
             workspace.clone(),
             settings.clone(),
             extensions::LiveProcessRegistry::default(),
@@ -1983,51 +1977,56 @@ fn detached_cli_registry(sessions_dir: Option<PathBuf>) -> Result<control::CliRe
         .with_secrets(secrets)
         .with_ask_sink(Some(terminal_extension_ask_sink())),
     );
-    let mut registry = control::CliRegistry::default();
-    registry.register(capability)?;
-    let model_list = Arc::new(capabilities::ModelListCapability::new(
-        settings.clone(),
-        None,
+    let profiles = Arc::new(capabilities::ProfilesCapability::new(settings.clone()));
+    let model_cli = Arc::new(capabilities::ModelCliCapability::detached(settings.clone()));
+    let setup_cli = Arc::new(capabilities::SetupCliCapability::detached(settings.clone()));
+    let worktree = Arc::new(capabilities::WorktreeCapability::detached());
+    let sessions = Arc::new(capabilities::SessionsCapability::detached(
+        sessions_dir,
+        coordination_store,
     ));
-    let mut catalog = config::capability_settings::CapabilityCatalog::new();
-    catalog.register_arc(Arc::new(everruns_core::builtins::MessageMetadataCapability));
+    let connectors = Arc::new(connectors::ConnectorsCapability::new(
+        Arc::new(connectors::ConnectionCatalog::with_defaults()),
+        Arc::new(connectors::ConnectionStore::open(connections_path)),
+    ));
+    let catalog = runtime::catalog::detached_catalog(
+        &settings,
+        &workspace,
+        &extensions_dir,
+        vec![
+            extensions.clone(),
+            profiles.clone(),
+            model_cli.clone(),
+            setup_cli.clone(),
+            worktree.clone(),
+            sessions.clone(),
+            connectors.clone(),
+        ],
+    );
+
+    let mut registry = control::CliRegistry::default();
+    registry.register(extensions)?;
     registry.register(Arc::new(capabilities::ConfigCapability {
         settings: settings.clone(),
         catalog: Arc::new(catalog),
-        model_list: model_list.clone(),
+        model_list: Arc::new(capabilities::ModelListCapability::new(
+            settings.clone(),
+            None,
+        )),
         hooks_store: Arc::new(config::hooks::HooksStore::beside_settings(
             &settings,
             workspace.clone(),
         )),
     }))?;
-    registry.register(Arc::new(capabilities::ProfilesCapability::new(
-        settings.clone(),
-    )))?;
-    registry.register(Arc::new(capabilities::ModelCliCapability::detached(
-        settings.clone(),
-    )))?;
-    registry.register(Arc::new(capabilities::SetupCliCapability::detached(
-        settings.clone(),
-    )))?;
-    registry.register(Arc::new(capabilities::WorktreeCapability::detached()))?;
-    let sessions_dir = sessions_dir
-        .or_else(|| runtime::session_log::default_sessions_dir().ok())
-        .unwrap_or_else(|| workspace.join(".yolop").join("sessions"));
-    let coordination_store = match capabilities::CoordinationStore::open(&sessions_dir) {
-        Ok(store) => store,
-        Err(_) => capabilities::CoordinationStore::ephemeral()?,
-    };
+    registry.register(profiles)?;
+    registry.register(model_cli)?;
+    registry.register(setup_cli)?;
+    registry.register(worktree)?;
     registry.register(Arc::new(capabilities::SkillManagementCapability::new(
         capabilities::SkillDirs::resolve(&workspace, None),
     )))?;
-    registry.register(Arc::new(capabilities::SessionsCapability::detached(
-        sessions_dir,
-        coordination_store,
-    )))?;
-    registry.register(Arc::new(connectors::ConnectorsCapability::new(
-        Arc::new(connectors::ConnectionCatalog::with_defaults()),
-        Arc::new(connectors::ConnectionStore::open(connections_path)),
-    )))?;
+    registry.register(sessions)?;
+    registry.register(connectors)?;
     Ok(registry)
 }
 
@@ -2175,97 +2174,36 @@ async fn run_tui(
     // trajectory can be exported after the TUI loop ends.
     let trajectory_handles = runtime.handles.clone();
     let trajectory_model = runtime.model.clone();
-    let mut raw_mode = RawModeGuard::new()?;
-    // Which part of the terminal the renderer owns, in tuika's terms: the whole
-    // alternate screen, or a footer pinned to the bottom of the main screen with
-    // the transcript published above it as ordinary scrollback. `ScreenMode`
-    // then decides the viewport, the pinning, and the teardown below, so the
-    // two renderers differ in one value rather than in scattered `if fullscreen`
-    // branches.
-    let screen_mode = if fullscreen {
-        tuika::ScreenMode::Alternate
-    } else {
-        // Mouse capture stays off (the `ScreenMode::split_footer` default): on
-        // the main screen it would take the wheel and drag-selection away from
-        // the terminal, which is the scrollback interaction this mode exists to
-        // preserve.
-        tuika::ScreenMode::split_footer(COMPOSER_VIEWPORT_HEIGHT)
-    };
-    // In full-screen mode `tuika` owns the alternate screen + mouse capture via
-    // an RAII guard that restores them on drop.
-    let mut alt_screen = if screen_mode.is_alternate() {
-        Some(tuika::host::AltScreen::enter_with_mouse_capture()?)
-    } else {
-        None
-    };
-    // Kitty keyboard modes are screen-local, so enable them only after entering
-    // the alternate screen and restore them before leaving it.
-    let mut keyboard_enhancements = KeyboardEnhancementGuard::new();
-    let mut bracketed_paste = BracketedPasteGuard::new();
-    let stdout = io::stdout();
-    // Opt-in OSC 8 hyperlinks: wrap the crossterm backend so http(s) (and, with
-    // YOLOP_HYPERLINK_MAILTO, mailto) URLs in rendered output become clickable.
-    // OSC 8 hyperlinks via HyperlinkBackend — see `hyperlink_policy` (auto-on
-    // for Ghostty and other known OSC 8 terminals; override with YOLOP_HYPERLINKS).
-    let backend = HyperlinkBackend::with_policy(stdout, hyperlink_policy());
-    let mut terminal = Terminal::with_options(
-        backend,
-        TerminalOptions {
-            viewport: screen_mode.viewport(),
-        },
-    )?;
-    // Pinning is cosmetic and split-footer-only. Since ratatui 0.30.1
-    // `insert_before` snapshots the cursor (via `Terminal::clear`) with a
-    // blocking `CSI 6n` query that slow emulators (ttyd / xterm.js) may not
-    // answer before crossterm's ~2s timeout. Start unpinned rather than dying.
-    if !screen_mode.is_alternate()
-        && let Err(err) = tuika::screen::pin_footer(&mut terminal)
-    {
-        tracing::warn!("footer pinning failed, starting unpinned: {err:#}");
-    }
-
     let mut app = if compact_work {
         App::new_with_work_display(runtime, pending_images, tui::WorkDisplayMode::Compact)
     } else {
         App::new(runtime, pending_images)
     };
     app.enable_native_progress();
+    app.configure_images(tuika::term::capabilities::ColorDepth::from_env());
+    app.set_resume_command(tui::terminal_reports::ResumeCommand {
+        argv: continuation_argv(std::env::args_os(), &app.session_id().to_string()),
+        cwd: std::env::current_dir().ok(),
+    });
     if fullscreen {
         app.set_render_mode(tui::RenderMode::Fullscreen);
     }
-    let result = app.run(&mut terminal).await;
+    let result = loop {
+        let result = run_terminal_session(&mut app, fullscreen).await;
+        if result.is_err() || !app.take_editor_request() {
+            break result;
+        }
+        app.edit_prompt().await;
+    };
+    if result.is_ok() {
+        // The user ended the session on purpose: a pane-restoring terminal
+        // must not bring it back.
+        app.clear_resume_command();
+    }
     let open_session = app.open_session();
     let show_resume_hint = app.should_show_resume_hint();
     let session_id = app.session_id().to_string();
     let last_assistant_message = app.last_assistant_message().map(str::to_owned);
-
-    // Hand the footer's rows back to the terminal so the shell prompt resumes
-    // directly below the published transcript instead of after — or on top of —
-    // the last frame. Against the full-screen viewport this degrades to a plain
-    // clear, which is what that mode wants anyway.
-    //
-    // Cosmetic cleanup must not turn a successful session into an error exit:
-    // since tuika 0.12 `Terminal::clear` (which `close_footer` performs)
-    // clears the owned grid without the blocking cursor query pinning above
-    // needs. The two steps stay independent anyway — restoring the cursor is
-    // a plain escape write that should still happen if the clear ever fails.
-    // Raw-mode restore below still fails hard — leaving the terminal
-    // unusable is worth a nonzero exit.
-    if let Err(err) = tuika::screen::close_footer(&mut terminal) {
-        tracing::warn!("footer teardown failed: {err:#}");
-    }
-    if let Err(err) = terminal.show_cursor() {
-        tracing::warn!("cursor restore failed: {err:#}");
-    }
-    drop(terminal);
-    bracketed_paste.disable();
-    keyboard_enhancements.disable();
-    // Leave the alternate screen before any post-loop stdout (resume hint) so
-    // it lands on the user's normal screen, not the one about to be torn down.
-    if let Some(alt) = alt_screen.as_mut() {
-        alt.leave();
-    }
-    raw_mode.disable()?;
 
     write_trajectory_if_requested(
         &trajectory_handles,
@@ -2309,6 +2247,96 @@ async fn run_tui(
     result
 }
 
+/// Each external-editor handoff uses the same complete terminal teardown and
+/// entry as a normal session, preserving the App and its unfinished work.
+async fn run_terminal_session(app: &mut App, fullscreen: bool) -> Result<()> {
+    let mut raw_mode = RawModeGuard::new()?;
+    // Which part of the terminal the renderer owns, in tuika's terms: the whole
+    // alternate screen, or a footer pinned to the bottom of the main screen with
+    // the transcript published above it as ordinary scrollback. `ScreenMode`
+    // then decides the viewport, the pinning, and the teardown below, so the
+    // two renderers differ in one value rather than in scattered `if fullscreen`
+    // branches.
+    let screen_mode = if fullscreen {
+        tuika::ScreenMode::Alternate
+    } else {
+        // Mouse capture stays off (the `ScreenMode::split_footer` default): on
+        // the main screen it would take the wheel and drag-selection away from
+        // the terminal, which is the scrollback interaction this mode exists to
+        // preserve.
+        tuika::ScreenMode::split_footer(COMPOSER_VIEWPORT_HEIGHT)
+    };
+    // In full-screen mode `tuika` owns the alternate screen + mouse capture via
+    // an RAII guard that restores them on drop.
+    let mut alt_screen = if screen_mode.is_alternate() {
+        Some(tuika::host::AltScreen::enter_with_mouse_capture()?)
+    } else {
+        None
+    };
+    // Kitty keyboard modes are screen-local, so enable them only after entering
+    // the alternate screen and restore them before leaving it.
+    let mut keyboard_enhancements = KeyboardEnhancementGuard::new();
+    let mut bracketed_paste = BracketedPasteGuard::new();
+    let stdout = io::stdout();
+    // Opt-in OSC 8 hyperlinks: wrap the crossterm backend so http(s) (and, with
+    // YOLOP_HYPERLINK_MAILTO, mailto) URLs in rendered output become clickable.
+    // OSC 8 hyperlinks via HyperlinkBackend — see `hyperlink_policy` (auto-on
+    // for Ghostty and other known OSC 8 terminals; override with YOLOP_HYPERLINKS).
+    // Truecolor themes are downsampled to what the terminal can show (256 or
+    // 16 colors), so yolop's palette stays legible on the Linux console and
+    // `TERM=xterm-256color` hosts without truecolor.
+    let backend = HyperlinkBackend::with_policy(stdout, hyperlink_policy())
+        .with_color_depth(tuika::term::capabilities::ColorDepth::from_env());
+    let mut terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: screen_mode.viewport(),
+        },
+    )?;
+    // Pinning is cosmetic and split-footer-only. Since ratatui 0.30.1
+    // `insert_before` snapshots the cursor (via `Terminal::clear`) with a
+    // blocking `CSI 6n` query that slow emulators (ttyd / xterm.js) may not
+    // answer before crossterm's ~2s timeout. Start unpinned rather than dying.
+    if !screen_mode.is_alternate()
+        && let Err(err) = tuika::screen::pin_footer(&mut terminal)
+    {
+        tracing::warn!("footer pinning failed, starting unpinned: {err:#}");
+    }
+
+    app.resume_attention_reporting();
+    let result = app.run(&mut terminal).await;
+    app.suspend_attention_reporting();
+
+    // Hand the footer's rows back to the terminal so the shell prompt resumes
+    // directly below the published transcript instead of after — or on top of —
+    // the last frame. Against the full-screen viewport this degrades to a plain
+    // clear, which is what that mode wants anyway.
+    //
+    // Cosmetic cleanup must not turn a successful session into an error exit:
+    // since tuika 0.12 `Terminal::clear` (which `close_footer` performs)
+    // clears the owned grid without the blocking cursor query pinning above
+    // needs. The two steps stay independent anyway — restoring the cursor is
+    // a plain escape write that should still happen if the clear ever fails.
+    // Raw-mode restore below still fails hard — leaving the terminal
+    // unusable is worth a nonzero exit.
+    if let Err(err) = tuika::screen::close_footer(&mut terminal) {
+        tracing::warn!("footer teardown failed: {err:#}");
+    }
+    if let Err(err) = terminal.show_cursor() {
+        tracing::warn!("cursor restore failed: {err:#}");
+    }
+    drop(terminal);
+    bracketed_paste.disable();
+    keyboard_enhancements.disable();
+    // Leave the alternate screen before any post-loop stdout (resume hint) so
+    // it lands on the user's normal screen, not the one about to be torn down.
+    if let Some(alt) = alt_screen.as_mut() {
+        alt.leave();
+    }
+    raw_mode.disable()?;
+    result
+}
+
 /// Names the session a thread opened from the coordination board returns to.
 const RETURN_SESSION_ENV: &str = "YOLOP_RETURN_SESSION";
 
@@ -2335,8 +2363,8 @@ fn switch_session(session_id: &str, return_to: Option<&str>) -> Result<()> {
     }
 }
 
-/// This run's arguments without the session and one-shot inputs, resuming
-/// `session_id` instead.
+/// Resume the target with its saved workspace, not this run's explicit cwd or
+/// one-shot inputs. Other run flags remain available to the target session.
 fn switch_session_args(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     session_id: &str,
@@ -2345,22 +2373,38 @@ fn switch_session_args(
     let _executable = args.next();
     let mut kept = Vec::new();
     let mut skip_value = false;
+    let mut skip_images = false;
     for arg in args {
         if skip_value {
             skip_value = false;
             continue;
         }
         let value = arg.to_string_lossy();
+        if skip_images {
+            if !value.starts_with('-') {
+                continue;
+            }
+            skip_images = false;
+        }
+        if matches!(value.as_ref(), "-i" | "--image")
+            || value.starts_with("--image=")
+            || (value.starts_with("-i") && value.len() > 2)
+        {
+            skip_images = true;
+            continue;
+        }
         if matches!(
             value.as_ref(),
-            "-p" | "--print" | "-i" | "--image" | "--session" | "--trajectory-out"
+            "-p" | "--print" | "--session" | "--trajectory-out" | "-C" | "--cwd"
         ) {
             skip_value = true;
             continue;
         }
-        if ["--print=", "--image=", "--session=", "--trajectory-out="]
+        if ["--print=", "--session=", "--trajectory-out=", "--cwd="]
             .iter()
             .any(|prefix| value.starts_with(prefix))
+            || (value.starts_with("-C") && value.len() > 2)
+            || (value.starts_with("-p") && value.len() > 2 && !value.starts_with("--"))
         {
             continue;
         }
@@ -2375,6 +2419,20 @@ fn continuation_command(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     session_id: &str,
 ) -> String {
+    continuation_argv(args, session_id)
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The argv that continues this session: the same flags, minus one-shot ones,
+/// plus `--session <id>`. Unquoted, for OSC 7577 resume reports; the printed
+/// hint quotes it with [`continuation_command`].
+fn continuation_argv(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    session_id: &str,
+) -> Vec<String> {
     let mut args = args.into_iter();
     let _executable = args.next();
     let mut preserved = Vec::new();
@@ -2409,7 +2467,7 @@ fn continuation_command(
         {
             continue;
         }
-        preserved.push(shell_quote(&value));
+        preserved.push(value.into_owned());
     }
 
     if compact_work_available {
@@ -2420,8 +2478,9 @@ fn continuation_command(
         });
     }
     preserved.push("--session".to_string());
-    preserved.push(shell_quote(session_id));
-    format!("yolop {}", preserved.join(" "))
+    preserved.push(session_id.to_string());
+    preserved.insert(0, "yolop".to_string());
+    preserved
 }
 
 fn shell_quote(value: &str) -> String {
@@ -2958,6 +3017,63 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn switching_sessions_resumes_the_target_workspace_for_every_cwd_flag_form() {
+        let sessions = tempfile::tempdir().unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        let id = SessionId::from_seed(314);
+        runtime::session_log::write_session_workspace(
+            &sessions.path().join(id.to_string()),
+            &runtime::session_log::SessionWorkspaceMetadata::new(saved.path().into(), None),
+        )
+        .unwrap();
+        for cwd in [
+            vec!["-C", "/old/workspace"],
+            vec!["--cwd", "/old/workspace"],
+            vec!["--cwd=/old/workspace"],
+            vec!["-C/old/workspace"],
+            vec!["-C=/old/workspace"],
+        ] {
+            let original = std::iter::once("yolop")
+                .chain(cwd)
+                .chain(["--inline"])
+                .map(std::ffi::OsString::from);
+            let switched = switch_session_args(original, &id.to_string());
+            let cli = Cli::try_parse_from(std::iter::once(OsString::from("yolop")).chain(switched))
+                .unwrap();
+            assert!(cli.inline);
+            assert_eq!(
+                resolve_workspace_root(cli.cwd, Some(id), sessions.path()).unwrap(),
+                saved.path()
+            );
+        }
+    }
+
+    #[test]
+    fn switching_sessions_drops_attached_and_variadic_one_shot_images() {
+        for images in [
+            vec!["-i", "one.png", "two.png"],
+            vec!["--image", "one.png", "two.png"],
+            vec!["-ione.png", "two.png"],
+            vec!["-i=one.png", "two.png"],
+            vec!["--image=one.png", "two.png"],
+        ] {
+            let args = std::iter::once("yolop")
+                .chain(images)
+                .chain(["--inline", "--session", "old"])
+                .map(OsString::from);
+            let switched = switch_session_args(args, "target");
+            assert_eq!(
+                switched,
+                ["--inline", "--session", "target"].map(OsString::from)
+            );
+            let cli = Cli::try_parse_from(std::iter::once(OsString::from("yolop")).chain(switched))
+                .unwrap();
+            assert!(cli.images.is_empty());
+            assert!(cli.inline);
+        }
+    }
     use std::ffi::OsString;
     use std::process::Command;
 
@@ -3156,6 +3272,74 @@ mod tests {
             .await
             .expect_err("a missing server is not a working connection");
         assert!(error.to_string().contains("was not found"), "{error:#}");
+    }
+
+    /// A plain terminal must accept every capability ref a session does, with
+    /// the same description and config schema.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detached_catalog_matches_a_live_session() {
+        fn entries(value: &serde_json::Value) -> std::collections::BTreeMap<String, String> {
+            value["catalog"]
+                .as_array()
+                .expect("catalog array")
+                .iter()
+                .map(|entry| (entry["id"].as_str().unwrap().to_string(), entry.to_string()))
+                .collect()
+        }
+
+        let sessions = tempfile::tempdir().expect("sessions");
+        let registry = detached_cli_registry(Some(sessions.path().to_path_buf()))
+            .expect("build detached CLI registry");
+        let matches = registry
+            .augment(Cli::command())
+            .expect("augment root command")
+            .try_get_matches_from(["yolop", "config", "get", "capabilities"])
+            .expect("parse command");
+        let invocation = registry
+            .invocation(&matches)
+            .expect("route detached command")
+            .expect("config command");
+        let request = invocation.request.clone();
+        let everruns_core::ToolExecutionResult::Success(detached) =
+            invocation.execute_control().await
+        else {
+            panic!("detached config get failed");
+        };
+
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let built = runtime::build_with_options(
+            std::env::current_dir().expect("workspace"),
+            runtime::ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            settings,
+            runtime::BuildOptions {
+                client_commands: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("build runtime");
+        let live = built
+            .handles
+            .control
+            .as_ref()
+            .expect("session control")
+            .execute(request)
+            .await
+            .value
+            .expect("live config get");
+
+        let detached = entries(&detached);
+        assert_eq!(detached, entries(&live));
+        // `config` cannot list itself, and overriding it would drop this command.
+        for capability in runtime::coding_harness_defaults(true) {
+            let id = capability.capability_id();
+            assert!(
+                id == capabilities::CONFIG_CAPABILITY_ID || detached.contains_key(id),
+                "default capability `{id}` cannot be configured"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3395,7 +3579,6 @@ mod tests {
         let args = [
             "yolop",
             "--inline",
-            "--sandbox",
             "--model",
             "gpt test",
             "--print",
@@ -3410,7 +3593,7 @@ mod tests {
 
         assert_eq!(
             continuation_command(args, "new-session"),
-            "yolop --inline --sandbox --model 'gpt test' --session new-session"
+            "yolop --inline --model 'gpt test' --session new-session"
         );
 
         let args = ["yolop", "--acp", "--session=old-session"]
@@ -3463,6 +3646,7 @@ mod tests {
 
     fn cli_with_reasoning_effort(reasoning_effort: Option<&str>) -> Cli {
         Cli {
+            simulation: Default::default(),
             command: None,
             attached_control_child: false,
             cwd: None,
@@ -3479,7 +3663,7 @@ mod tests {
             env_context: vec![],
             config_dir: None,
             data_dir: None,
-            acp_setup_page: false,
+            no_acp_setup_page: false,
             session: None,
             session_dir: None,
             trajectory_out: None,
@@ -3487,7 +3671,6 @@ mod tests {
             compact_work: true,
             force_compact_work: false,
             theme: None,
-            sandbox: false,
         }
     }
 
@@ -3567,6 +3750,24 @@ mod tests {
     }
 
     #[test]
+    fn suspended_saved_provider_keeps_setup_reachable_in_both_clients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        std::fs::write(&path, "default_provider = 'local'\n").unwrap();
+        let settings = SettingsStore::open(path);
+        for args in [vec!["yolop"], vec!["yolop", "--acp"]] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let (choice, notes) = pick_provider(&cli, &settings).unwrap();
+            assert!(matches!(choice, ProviderChoice::Sim));
+            assert!(notes.iter().any(|note| note.contains("/provider")));
+        }
+        assert_eq!(
+            settings.snapshot().default_provider.as_deref(),
+            Some("local")
+        );
+    }
+
+    #[test]
     fn pick_provider_applies_saved_model_for_saved_provider() {
         let _guard = crate::testing::test_env::lock();
         unsafe {
@@ -3581,6 +3782,7 @@ mod tests {
         .expect("write settings");
         let settings = SettingsStore::open(path);
         let cli = Cli {
+            simulation: Default::default(),
             command: None,
             attached_control_child: false,
             cwd: None,
@@ -3597,7 +3799,7 @@ mod tests {
             env_context: vec![],
             config_dir: None,
             data_dir: None,
-            acp_setup_page: false,
+            no_acp_setup_page: false,
             session: None,
             session_dir: None,
             trajectory_out: None,
@@ -3605,7 +3807,6 @@ mod tests {
             compact_work: false,
             force_compact_work: false,
             theme: None,
-            sandbox: false,
         };
 
         let (provider, _notes) = pick_provider(&cli, &settings).unwrap();

@@ -118,7 +118,6 @@ impl ControlCapability for ModelCliCapability {
         ControlRoute {
             resource: MODEL_ROUTE,
             cli_subcommand: MODEL_ROUTE,
-            read_only_operations: &["show"],
             summary: "the current session model",
         }
     }

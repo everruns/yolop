@@ -67,14 +67,12 @@ pub(crate) fn current_value(settings: &Settings, target: &KeyTarget) -> Value {
             .unwrap_or(Value::Null),
         KeyTarget::Attribution => Value::Bool(settings.attribution_enabled()),
         KeyTarget::ApprovalMode => Value::String(settings.approval_mode().as_str().to_string()),
-        KeyTarget::ApprovalPolicy => Value::String(settings.approval_policy().as_str().to_string()),
         KeyTarget::ContinuationMaxTurns => Value::from(settings.continuation_max_turns),
         KeyTarget::ContinuationMaxTokens => Value::from(settings.continuation_max_tokens),
         KeyTarget::ContinuationMaxSeconds => Value::from(settings.continuation_max_seconds),
         KeyTarget::ProactiveWake => Value::Bool(settings.proactive_wake_enabled()),
         KeyTarget::AcpSetupPage => Value::Bool(settings.acp_setup_page_enabled()),
         KeyTarget::Worktrees => Value::String(settings.worktrees_mode().as_str().to_string()),
-        KeyTarget::Sandbox => Value::String(settings.sandbox_mode().as_str().to_string()),
         KeyTarget::Theme => settings
             .theme()
             .map(|t| Value::String(t.to_string()))
@@ -148,7 +146,7 @@ pub(crate) fn current_value(settings: &Settings, target: &KeyTarget) -> Value {
 
 /// Full current state of a provider-scoped table (secrets redacted). Only
 /// supported providers are listed, so reads stay consistent with the providers
-/// `set_config` can address — tolerant loading may leave unknown provider
+/// `yolop config set` can address — tolerant loading may leave unknown provider
 /// entries in the file, but they are not manageable here.
 pub(crate) fn scoped_current(settings: &Settings, key: &str) -> Value {
     let mut map = serde_json::Map::new();

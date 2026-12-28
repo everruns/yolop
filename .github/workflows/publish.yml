@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Verify version matches tag
         env:
@@ -47,6 +47,16 @@ jobs:
             exit 1
           fi
           echo "Version verified: $TAG_VERSION"
+
+      # Between everruns releases the everruns-* family may track everruns
+      # main as a git source (knowledge/specs/maintenance.md). crates.io rejects
+      # git dependencies, so fail before publishing anything.
+      - name: Refuse git dependencies
+        run: |
+          if grep -nE '^[a-z0-9_-]+ = \{[^}]*\bgit = ' Cargo.toml crates/*/Cargo.toml extensions/*/Cargo.toml; then
+            echo "::error::Cargo.toml has git dependencies; pin them to crates.io versions before releasing"
+            exit 1
+          fi
 
       - name: Publish workspace crates
         env:

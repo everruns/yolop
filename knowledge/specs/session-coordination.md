@@ -6,7 +6,7 @@ description: Defines coordinator threads hosted as separate Yolop processes, and
 
 # Session coordination
 
-Status: implemented on the everruns `coordination` capability. Yolop hosts each
+Status: implemented on the everruns `threads` and `coordinator` capabilities. Yolop hosts each
 thread as its own headless process and carries messages between sessions
 through a durable local inbox.
 
@@ -14,13 +14,15 @@ through a durable local inbox.
 
 The coordination model is everruns', not Yolop's: threads, assignments, the
 coordinator and worker tools, wake text, and the rule that settles a thread
-turn all come from `everruns_capabilities::capabilities::coordination`, the
-capability Platform Chat runs. A session coordinates when started with
+turn all come from everruns' `threads` and `coordinator` capabilities
+(`everruns_capabilities::capabilities::threads`, which replaced `coordination`
+in everruns#5654), the ones Platform Chat runs. A session coordinates when started with
 `--coordinator` (TUI, ACP, or `--print`), when its profile enables
-`ref = "coordination"`, or when it is resumed and already has threads, so a
+`threads` or `coordinator` (the retired `coordination` still counts), or when it is resumed and already has threads, so a
 coordinator never needs the flag again. Coordinator mode is not a profile: it
-layers on whatever settings and profile are active, models included. A thread
-always gets the capability, for its worker tools, and is never a coordinator. Yolop must not grow a parallel dispatch protocol; a
+layers on whatever settings and profile are active, models included. A thread gets
+its parent tools (`report_progress`, `finish`, `ask_parent`, `hand_back`) from
+the host while it has an open assignment, and is never a coordinator. Yolop must not grow a parallel dispatch protocol; a
 missing seam is an upstream change.
 
 Yolop owns three things:
@@ -58,7 +60,7 @@ In a Git repository a thread session resolves the default `auto` worktree mode
 to `always`, because threads run side by side on one repository; an explicit
 `off` is honored. The thread's environment context names its coordinator and,
 with a worktree, its path and branch, and tells it to name the branch in
-`complete_assignment` so the coordinator can review and bring it in.
+`finish` so the coordinator can review and bring it in.
 
 ## Messages and wakes
 
@@ -125,39 +127,12 @@ and an inbox like any session); each child session carries a backlink to its
 coordinator. A sender only creates files in the target's folder and delivery
 claims are atomic renames, so coordinators never contend on a shared
 database lock and never scan each other's state. Sending to a session that
-was never onboarded is rejected instead of conjuring a session shell. A
-legacy `everruns-local` database (and the interim `coordination/` files) are
-imported once into this layout. This first import requires all older source
-hosts to stop; exclusive source leases prevent copying an inbox while an old
-host can still write it. An owned source refuses import without publishing the
-completion marker. Use the updated binary for every host after handoff.
-The original database remains at its existing
-path for legacy session cutover and to preserve SQLite WAL ownership for older
-open handles. New hosts use only the per-session coordination files. On Unix, directories and records
+was never onboarded is rejected instead of conjuring a session shell. Older
+coordination state (`everruns-local` database, interim `coordination/`
+files) is no longer imported. New hosts use only the per-session coordination files. On Unix, directories and records
 are owner-only from first publication, including a child's initial inbox before
 its workspace metadata exists. Publishers sync records before acknowledging
 durable transport writes; on Unix they also sync directory entries.
-
-## Escalations from headless threads
-
-A headless thread has no prompt surface, so its sandbox escalations are put to
-its coordinator. The thread's gate files the request under the
-coordinator's `approvals/` folder and waits; the coordinator's host, on each supervision pass, asks the person
-through its own approval prompt, labelled with the thread, and writes the
-answer back. The thread's gate applies the answer, so approving "for this
-session" approves the thread's session, never the coordinator's. A coordinator
-with no prompt surface (ACP, `--print`) denies, as it does for its own
-commands. Only requests from a live host are asked. With no coordinator
-running, a request waits up to thirty minutes, then is denied; a person opening
-the thread denies it at once, so the hand-over is not stuck behind it.
-
-Approval requests preserve the complete command, reason and scope. The shared
-hard-approval contract rejects command or reason text above 32 KiB before
-prompting or persisting it. Authorization text is never truncated. Relay
-records carry a digest of the complete request, and the originating host
-accepts decisions only for that same digest. Old records
-without this integrity evidence are denied, including previously recorded
-approvals. An old host cannot obtain an approval through a new coordinator.
 
 ## Opening a thread
 
@@ -179,7 +154,7 @@ coordinator too.
 The TUI activity rail turns a coordinator's assignment tasks into a `THREADS`
 section, one row per thread (its latest assignment) in the board's words, with
 checklist progress. Assignment rows never descend into the thread's session,
-which lives in another process. A thread's `ask_decision` puts its assignment
+which lives in another process. A thread's `ask_parent` puts its assignment
 in needs-input; the coordinator then asks the person with `ask_user`, which
 the TUI shows as a question and ACP as a form elicitation where the editor
 supports it (see [ACP](acp.md)).
@@ -194,10 +169,9 @@ supervising coordinator.
 ## Safety constraints
 
 - Coordination never widens authority: a thread has the coordinator's profile,
-  sandbox, and approval policy.
-- A headless thread's sandbox escalations are asked by its coordinator's host
-  and denied where that host cannot ask; other headless hosts deny them, as in
-  `--print`.
+  and approval mode.
+- There are no hard approvals to relay: approval is soft only (see
+  [approval](./approval.md)), so a headless thread asks in its conversation.
 - Message text is bounded (32 KiB) before storage or prompt construction.
 - Everything is local to one user-owned directory; there is no network
   listener.
@@ -221,8 +195,5 @@ exception, the coordinator not waking itself, yield-on-open, the
 `sessions live` and `sessions send` CLI, stopping a dead host's command groups
 (and never a live host's or a reused pid's), background work that outlived its
 command (and never members outside the leader's session), a thread's
-escalation asked and answered by its coordinator (denied without a prompt
-surface, on opening the thread, and never asked for a dead host), legacy
-records failing closed, the one-time legacy database import, a thread's
 own worktree, the `THREADS` board and opening a thread from it, and a decision
 answered through an ACP form end to end.

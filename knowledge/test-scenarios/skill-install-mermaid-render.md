@@ -113,5 +113,4 @@ other `show-me` skills from other owners appear in the results. Only
 
 - [`skills.md`](../specs/skills.md), scopes, precedence, and the registry CLI.
 - [`tuika.md`](../specs/tuika.md), the rendering boundary this exercises.
-- [Registry skills and Mermaid diagrams](../../docs/features/show-me/show-me.md)
-, the public guide, whose recording is this scenario run once.
+- [Registry skills and Mermaid diagrams](../../docs/features/show-me/show-me.md), the public guide, whose recording is this scenario run once.

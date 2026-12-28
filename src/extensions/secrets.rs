@@ -4,7 +4,7 @@
 //! token) live in the shared credential store (`connections.toml`, written
 //! owner-only 0600, redacted in output), **never** in `settings.toml` config.
 //! Keeping them out of config is the core leak guard: the agent-readable config
-//! surface (`list_extensions`, `get_config`) never carries a secret value, and
+//! surface (`yolop extensions list`, `yolop config get`) never carries a secret value, and
 //! entry happens out-of-band through a user prompt, so a secret never enters the
 //! model's context. Secrets reach the extension server host→server only — as
 //! injected env at spawn (per the field's `env` mapping) — not via the wire

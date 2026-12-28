@@ -77,94 +77,6 @@ impl std::fmt::Display for WorktreesMode {
     }
 }
 
-/// Filesystem and network containment used for arbitrary shell commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SandboxMode {
-    /// Host reads plus private-temp writes; workspace writes and network denied.
-    ReadOnly,
-    /// Host reads plus workspace/private-temp writes; network denied.
-    WorkspaceWrite,
-    /// Explicitly run commands directly on the host. Dangerous.
-    #[default]
-    DangerFullAccess,
-}
-
-impl SandboxMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-            Self::DangerFullAccess => "danger-full-access",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "read-only" | "readonly" => Some(Self::ReadOnly),
-            "workspace-write" | "workspace" | "native" | "on" | "default" => {
-                Some(Self::WorkspaceWrite)
-            }
-            "danger-full-access" | "full-access" | "off" | "none" | "disabled" | "unsafe-host" => {
-                Some(Self::DangerFullAccess)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl std::str::FromStr for SandboxMode {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw).ok_or_else(|| {
-            format!(
-                "unknown sandbox mode `{raw}`; expected read-only, workspace-write, or danger-full-access"
-            )
-        })
-    }
-}
-
-/// When a shell command must stop for explicit user approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ApprovalPolicy {
-    /// Ask before commands outside Yolop's conservative read-only allowlist.
-    Untrusted,
-    /// Try inside the sandbox, then ask before retrying a sandbox denial with full access.
-    OnFailure,
-    /// Work inside the sandbox and ask only when the model requests full access.
-    #[default]
-    OnRequest,
-    /// Never prompt or grant full-access escalation.
-    Never,
-}
-
-impl ApprovalPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Untrusted => "untrusted",
-            Self::OnFailure => "on-failure",
-            Self::OnRequest => "on-request",
-            Self::Never => "never",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "untrusted" => Some(Self::Untrusted),
-            "on-failure" | "on_failure" => Some(Self::OnFailure),
-            "on-request" | "on_request" | "auto" | "default" => Some(Self::OnRequest),
-            "never" => Some(Self::Never),
-            _ => None,
-        }
-    }
-}
-
-impl std::fmt::Display for ApprovalPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// running critical actions. Soft approval is prompt-engineering, not a
 /// hard gate: the chosen level is injected into the system prompt so the
 /// model itself decides when to ask, batches safe calls, and the user
@@ -247,8 +159,6 @@ pub struct Settings {
     /// Soft-approval paranoia level, injected into the system prompt each
     /// turn. Central, cross-session, surfaced in the status bar.
     pub approval_mode: ApprovalMode,
-    /// Hard shell escalation policy, independent from soft approval.
-    pub approval_policy: ApprovalPolicy,
     /// Whether the TUI auto-starts a turn when a background task finishes while
     /// idle (proactive wake). On by default; disable for a quieter session.
     pub proactive_wake: bool,
@@ -260,13 +170,11 @@ pub struct Settings {
     pub continuation_max_seconds: u64,
     /// Whether `--acp` offers the loopback provider setup page: an extra ACP
     /// authentication method, and a link posted when a session opens with no
-    /// provider connected. Off by default; the page binds a local HTTP
-    /// listener, so it is opt-in per user rather than always live.
+    /// provider connected. On by default, since ACP has no other way to enter
+    /// an API key; the listener binds only when the page is opened or offered.
     pub acp_setup_page: bool,
     /// Git worktree isolation for code changes (`auto`, `always`, `off`).
     pub worktrees: WorktreesMode,
-    /// Sandbox boundary for arbitrary shell commands.
-    pub sandbox: SandboxMode,
     /// Interactive-TUI color theme: `yolop` (yolop's own palette) or a bundled
     /// tuika preset name. `None` means the default (yolop's palette). The
     /// `--theme` flag overrides this for a single run.
@@ -313,14 +221,12 @@ impl Default for Settings {
             codex_auth: None,
             attribution: true,
             approval_mode: ApprovalMode::Normal,
-            approval_policy: ApprovalPolicy::OnRequest,
             proactive_wake: true,
             continuation_max_turns: 5,
             continuation_max_tokens: 256_000,
             continuation_max_seconds: 600,
-            acp_setup_page: false,
+            acp_setup_page: true,
             worktrees: WorktreesMode::Auto,
-            sandbox: SandboxMode::DangerFullAccess,
             theme: None,
             chatgpt_client_id: None,
             chatgpt_sign_in: None,
@@ -353,11 +259,6 @@ impl Settings {
             .and_then(Value::as_str)
             .and_then(ApprovalMode::parse)
             .unwrap_or_default();
-        let approval_policy = table
-            .get("approval_policy")
-            .and_then(Value::as_str)
-            .and_then(ApprovalPolicy::parse)
-            .unwrap_or_default();
         let proactive_wake = table
             .get("proactive_wake")
             .and_then(Value::as_bool)
@@ -365,17 +266,11 @@ impl Settings {
         let acp_setup_page = table
             .get("acp_setup_page")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
         let worktrees = table
             .get("worktrees")
             .and_then(Value::as_str)
             .and_then(WorktreesMode::parse)
-            .unwrap_or_default();
-        let sandbox = table
-            .get("sandbox_mode")
-            .or_else(|| table.get("sandbox"))
-            .and_then(Value::as_str)
-            .and_then(SandboxMode::parse)
             .unwrap_or_default();
         let theme = table
             .get("theme")
@@ -437,7 +332,6 @@ impl Settings {
             codex_auth,
             attribution,
             approval_mode,
-            approval_policy,
             proactive_wake,
             continuation_max_turns: positive_integer(table, "continuation_max_turns")
                 .unwrap_or(Self::default().continuation_max_turns),
@@ -447,7 +341,6 @@ impl Settings {
                 .unwrap_or(Self::default().continuation_max_seconds),
             acp_setup_page,
             worktrees,
-            sandbox,
             theme,
             chatgpt_client_id,
             chatgpt_sign_in,
@@ -491,9 +384,9 @@ impl Settings {
                 Value::Integer(self.continuation_max_seconds as i64),
             );
         }
-        // Off by default, so only an opt-in is worth writing.
-        if self.acp_setup_page {
-            table.insert("acp_setup_page".to_string(), Value::Boolean(true));
+        // On by default, so only an opt-out is worth writing.
+        if !self.acp_setup_page {
+            table.insert("acp_setup_page".to_string(), Value::Boolean(false));
         }
         // Only persist a non-default level so settings.toml stays sparse.
         if self.approval_mode != ApprovalMode::Normal {
@@ -502,22 +395,10 @@ impl Settings {
                 Value::String(self.approval_mode.as_str().to_string()),
             );
         }
-        if self.approval_policy != ApprovalPolicy::OnRequest {
-            table.insert(
-                "approval_policy".to_string(),
-                Value::String(self.approval_policy.as_str().to_string()),
-            );
-        }
         if self.worktrees != WorktreesMode::Auto {
             table.insert(
                 "worktrees".to_string(),
                 Value::String(self.worktrees.as_str().to_string()),
-            );
-        }
-        if self.sandbox != SandboxMode::DangerFullAccess {
-            table.insert(
-                "sandbox_mode".to_string(),
-                Value::String(self.sandbox.as_str().to_string()),
             );
         }
         // Only persist a real selection; `yolop`/unset both mean the default.
@@ -641,10 +522,6 @@ impl Settings {
         self.approval_mode
     }
 
-    pub fn approval_policy(&self) -> ApprovalPolicy {
-        self.approval_policy
-    }
-
     pub fn proactive_wake_enabled(&self) -> bool {
         self.proactive_wake
     }
@@ -655,10 +532,6 @@ impl Settings {
 
     pub fn worktrees_mode(&self) -> WorktreesMode {
         self.worktrees
-    }
-
-    pub fn sandbox_mode(&self) -> SandboxMode {
-        self.sandbox
     }
 
     /// The persisted TUI theme name, if the user selected a non-default one.
@@ -916,6 +789,8 @@ pub(crate) fn save_table_to(path: &Path, table: &Table) -> Result<()> {
 /// optional sparse profile stay separate in memory; snapshots merge them for
 /// reads, while mutations flush only their owning layer via atomic rename.
 pub struct SettingsStore {
+    #[cfg(test)]
+    pub(crate) test_catalogs: Mutex<BTreeMap<String, Vec<String>>>,
     path: PathBuf,
     inner: Mutex<SettingsState>,
 }
@@ -942,6 +817,21 @@ fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     })
 }
 
+/// Read a settings file and the fingerprint that describes what was read.
+/// The fingerprint is taken first: an editor or `fs::write` truncates before
+/// writing, so a read can see a partial file. Fingerprinting after the read
+/// would pair that partial content with the finished file's fingerprint and
+/// the store would never reload it. Taken first, a write that lands during
+/// the read leaves a stale fingerprint, which only costs one extra reload.
+fn load_fingerprinted<T>(
+    path: &Path,
+    load: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, Option<FileFingerprint>)> {
+    let fingerprint = file_fingerprint(path);
+    Ok((load(path)?, fingerprint))
+}
+
+#[derive(Clone)]
 struct SettingsState {
     base: Settings,
     base_fingerprint: Option<FileFingerprint>,
@@ -960,11 +850,21 @@ impl SettingsState {
 }
 
 impl SettingsStore {
+    #[cfg(test)]
+    pub(crate) fn mock_catalog(&self, provider: &str, models: &[&str]) {
+        self.test_catalogs.lock().unwrap().insert(
+            provider.into(),
+            models.iter().map(|m| m.to_string()).collect(),
+        );
+    }
+
     pub fn open(path: PathBuf) -> Self {
-        let settings = load_from(&path);
         let base_fingerprint = file_fingerprint(&path);
+        let settings = load_from(&path);
         Self {
             path,
+            #[cfg(test)]
+            test_catalogs: Default::default(),
             inner: Mutex::new(SettingsState {
                 base: settings,
                 base_fingerprint,
@@ -975,12 +875,16 @@ impl SettingsStore {
     }
 
     pub fn open_with_profile(path: PathBuf, profile_name: &str) -> Result<Self> {
-        let settings = load_from(&path);
-        let active_profile = profile::ActiveProfile::load(&path, profile_name)?;
         let base_fingerprint = file_fingerprint(&path);
-        let profile_fingerprint = file_fingerprint(&active_profile.path);
+        let settings = load_from(&path);
+        let (active_profile, profile_fingerprint) = load_fingerprinted(
+            &profile::ActiveProfile::path_for(&path, profile_name)?.1,
+            |_| profile::ActiveProfile::load(&path, profile_name),
+        )?;
         Ok(Self {
             path,
+            #[cfg(test)]
+            test_catalogs: Default::default(),
             inner: Mutex::new(SettingsState {
                 base: settings,
                 base_fingerprint,
@@ -999,9 +903,20 @@ impl SettingsStore {
     /// read-modify-write, so writers never clobber an external change they
     /// did not see.
     fn refresh_locked(&self, state: &mut SettingsState) -> Result<()> {
+        self.refresh_locked_with(state, try_load_from)
+    }
+
+    /// `refresh_locked` with the base-file reader injectable, so tests can
+    /// land a concurrent write between the read and the bookkeeping.
+    fn refresh_locked_with(
+        &self,
+        state: &mut SettingsState,
+        load_base: impl FnOnce(&Path) -> Result<Settings>,
+    ) -> Result<()> {
         if file_fingerprint(&self.path) != state.base_fingerprint {
-            state.base = try_load_from(&self.path)?;
-            state.base_fingerprint = file_fingerprint(&self.path);
+            let (base, fingerprint) = load_fingerprinted(&self.path, load_base)?;
+            state.base = base;
+            state.base_fingerprint = fingerprint;
         }
         let Some(active) = state.profile.as_mut() else {
             state.profile_fingerprint = None;
@@ -1010,23 +925,21 @@ impl SettingsStore {
         // Clone out of the guard so the reload below cannot race the lock.
         let overlay_path = active.path.clone();
         let profile_name = active.name.clone();
-        if file_fingerprint(&overlay_path) == state.profile_fingerprint {
+        // Fingerprint before reading, as `load_fingerprinted` does, and record
+        // that pre-read value whether or not the load succeeds, so a write
+        // landing mid-read is noticed on the next access.
+        let fingerprint = file_fingerprint(&overlay_path);
+        if fingerprint == state.profile_fingerprint {
             return Ok(());
         }
-        match profile::ActiveProfile::load(&self.path, profile_name.as_str()) {
-            Ok(reloaded) => {
-                let new_fingerprint = file_fingerprint(&reloaded.path);
-                *active = reloaded;
-                state.profile_fingerprint = new_fingerprint;
-            }
-            Err(_) => {
-                // Keep the last good overlay when the file is unparseable;
-                // record the fingerprint so we retry only after it changes
-                // again. A deleted profile file freezes the overlay until
-                // restart, it never silently falls back to base settings.
-                state.profile_fingerprint = file_fingerprint(&overlay_path);
-            }
+        if let Ok(reloaded) = profile::ActiveProfile::load(&self.path, profile_name.as_str()) {
+            *active = reloaded;
         }
+        // On failure keep the last good overlay; the recorded fingerprint means
+        // a stable malformed file is retried only after it changes again. A
+        // deleted profile file freezes the overlay until restart, it never
+        // silently falls back to base settings.
+        state.profile_fingerprint = fingerprint;
         Ok(())
     }
 
@@ -1104,12 +1017,10 @@ impl SettingsStore {
         let overridden = match target {
             schema::KeyTarget::DefaultProvider => overlay.default_provider.is_some(),
             schema::KeyTarget::ApprovalMode => overlay.approval_mode.is_some(),
-            schema::KeyTarget::ApprovalPolicy => overlay.approval_policy.is_some(),
             schema::KeyTarget::ContinuationMaxTurns => overlay.continuation_max_turns.is_some(),
             schema::KeyTarget::ContinuationMaxTokens => overlay.continuation_max_tokens.is_some(),
             schema::KeyTarget::ContinuationMaxSeconds => overlay.continuation_max_seconds.is_some(),
             schema::KeyTarget::Worktrees => overlay.worktrees.is_some(),
-            schema::KeyTarget::Sandbox => overlay.sandbox.is_some(),
             schema::KeyTarget::Model(provider) => overlay.default_models.contains_key(provider),
             schema::KeyTarget::Models => !overlay.models.is_empty(),
             schema::KeyTarget::BaseUrl(provider) => overlay.base_urls.contains_key(provider),
@@ -1327,20 +1238,6 @@ impl SettingsStore {
         )
     }
 
-    pub fn set_approval_policy(&self, policy: ApprovalPolicy) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.approval_policy = policy,
-            |profile| profile.approval_policy = Some(policy),
-        )
-    }
-
-    pub fn clear_approval_policy(&self) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.approval_policy = ApprovalPolicy::OnRequest,
-            |profile| profile.approval_policy = None,
-        )
-    }
-
     pub fn set_worktrees_mode(&self, mode: WorktreesMode) -> Result<()> {
         self.update_profileable(
             |settings| settings.worktrees = mode,
@@ -1355,18 +1252,57 @@ impl SettingsStore {
         )
     }
 
-    pub fn set_sandbox_mode(&self, mode: SandboxMode) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.sandbox = mode,
-            |profile| profile.sandbox = Some(mode),
-        )
-    }
-
-    pub fn clear_sandbox_mode(&self) -> Result<()> {
-        self.update_profileable(
-            |settings| settings.sandbox = SandboxMode::DangerFullAccess,
-            |profile| profile.sandbox = None,
-        )
+    /// Commit a validated form without exposing intermediate changes to watchers.
+    /// API keys stay global even when a profile owns the model selection.
+    pub(crate) fn save_provider_form(
+        &self,
+        provider: &str,
+        key: &str,
+        url: &str,
+        model: &str,
+    ) -> Result<()> {
+        let mut state = self.lock_fresh_for_update()?;
+        let mut next = (*state).clone();
+        if !key.is_empty() {
+            next.base.tokens.insert(provider.into(), key.into());
+        }
+        if let Some(profile) = &mut next.profile {
+            profile.overlay.default_provider = Some(Some(provider.into()));
+            if !url.is_empty() {
+                profile
+                    .overlay
+                    .base_urls
+                    .insert(provider.into(), Some(url.into()));
+            }
+            if !model.is_empty() {
+                profile
+                    .overlay
+                    .default_models
+                    .insert(provider.into(), Some(model.into()));
+            }
+            if !key.is_empty() {
+                self.save_base_locked(&mut next)?;
+            }
+            if let Err(err) = self.save_overlay_locked(&mut next) {
+                if !key.is_empty() {
+                    self.save_base_locked(&mut state)?;
+                }
+                return Err(err);
+            }
+        } else {
+            next.base.default_provider = Some(provider.into());
+            if !url.is_empty() {
+                next.base.base_urls.insert(provider.into(), url.into());
+            }
+            if !model.is_empty() {
+                next.base
+                    .default_models
+                    .insert(provider.into(), model.into());
+            }
+            self.save_base_locked(&mut next)?;
+        }
+        *state = next;
+        Ok(())
     }
 
     pub fn set_token(&self, provider: String, token: String) -> Result<()> {
@@ -1507,6 +1443,7 @@ impl SettingsStore {
     }
 
     /// Returns whether a Codex login was actually present before removal.
+    #[cfg(test)]
     pub fn clear_codex_auth(&self) -> Result<bool> {
         let _lease = oauth_store::rotation_lock(&self.path)?;
         self.clear_codex_auth_under_lease()
@@ -1724,6 +1661,33 @@ mod tests {
     }
 
     #[test]
+    fn provider_form_keeps_secrets_global_and_defaults_in_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = store_with_profile(dir.path(), "review", "");
+        let path = dir.path().join("settings.toml");
+        let endpoint = "https://example.test/v1";
+        settings
+            .save_provider_form("custom", "fixture-key", endpoint, "first")
+            .unwrap();
+        settings
+            .save_provider_form("custom", "", "", "second")
+            .unwrap();
+        let global = SettingsStore::open(path.clone()).snapshot();
+        assert_eq!(global.token_for("custom"), Some("fixture-key"));
+        assert!(global.default_provider.is_none());
+        assert!(global.base_url_for("custom").is_none());
+        assert!(global.model_for("custom").is_none());
+        let profile = SettingsStore::open_with_profile(path, "review").unwrap();
+        let saved = profile.snapshot();
+        assert_eq!(saved.default_provider.as_deref(), Some("custom"));
+        assert_eq!(saved.model_for("custom"), Some("second"));
+        assert_eq!(saved.base_url_for("custom"), Some(endpoint));
+        assert_eq!(saved.token_for("custom"), Some("fixture-key"));
+        let overlay = std::fs::read_to_string(profile.active_profile_path().unwrap()).unwrap();
+        assert!(!overlay.contains("fixture-key"));
+    }
+
+    #[test]
     fn continuation_limits_round_trip_and_clear_profile_overrides() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.toml");
@@ -1816,7 +1780,7 @@ mod tests {
             .set_capability_enabled("ext:notes", true)
             .expect("enable globally");
 
-        let store = store_with_profile(dir, "triage", "approval_policy = 'never'\n");
+        let store = store_with_profile(dir, "triage", "approval_mode = 'off'\n");
         assert!(
             store
                 .set_capability_enabled("ext:notes", false)
@@ -1848,7 +1812,7 @@ mod tests {
         let written = std::fs::read_to_string(dir.join("profiles").join("triage.toml"))
             .expect("read profile");
         assert!(written.contains("ext:triage"), "{written}");
-        assert!(written.contains("approval_policy"), "{written}");
+        assert!(written.contains("approval_mode"), "{written}");
     }
 
     #[test]
@@ -1928,18 +1892,18 @@ mod tests {
         let profile_path = profile_dir.join("review.toml");
         std::fs::write(
             &settings_path,
-            "default_provider = 'anthropic'\napproval_policy = 'untrusted'\n[tokens]\nopenai = 'global-secret'\n",
+            "default_provider = 'anthropic'\napproval_mode = 'protective'\n[tokens]\nopenai = 'global-secret'\n",
         )
         .unwrap();
         std::fs::write(
             &profile_path,
-            "default_provider = 'openai'\napproval_policy = 'never'\nfuture_setting = 'preserved'\n",
+            "default_provider = 'openai'\napproval_mode = 'off'\nfuture_setting = 'preserved'\n",
         )
         .unwrap();
 
         let store = SettingsStore::open_with_profile(settings_path.clone(), "review").unwrap();
         assert_eq!(store.snapshot().default_provider.as_deref(), Some("openai"));
-        assert_eq!(store.snapshot().approval_policy(), ApprovalPolicy::Never);
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Off);
         assert_eq!(
             store.source_for(&schema::KeyTarget::DefaultProvider),
             "profile:review"
@@ -1948,22 +1912,16 @@ mod tests {
         store
             .set_model("openai".to_string(), "gpt-5.6 high".to_string())
             .unwrap();
-        store.clear_approval_policy().unwrap();
-        assert_eq!(
-            store.snapshot().approval_policy(),
-            ApprovalPolicy::Untrusted
-        );
+        store.clear_approval_mode().unwrap();
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Protective);
 
         let profile = std::fs::read_to_string(&profile_path).unwrap();
         assert!(profile.contains("openai = \"gpt-5.6 high\""));
         assert!(!profile.contains("global-secret"));
         assert!(!profile.contains("tokens"));
-        assert!(!profile.contains("approval_policy"));
+        assert!(!profile.contains("approval_mode"));
         assert!(profile.contains("future_setting = \"preserved\""));
-        assert_eq!(
-            store.source_for(&schema::KeyTarget::ApprovalPolicy),
-            "global"
-        );
+        assert_eq!(store.source_for(&schema::KeyTarget::ApprovalMode), "global");
         let base = std::fs::read_to_string(settings_path).unwrap();
         assert!(base.contains("global-secret"));
         assert!(!base.contains("gpt-5.6 high"));
@@ -2041,86 +1999,22 @@ mod tests {
     }
 
     #[test]
-    fn acp_setup_page_defaults_off_and_round_trips_when_enabled() {
+    fn acp_setup_page_defaults_on_and_round_trips_when_disabled() {
         let settings = Settings::from_table(&Table::new());
-        assert!(!settings.acp_setup_page_enabled());
+        assert!(settings.acp_setup_page_enabled());
         // Default stays out of the file to keep it sparse.
         assert!(!settings.to_table().contains_key("acp_setup_page"));
 
         let tmp = tempfile::tempdir().expect("tmp");
         let path = tmp.path().join("settings.toml");
         let store = SettingsStore::open(path.clone());
-        store.set_acp_setup_page(true).expect("save");
-        assert!(store.snapshot().acp_setup_page_enabled());
+        store.set_acp_setup_page(false).expect("save");
+        assert!(!store.snapshot().acp_setup_page_enabled());
         // Survives a reopen.
         assert!(
-            SettingsStore::open(path)
+            !SettingsStore::open(path)
                 .snapshot()
                 .acp_setup_page_enabled()
-        );
-    }
-
-    #[test]
-    fn sandbox_defaults_to_full_access_and_workspace_write_round_trips() {
-        let settings = Settings::from_table(&Table::new());
-        assert_eq!(settings.sandbox_mode(), SandboxMode::DangerFullAccess);
-        assert!(!settings.to_table().contains_key("sandbox_mode"));
-
-        let tmp = tempfile::tempdir().expect("tmp");
-        let path = tmp.path().join("settings.toml");
-        let store = SettingsStore::open(path.clone());
-        store
-            .set_sandbox_mode(SandboxMode::WorkspaceWrite)
-            .expect("save");
-        assert!(
-            std::fs::read_to_string(&path)
-                .expect("read")
-                .contains("sandbox_mode = \"workspace-write\"")
-        );
-        assert_eq!(
-            SettingsStore::open(path).snapshot().sandbox_mode(),
-            SandboxMode::WorkspaceWrite
-        );
-    }
-
-    #[test]
-    fn sandbox_and_approval_policy_parse_codex_matrix_and_legacy_aliases() {
-        assert_eq!(SandboxMode::parse("read-only"), Some(SandboxMode::ReadOnly));
-        assert_eq!(
-            SandboxMode::parse("native"),
-            Some(SandboxMode::WorkspaceWrite)
-        );
-        assert_eq!(
-            SandboxMode::parse("off"),
-            Some(SandboxMode::DangerFullAccess)
-        );
-        assert_eq!(
-            ApprovalPolicy::parse("on-failure"),
-            Some(ApprovalPolicy::OnFailure)
-        );
-        assert_eq!(ApprovalPolicy::parse("never"), Some(ApprovalPolicy::Never));
-    }
-
-    #[test]
-    fn approval_policy_defaults_to_on_request_and_round_trips() {
-        let settings = Settings::from_table(&Table::new());
-        assert_eq!(settings.approval_policy(), ApprovalPolicy::OnRequest);
-        assert!(!settings.to_table().contains_key("approval_policy"));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("settings.toml");
-        let store = SettingsStore::open(path.clone());
-        store
-            .set_approval_policy(ApprovalPolicy::OnFailure)
-            .unwrap();
-        assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("approval_policy = \"on-failure\"")
-        );
-        assert_eq!(
-            SettingsStore::open(path).snapshot().approval_policy(),
-            ApprovalPolicy::OnFailure
         );
     }
 
@@ -2631,6 +2525,32 @@ Authorization = "Bearer ${LINEAR_API_KEY}"
     }
 
     #[test]
+    fn hot_reload_recovers_when_a_write_lands_during_the_read() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let path = tmp.path().join("settings.toml");
+        std::fs::write(&path, "theme = \"dark\"\n").expect("seed");
+        let store = SettingsStore::open(path.clone());
+        assert_eq!(store.snapshot().theme.as_deref(), Some("dark"));
+
+        // `fs::write` truncates first: the store reads the empty file, and the
+        // writer finishes before the store records what it read.
+        std::fs::write(&path, "").expect("truncate");
+        {
+            let mut state = store.inner.lock().expect("lock");
+            store
+                .refresh_locked_with(&mut state, |p| {
+                    let partial = try_load_from(p)?;
+                    std::fs::write(p, "theme = \"light-mode\"\n").expect("finish write");
+                    Ok(partial)
+                })
+                .expect("refresh");
+            assert_eq!(state.base.theme, None, "the read saw the partial file");
+        }
+
+        assert_eq!(store.snapshot().theme.as_deref(), Some("light-mode"));
+    }
+
+    #[test]
     fn malformed_hot_reload_retains_settings_and_blocks_writes() {
         let tmp = tempfile::tempdir().expect("tmp");
         let path = tmp.path().join("settings.toml");
@@ -2672,16 +2592,13 @@ Authorization = "Bearer ${LINEAR_API_KEY}"
     #[test]
     fn hot_reload_picks_up_external_profile_edits() {
         let tmp = tempfile::tempdir().expect("tmp");
-        let store = store_with_profile(tmp.path(), "triage", "approval_policy = 'never'\n");
-        assert_eq!(store.snapshot().approval_policy(), ApprovalPolicy::Never);
+        let store = store_with_profile(tmp.path(), "triage", "approval_mode = 'off'\n");
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Off);
         std::fs::write(
             tmp.path().join("profiles").join("triage.toml"),
-            "approval_policy = 'untrusted'\n",
+            "approval_mode = 'protective'\n",
         )
         .expect("write");
-        assert_eq!(
-            store.snapshot().approval_policy(),
-            ApprovalPolicy::Untrusted
-        );
+        assert_eq!(store.snapshot().approval_mode(), ApprovalMode::Protective);
     }
 }

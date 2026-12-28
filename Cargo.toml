@@ -6,12 +6,11 @@ members = [
 
 [package]
 name = "yolop"
-version = "0.23.3"
+version = "0.24.0"
 edition = "2024"
 authors = ["Everruns <support@everruns.com>"]
 license = "MIT"
 description = "Yolop, a terminal coding agent built on everruns-core"
-homepage = "https://github.com/everruns/yolop"
 repository = "https://github.com/everruns/yolop"
 readme = "README.md"
 keywords = ["cli", "agent", "coding", "terminal", "llm"]
@@ -25,34 +24,18 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Experimental in-process inference (`--provider local`). Off by default: the
-# engine pulls ~258 extra crates and dominates build time, which would punish
-# `cargo install yolop` and the contributor `cargo check` loop. The shipped
-# artifacts turn it on instead — see .github/workflows/cli-binaries.yml, which
-# builds the release binaries (and therefore the Homebrew formula) with it.
+# Weight downloads for `yolop weights pull`. The inference engine is suspended
+# for security; see knowledge/specs/local-inference.md for the restoration bar.
 local-inference = ["dep:hf-hub"]
-
-# GPU acceleration for `local-inference`. The engine runs on CPU unless one of
-# these is on, and an 8B model on CPU is slow enough to read as "local models
-# are useless" when the real finding is "this was never accelerated" — so the
-# switch has to exist and be discoverable, not just be described in prose.
-#
-# Both are separate from `local-inference` because they need a vendor toolchain
-# the plain feature does not: `metal` only builds on macOS, and `cuda` needs the
-# CUDA toolkit installed. Enabling either implies `local-inference`.
-#
-# Their existence is why the checks say `--features local-inference` and not
-# `--all-features`: the latter enables both, and on a Linux CI runner both fail
-# to build — `cuda` needs `nvcc`, `metal` pulls `objc2`, which is Apple-only.
-# Cargo has no way to exclude a feature from `--all-features`, so the feature
-# list has to be spelled out.
+# Retain accelerated artifact feature names while inference is suspended.
+# Restoring the engine must wire and verify each backend before release.
 metal = ["local-inference"]
 cuda = ["local-inference"]
 
 [dependencies]
 tempfile = "3"
 similar = "3"
-agent-client-protocol = { version = "5.0.0", features = ["unstable_protocol_v2", "unstable_end_turn_token_usage"] }
+agent-client-protocol = { version = "5.5.1", features = ["unstable_protocol_v2", "unstable_end_turn_token_usage"] }
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.23"
@@ -60,7 +43,6 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
 dirs = "7"
-eventsource-stream = "0.2"
 # Toolchain-free crates.io extension install: fetch + unpack a `.crate`
 # (gzip'd tar) natively, no cargo/rustc. Pure-Rust backends (miniz_oxide),
 # so yolop stays a self-contained binary.
@@ -69,7 +51,6 @@ tar = "0.4"
 # `.worktreeinclude` matching for copying ignored local files into worktrees.
 ignore = "0.4"
 include_dir = "0.7"
-jsonschema = { version = "0.60.2", default-features = false }
 # Local-model weight downloads behind the `local-inference` feature.
 # The inference engine (mistralrs -> candle-core -> zip 7.2.0) is
 # temporarily removed: mistralrs 0.8.1 pins candle-core 0.10.2 which
@@ -77,16 +58,16 @@ jsonschema = { version = "0.60.2", default-features = false }
 # 9.0.0/9.0.5, with no fixed mistralrs release on crates.io yet.
 # Re-enable the engine (and metal/cuda acceleration) once mistralrs
 # publishes a release on candle-core 0.11.1+ / zip 9.0.5+.
-hf-hub = { version = "0.4.3", default-features = false, features = [
-    "tokio",
-    "rustls-tls",
-], optional = true }
+hf-hub = { version = "1.0", default-features = false, features = ["rustls-tls"], optional = true }
 rand = "0.10"
-uuid = { version = "1", features = ["v5"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+# Descriptor-relative skill deletion refuses repository-controlled symlinks.
 rustix = { version = "1.1", features = ["fs"] }
 # Already present through the facade's local backend. Yolop uses the same SQLite handle for
 # its capability-owned local session coordination tables.
-rusqlite = "0.41"
+# Must match the rusqlite the published Everruns family uses: only one crate may link
+# sqlite3, so a mismatched version fails to resolve. Bump both together.
+rusqlite = "0.43.0"
 # Already in the tree via the everruns driver crates; used directly only for
 # the OpenAI-compatible `GET <base>/models` discovery fallback.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
@@ -99,38 +80,39 @@ yolop-yep = { version = "0.5.0", path = "crates/yolop-yep" }
 sha2 = "0.11"
 toml = "1"
 textwrap = "0.16"
-# The TUI toolkit behind both renderers. It lives in its own repository
-# (everruns/tuika) and is consumed from crates.io like any other dependency;
-# yolop gets no special treatment there.
-tuika = "0.13.0"
+# Temporarily track Tuika main for TestSession. Restore all four published
+# versions together before releasing Yolop (knowledge/specs/tuika.md).
+tuika = { git = "https://github.com/everruns/tuika", branch = "main" }
 # Optional structured-markdown renderers stay outside tuika core. Mermaid
 # fences become terminal diagrams; safe block HTML becomes styled text.
-tuika-mermaid = "0.5.0"
-tuika-html = "0.3.0"
+tuika-mermaid = { git = "https://github.com/everruns/tuika", branch = "main" }
+tuika-html = { git = "https://github.com/everruns/tuika", branch = "main" }
 # Tree-sitter Highlighter impl for tuika's CodeBlock/Markdown; owns the grammar
 # deps so tuika core stays dependency-light. Published from the tuika repo.
-tuika-codeformatters = "0.8.0"
-tokio = { version = "1.52", features = ["full"] }
+tuika-codeformatters = { git = "https://github.com/everruns/tuika", branch = "main" }
+tokio = { version = "1.54", features = ["full"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# `everruns-*` versions move together; bump the whole family at once.
-everruns-contracts = { version = "=0.53.1", default-features = false, features = ["definition"] }
-everruns-core = { version = "=0.53.1", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
-everruns-drivers = { version = "=0.53.1", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
-everruns-capabilities = { version = "=0.53.1", features = ["hosted-integration-catalog"] }
+# `everruns-*` tracks everruns main (owner, 2026-12-18) until the next release;
+# Cargo.lock pins the commit. Switch back to `version = "=X.Y.Z"` before publishing:
+# crates.io rejects git dependencies.
+everruns-contracts = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["definition"] }
+everruns-core = { git = "https://github.com/everruns/everruns", branch = "main", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
+everruns-drivers = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
+everruns-capabilities = { git = "https://github.com/everruns/everruns", branch = "main", features = ["hosted-integration-catalog"] }
 # Registered Engine hosting owns SQLite execution; legacy local stores are import-only.
 # TypeSafe supplies the Muse actionable-promise classifier.
-everruns = { version = "=0.53.1", default-features = false, features = ["local", "typesafe", "mcp-stdio"] }
+everruns = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["local", "typesafe", "mcp-stdio"] }
 # LLMSim is a user-facing offline provider, so it remains a production dependency.
-everruns-llmsim = { version = "=0.53.1", features = ["host"] }
+everruns-llmsim = { git = "https://github.com/everruns/everruns", branch = "main", features = ["host"] }
 # Language servers, structural search and repository maps. Shared with the
 # hosted coding harness; `local` works on this machine's disk.
-everruns-coding = { version = "=0.53.1", features = ["local"] }
-everruns-integrations = { version = "=0.53.1", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona", "e2b"] }
+everruns-coding = { git = "https://github.com/everruns/everruns", branch = "main", features = ["local"] }
+everruns-integrations = { git = "https://github.com/everruns/everruns", branch = "main", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona", "e2b"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
 futures = "0.3"
 html-escape = "0.3"
@@ -138,28 +120,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 regex = "1"
 urlencoding = "2"
 
-# Linux's default local sandbox uses Landlock for filesystem rights and
-# seccomp-BPF for network denial. Both are pure-Rust wrappers over kernel APIs.
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.4"
-seccompiler = "0.5.0"
-
-# Windows shell containment, run in-process: see src/exec/sandbox_windows.rs.
 [target.'cfg(windows)'.dependencies]
-mxc-sdk = { version = "=1.0.1", features = ["tier2_bfs"] }
 # The attached control endpoint's named-pipe ACL; see `control::control_pipe`.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-# Descriptor-relative skill deletion uses rustix so repository-controlled
-# symlinks cannot redirect recursive removal outside the selected scope.
-rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-inventory = "0.3"
 portable-pty = "0.9.0"
-proptest = "1"
 tiny_http = "0.12"
 vt100 = "0.18"
 
@@ -195,3 +164,4 @@ debug = false
 [profile.dev-debuginfo]
 inherits = "dev"
 debug = true
+

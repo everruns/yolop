@@ -1,8 +1,8 @@
 # Session coordination
 
 A coordinator session hands independent pieces of work to threads and follows
-them to completion. The model is the everruns `coordination` capability, the
-same one Everruns Platform Chat runs. Yolop's part is where a thread runs: each
+them to completion. The model is the everruns `threads` and `coordinator`
+capabilities, the same ones Everruns Platform Chat runs. Yolop's part is where a thread runs: each
 thread is its own headless Yolop process, so threads keep working while the
 coordinator is closed, and you can open any of them like an ordinary session.
 
@@ -19,7 +19,7 @@ Coordinator mode keeps your settings, provider, model, and any `--profile`
 you pass; it only adds the coordination tools. For Zed or Paseo, run
 `yolop into zed` or `yolop into paseo`, then add `"--coordinator"` to the
 generated `args`. A profile can make it permanent with
-`[[capabilities]] ref = "coordination"`.
+`[[capabilities]] ref = "threads"` plus `ref = "coordinator"`.
 
 ## Threads and assignments
 
@@ -29,15 +29,15 @@ The coordinator gets these tools:
 - `message_thread` sends it a follow-up.
 - `list_threads` and `get_thread` show each thread's state, checklist and
   recent messages.
-- `resolve_thread` closes a thread whose work is done.
+- `close_thread` closes a thread whose work is done.
 
 Each brief is an assignment the coordinator owns. While a thread works on one,
 it has its own tools:
 
-- `update_checklist` keeps its progress steps current.
-- `complete_assignment` reports the result with a summary and artifacts.
-- `ask_decision` asks a question with up to four options and a recommended one.
-- `report_to_coordinator` and `redirect_to_coordinator` send it a note.
+- `report_progress` keeps its progress steps current.
+- `finish` reports the result with a summary and artifacts.
+- `ask_parent` asks a question with up to four options and a recommended one.
+- `hand_back` returns work the thread should not do.
 
 Every change to an assignment wakes the coordinator with an automatic update,
 and the coordinator reads the thread before acting on it. A thread turn that
@@ -62,21 +62,10 @@ quitting the thread brings you back to the coordinator.
 
 ## Decisions
 
-A thread that hits a real choice calls `ask_decision`, and its coordinator
+A thread that hits a real choice calls `ask_parent`, and its coordinator
 asks you. In the terminal that is a question with its options. In an editor
 that supports ACP form elicitation it is a form with the options to pick from;
 an editor without it gets the question in the conversation.
-
-A thread that needs to cross the sandbox (network access, a write outside its
-worktree) asks through its coordinator too: the coordinator's terminal shows
-the usual approval prompt, naming the thread. An approval for the session
-covers the thread's session only. A coordinator in an editor or in `--print`
-mode cannot show that prompt, so it denies, as it does for its own commands.
-
-The command and reason are preserved in full. Requests over the hard approval
-text limit are denied rather than shortened. After upgrading, a pending
-approval from an older thread host is denied; restart that host and request
-approval again.
 
 Threads belong to the coordinator that started them. Several coordinators can
 run at once, and none of them sees or steers another's threads.
@@ -130,12 +119,10 @@ finishes, so a process that dies first leaves them for its next run. Automatic
 coordination wakes are not disabled by the background-only `proactive_wake`
 preference.
 
-Coordination does not widen authority. A thread has the coordinator's profile,
-sandbox and approval policy. A headless thread cannot show approval prompts,
-so a sandbox escalation is put to its coordinator, as described under
-Decisions. A request nobody answers is denied after thirty minutes, or as soon
-as you open the thread, where you can retry it. Everything stays in one user-owned sessions database,
-with no network listener.
+Coordination does not widen authority. A thread has the coordinator's profile and
+approval settings. Approval is soft: a headless thread that needs your yes asks
+its coordinator, as described under Decisions. Everything stays in one
+user-owned sessions directory, with no network listener.
 
 On Linux, running sessions start threads and control calls through
 `/proc/<pid>/exe`, so upgrading Yolop under them keeps them on the binary they

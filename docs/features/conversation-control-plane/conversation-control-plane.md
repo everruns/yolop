@@ -36,10 +36,8 @@ session.
    Scripts, pipelines, redirection, substitutions, and background expressions
    retain the attachment.
 3. The host validates the token and protocol. It then starts the parser target
-   captured before creating the attachment, with a cleared environment. On
-   macOS, the sandbox provider admits this canonical, single-link target against
-   every shell write root before delivering the attachment to Bash. That child
-   parses the canonical CLI grammar and exchanges a typed `ControlRequest` with
+   captured before creating the attachment, with a cleared environment. That
+   child parses the canonical CLI grammar and exchanges a typed `ControlRequest` with
    the host over anonymous stdin and stdout pipes.
 4. The registry calls the owning capability. The host returns stdout, stderr,
    and the exit code through the endpoint. When the Bash execution ends, the
@@ -49,11 +47,8 @@ session.
 
 | Condition | Result |
 | --- | --- |
-| Read-only operation | Executes through the host broker. |
-| Mutation under a shell sandbox | Crosses the sandbox only after the configured approval gate accepts it. |
-| `approval_policy = "never"` | Rejects a mutating attached request that would cross the sandbox. |
+| Any registered operation | Executes through the host broker. |
 | Bad token or incompatible protocol | Fails closed. |
-| macOS parser target overlaps a shell write root or has multiple hard links | Refuses shell setup before passing attachment credentials to the shell. |
 | Stale or unreachable endpoint | Refuses to fall back to detached global mutation. |
 | Help or invalid CLI arguments | Uses the captured host parser and returns normal CLI output. |
 

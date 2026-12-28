@@ -42,10 +42,10 @@ pub struct TuiSpawnOptions {
     pub compact_work: bool,
     /// Workspace passed through `-C`; useful for real-binary containment tests.
     pub workspace: Option<PathBuf>,
-    /// Enable shell sandboxing for this process.
-    pub sandbox: bool,
     /// Tracing filter passed to the spawned binary.
     pub rust_log: Option<String>,
+    pub editor: Option<String>,
+    pub simulation: Option<(&'static str, PathBuf)>,
 }
 
 impl Default for TuiSpawnOptions {
@@ -59,8 +59,9 @@ impl Default for TuiSpawnOptions {
             inline: true,
             compact_work: false,
             workspace: None,
-            sandbox: false,
             rust_log: None,
+            editor: None,
+            simulation: None,
         }
     }
 }
@@ -262,16 +263,25 @@ pub fn spawn_tui_llmsim_with_settings(
         .expect("open pty");
 
     let mut cmd = CommandBuilder::new(binary);
-    cmd.args(["--provider", "llmsim", "--session-dir"]);
+    if let Some((scenario, steps)) = options.simulation {
+        cmd.args([
+            "--simulate",
+            scenario,
+            "--simulation-delay-ms",
+            "0",
+            "--simulation-steps",
+        ]);
+        cmd.arg(steps);
+    } else {
+        cmd.args(["--provider", "llmsim"]);
+    }
+    cmd.arg("--session-dir");
     cmd.arg(session_dir.path());
     if options.inline {
         cmd.arg("--inline");
     }
     if !options.inline && !options.compact_work {
         cmd.arg("--no-compact-work");
-    }
-    if options.sandbox {
-        cmd.arg("--sandbox");
     }
     if let Some(workspace) = options.workspace {
         cmd.arg("-C");
@@ -281,6 +291,16 @@ pub fn spawn_tui_llmsim_with_settings(
     cmd.env("XDG_CONFIG_HOME", home.path().join(".config"));
     cmd.env("XDG_DATA_HOME", home.path().join(".local/share"));
     cmd.env("TERM", "xterm-256color");
+    // A protocol fixture owns its palette; the invoking shell's preference
+    // must not change the bytes or contrast the tests exercise.
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env_remove("NO_COLOR");
+    cmd.env_remove("VISUAL");
+    if let Some(editor) = options.editor {
+        cmd.env("EDITOR", editor);
+    } else {
+        cmd.env_remove("EDITOR");
+    }
     if let Some(rust_log) = options.rust_log {
         cmd.env("RUST_LOG", rust_log);
     }
@@ -330,10 +350,13 @@ pub fn spawn_tui_llmsim_with_settings(
         // Carry the unmatched tail across reads so a query split between
         // chunks is still recognized.
         let mut pending: Vec<u8> = Vec::new();
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
             let chunk = &buf[..n];
             update_tracked_cursor_from_output(chunk, &tracked_cursor_row, &tracked_cursor_col);
             pending.extend_from_slice(chunk);
@@ -350,7 +373,7 @@ pub fn spawn_tui_llmsim_with_settings(
                     continue;
                 }
                 if reply_budget
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |budget| {
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |budget| {
                         (budget > 0).then(|| budget.saturating_sub(1))
                     })
                     .is_err()

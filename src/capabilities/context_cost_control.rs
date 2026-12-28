@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use everruns_core::RuntimeMessage;
 use everruns_core::builtins::apply_cost_control_masking;
-use everruns_core::capabilities::{ModelViewContext, ModelViewProvider};
+use everruns_core::capabilities::{ModelInputContext, ModelInputTransform};
 use everruns_core::{Capability, CapabilityStatus};
 use std::sync::Arc;
 
@@ -37,11 +37,14 @@ impl Capability for ContextCostControlCapability {
         Some("Optimization")
     }
 
-    fn post_tool_exec_hooks(&self) -> Vec<Arc<dyn everruns_core::tool_hooks::PostToolExecHook>> {
+    fn after_tool_hooks(
+        &self,
+        _config: &serde_json::Value,
+    ) -> Vec<Arc<dyn everruns_core::tool_hooks::AfterToolHook>> {
         vec![Arc::new(RecoverableOutputHook)]
     }
 
-    fn model_view_provider(&self) -> Option<Arc<dyn ModelViewProvider>> {
+    fn model_input_transform(&self) -> Option<Arc<dyn ModelInputTransform>> {
         Some(Arc::new(ContextCostControlModelViewProvider))
     }
 }
@@ -50,7 +53,7 @@ impl Capability for ContextCostControlCapability {
 // half. The same full_output contract covers structured file/tool results.
 struct RecoverableOutputHook;
 #[async_trait]
-impl everruns_core::tool_hooks::PostToolExecHook for RecoverableOutputHook {
+impl everruns_core::tool_hooks::AfterToolHook for RecoverableOutputHook {
     async fn after_exec(
         &self,
         call: &everruns_contracts::ToolCall,
@@ -118,18 +121,23 @@ impl everruns_core::tool_hooks::PostToolExecHook for RecoverableOutputHook {
                 };
             }
         }
+        if let Some(evidence) = value.get("workspace_evidence")
+            && serde_json::to_vec(evidence).is_ok_and(|bytes| bytes.len() <= 4096)
+        {
+            envelope["workspace_evidence"] = evidence.clone();
+        }
         result.result = Some(envelope);
     }
 }
 
 struct ContextCostControlModelViewProvider;
 
-impl ModelViewProvider for ContextCostControlModelViewProvider {
-    fn apply_model_view(
+impl ModelInputTransform for ContextCostControlModelViewProvider {
+    fn transform_model_input(
         &self,
         messages: Vec<RuntimeMessage>,
         config: &serde_json::Value,
-        context: &ModelViewContext<'_>,
+        context: &ModelInputContext<'_>,
     ) -> Vec<RuntimeMessage> {
         let config =
             everruns_core::builtins::compaction::RuntimeCompactionConfig::from_json(config);
@@ -163,7 +171,7 @@ mod tests {
         let store = Arc::new(everruns_core::host::RealDiskFileStore::new(dir.path()).unwrap());
         let id = SessionId::new();
         let context = ToolContext::with_file_store(id, store.clone());
-        let original = serde_json::json!({"content":"line\n".repeat(30_000), "error":"diagnostic ".repeat(20_000), "exit_code":101, "success":false});
+        let original = serde_json::json!({"content":"line\n".repeat(30_000), "error":"diagnostic ".repeat(20_000), "exit_code":101, "success":false,"workspace_evidence":{"before":{"head":"abc","fingerprint":"def"},"after":null}});
         let call = ToolCall {
             id: "large-call".into(),
             name: "read_file".into(),
@@ -183,12 +191,13 @@ mod tests {
             raw_output: None,
             details: None,
         };
-        for hook in ContextCostControlCapability.post_tool_exec_hooks() {
+        for hook in ContextCostControlCapability.after_tool_hooks(&serde_json::Value::Null) {
             hook.after_exec(&call, &def, &mut result, &context).await;
         }
         let value = result.result.as_ref().unwrap();
         assert!(serde_json::to_vec(value).unwrap().len() < 32 * 1024);
         assert_eq!(value["exit_code"], 101);
+        assert_eq!(value["workspace_evidence"], original["workspace_evidence"]);
         assert!(value["error"].as_str().unwrap().len() <= 2000);
         let path = value["full_output"].as_str().expect("recovery path");
         let file = store.read_file(id, path).await.unwrap().unwrap();
@@ -221,14 +230,14 @@ mod tests {
             .expect("serialize messages")
             .len();
 
-        let context = ModelViewContext {
+        let context = ModelInputContext {
             session_id: SessionId::new(),
             prior_usage: None,
             provider_managed_reduction: false,
         };
         // A short history stays verbatim until the upstream masking batch fills.
         let short = messages[..8].to_vec();
-        let waiting = ContextCostControlModelViewProvider.apply_model_view(
+        let waiting = ContextCostControlModelViewProvider.transform_model_input(
             short.clone(),
             &serde_json::json!({}),
             &context,
@@ -238,7 +247,7 @@ mod tests {
             serde_json::to_value(&short).unwrap()
         );
 
-        let reduced = ContextCostControlModelViewProvider.apply_model_view(
+        let reduced = ContextCostControlModelViewProvider.transform_model_input(
             messages.clone(),
             &serde_json::json!({}),
             &context,

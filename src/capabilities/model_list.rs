@@ -44,7 +44,6 @@ const MAX_SEARCH_RESULT_BYTES: usize = 16 * 1024;
 pub(crate) const MODEL_LIST_CONTROL_ROUTE: ControlRoute = ControlRoute {
     resource: "models",
     cli_subcommand: "config",
-    read_only_operations: &["list", "search"],
     summary: "inspect or change persistent settings and manage models",
 };
 
@@ -311,6 +310,68 @@ impl ModelListCapability {
             .map_err(|err| format!("could not save the model list: {err}"))
     }
 
+    pub(crate) async fn manage(
+        &self,
+        args: &str,
+        current: &ProviderChoice,
+    ) -> Result<String, String> {
+        let (verb, target) = args
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((args.trim(), ""));
+        let target = target.trim();
+        let action = match verb {
+            "" | "list" => ModelListAction::List {
+                json: false,
+                connected: false,
+            },
+            "add" => {
+                let (provider, model) = target
+                    .split_once('/')
+                    .ok_or("Use /model add provider/model")?;
+                ModelListAction::Add {
+                    provider: provider.into(),
+                    model: model.into(),
+                    label: None,
+                    effort: None,
+                    position: None,
+                }
+            }
+            "remove" | "rm" => ModelListAction::Rm {
+                model: target.into(),
+            },
+            "move" => {
+                let (model, position) = target
+                    .rsplit_once(' ')
+                    .ok_or("Use /model move provider/model position")?;
+                ModelListAction::Move {
+                    model: model.into(),
+                    position: position.parse().map_err(|_| "Expected a position")?,
+                }
+            }
+            "search" => {
+                let (query, provider) = target
+                    .rsplit_once(" --provider ")
+                    .unwrap_or((target, current.provider_name()));
+                ModelListAction::Search {
+                    query: query.into(),
+                    provider: Some(provider.into()),
+                }
+            }
+            "test" => ModelListAction::Test {
+                model: if target.is_empty() {
+                    format!("{}/{}", current.provider_name(), current.model_id())
+                } else {
+                    target.into()
+                },
+            },
+            _ => ModelListAction::Use { model: args.into() },
+        };
+        let response = ControlResponse::from_tool_result(self.execute_action(&action).await);
+        let text = render_response(&action, &response);
+        if response.ok { Ok(text) } else { Err(text) }
+    }
+
     pub(crate) async fn execute_cli_request(&self, request: &ControlRequest) -> anyhow::Result<()> {
         let action = serde_json::from_value::<ModelListAction>(request.action.clone())?;
         if matches!(action, ModelListAction::Use { .. }) {
@@ -454,10 +515,13 @@ impl ModelListCapability {
                     anyhow::ensure!(!query.is_empty(), "search query is required");
                     let catalog = tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        discover_provider_models(&choice, &snapshot),
+                        discover_provider_models(&choice, &snapshot, &self.settings),
                     )
                     .await
-                    .map_err(|_| anyhow::anyhow!("model catalog search timed out after 10s"))??
+                    .map_err(|_| anyhow::anyhow!("model catalog search timed out after 10s"))?
+                    .map_err(|err| {
+                        super::model_discovery::catalog_error(choice.provider_name(), &err)
+                    })?
                     .ok_or_else(|| {
                         anyhow::anyhow!(
                             "{} does not expose a model catalog; run `yolop config models list`",
@@ -488,9 +552,10 @@ impl ModelListCapability {
                 match result {
                     Ok(value) => ToolExecutionResult::Success(value),
                     Err(error) => ToolExecutionResult::tool_error(format!(
-                        "failed {} ({} ms): {error:#}",
+                        "failed {} ({} ms): {}",
                         terminal_text(model),
-                        start.elapsed().as_millis()
+                        start.elapsed().as_millis(),
+                        crate::runtime::session::turn_failure_message(&format!("{error:#}"))
                     )),
                 }
             }

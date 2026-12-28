@@ -1,5 +1,5 @@
 //! Hook adapters: turn an extension's manifest hook subscriptions into
-//! runtime `PreToolUseHook`/`PostToolExecHook`s that fire `hook/fire` on the
+//! runtime `BeforeToolHook`/`AfterToolHook`s that fire `hook/fire` on the
 //! extension's warm server. These run for *every* tool the agent calls, so
 //! each is gated by a tool-name glob and bounded by a per-hook timeout and an
 //! `on_error` policy. Precedent: `user_hooks` spawns a whole bash process per
@@ -10,8 +10,8 @@ use super::package::{HookEvent, HookOnError, HookSubscription};
 use async_trait::async_trait;
 use everruns_contracts::{ToolCall, ToolDefinition, ToolResult};
 use everruns_core::ToolContext;
-use everruns_core::tool_hooks::{PostToolExecHook, PostToolExecHookPriority};
-use everruns_core::tool_hooks::{PreToolUseDecision, PreToolUseHook};
+use everruns_core::tool_hooks::{AfterToolHook, AfterToolHookPriority};
+use everruns_core::tool_hooks::{BeforeToolDecision, BeforeToolHook};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,17 +53,17 @@ pub struct ExtensionPreHook {
 }
 
 #[async_trait]
-impl PreToolUseHook for ExtensionPreHook {
+impl BeforeToolHook for ExtensionPreHook {
     async fn before_exec(
         &self,
         tool_call: ToolCall,
         _tool_def: &ToolDefinition,
         _context: &ToolContext,
-    ) -> PreToolUseDecision {
+    ) -> BeforeToolDecision {
         if self.sub.event != HookEvent::PreToolUse
             || !glob_match(&self.sub.tool_name_glob, &tool_call.name)
         {
-            return PreToolUseDecision::Continue(tool_call);
+            return BeforeToolDecision::Continue(tool_call);
         }
         let fire = self
             .process
@@ -76,7 +76,7 @@ impl PreToolUseHook for ExtensionPreHook {
                 Err(_) => Err("timed out".to_string()),
             };
         match result {
-            Ok(decision) if decision.block => PreToolUseDecision::Block {
+            Ok(decision) if decision.block => BeforeToolDecision::Block {
                 reason: if decision.reason.is_empty() {
                     format!("blocked by extension `{}`", self.ext_name)
                 } else {
@@ -85,9 +85,9 @@ impl PreToolUseHook for ExtensionPreHook {
                 user_message: decision.user_message,
                 tool_call,
             },
-            Ok(_) => PreToolUseDecision::Continue(tool_call),
+            Ok(_) => BeforeToolDecision::Continue(tool_call),
             Err(detail) => match self.sub.on_error {
-                HookOnError::Block => PreToolUseDecision::Block {
+                HookOnError::Block => BeforeToolDecision::Block {
                     reason: format!(
                         "extension `{}` hook failed ({detail}); set to block on error",
                         self.ext_name
@@ -100,7 +100,7 @@ impl PreToolUseHook for ExtensionPreHook {
                         target: "yolop::ext", ext = %self.ext_name,
                         "pre_tool_use hook failed ({detail}); allowing (`on_error = warn`)"
                     );
-                    PreToolUseDecision::Continue(tool_call)
+                    BeforeToolDecision::Continue(tool_call)
                 }
             },
         }
@@ -114,9 +114,9 @@ pub struct ExtensionPostHook {
 }
 
 #[async_trait]
-impl PostToolExecHook for ExtensionPostHook {
-    fn priority(&self) -> PostToolExecHookPriority {
-        PostToolExecHookPriority::Normal
+impl AfterToolHook for ExtensionPostHook {
+    fn priority(&self) -> AfterToolHookPriority {
+        AfterToolHookPriority::Normal
     }
 
     async fn after_exec(

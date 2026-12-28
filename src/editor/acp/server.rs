@@ -24,13 +24,10 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, ConnectTo, Lines};
 use anyhow::Result;
 use async_trait::async_trait;
-use everruns_contracts::tool_types::{
-    ToolCall as RuntimeToolCall, ToolDefinition as RuntimeToolDefinition,
-};
 use everruns_contracts::typed_id::SessionId as RuntimeSessionId;
 use everruns_core::ContentPart;
 use everruns_core::builtins::ask_user::AskUser;
-use everruns_core::command::{CommandDescriptor, CommandSource};
+use everruns_core::command::{CommandArg, CommandDescriptor, CommandSource};
 use everruns_core::{InputMessage, ScopedMcpServers};
 use everruns_core::{McpServerTransportType, ScopedMcpServer};
 use futures::{AsyncBufReadExt, AsyncWriteExt};
@@ -40,7 +37,6 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::capabilities::{ApprovalDecision, ToolApprover};
 use crate::config::{ApprovalMode, SettingsStore};
 use crate::runtime::background_wake::{
     WakeHandoff, WakeMessage, WakeReceiver, coalesce_pending_wakes,
@@ -50,15 +46,14 @@ use crate::tui::input::image_input::{MAX_IMAGE_BYTES, image_part_from_base64};
 
 pub(super) mod v2;
 
-use super::bridge::{Translator, tool_kind};
+use super::bridge::Translator;
 use super::modes;
 use super::protocol::{
     self, AgentCapabilities, AuthMethod, AuthenticateParams, AuthenticateResult, AvailableCommand,
     AvailableCommandInput, ConfigOptionUpdate, CurrentModeUpdate, Implementation, InitializeParams,
     InitializeResult, LoadSessionParams, LoadSessionResult, McpCapabilities, McpServer, Meta,
-    NewSessionParams, NewSessionResult, PermissionOption, PermissionOptionKind, PromptCapabilities,
-    PromptParams, PromptResult, RequestPermissionOutcome, RequestPermissionParams, SessionConfigId,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    NewSessionParams, NewSessionResult, PromptCapabilities, PromptParams, PromptResult,
+    SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeParams, SetSessionModeResult, StopReason,
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
@@ -82,6 +77,9 @@ pub struct SessionExtras {
     pub additional_directories: Vec<PathBuf>,
 }
 
+/// Receives `(verification_uri, user_code)` once a device sign-in starts.
+pub type DeviceCodeSink = Box<dyn FnOnce(&str, &str) + Send>;
+
 /// Builds a runtime for a freshly opened ACP session. Abstracted so tests can
 /// substitute a scripted llmsim runtime for the real provider wiring.
 #[async_trait]
@@ -89,7 +87,7 @@ pub trait RuntimeFactory: Send + Sync + 'static {
     async fn session_exists(&self, session_id: RuntimeSessionId) -> bool;
 
     /// URL of a live loopback setup page, when this run serves one (the
-    /// `--acp-setup-page` flag or the `acp_setup_page` setting). `None`
+    /// default, unless `--no-acp-setup-page` or `acp_setup_page = false`). `None`
     /// disables the no-provider hint.
     async fn setup_page_url(&self) -> Option<String> {
         None
@@ -101,12 +99,25 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         false
     }
 
+    fn simulation_enabled(&self) -> bool {
+        false
+    }
+
     fn auth_methods(&self) -> Vec<AuthMethod> {
         Vec::new()
     }
 
     async fn authenticate(&self, method_id: &str) -> Result<()> {
         anyhow::bail!("unknown authentication method `{method_id}`")
+    }
+
+    /// Codex device-code sign-in (`/setup login codex --device`), the Codex
+    /// client route that a browser sign-in on the default open-source route
+    /// cannot reach. ACP `authenticate` has nowhere to show a code, so this is
+    /// not an advertised method: only the slash command runs it, and
+    /// `on_code` posts the verification URL and code into the chat.
+    async fn codex_device_login(&self, _on_code: DeviceCodeSink) -> Result<()> {
+        anyhow::bail!("Codex device sign-in is not available in this agent")
     }
 
     /// v2 `auth/logout`: forget the credentials the advertised methods store.
@@ -131,7 +142,6 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         cwd: PathBuf,
         resume_session_id: Option<RuntimeSessionId>,
         client_mcp_servers: ScopedMcpServers,
-        tool_approver: Option<Arc<dyn ToolApprover>>,
         ask_user: Arc<dyn AskUser>,
         extras: SessionExtras,
     ) -> Result<BuiltRuntime>;
@@ -306,105 +316,6 @@ impl Peer {
             link.background_changed(session_id).await;
         }
     }
-
-    /// Ask the client to pick one of the permission options. `Ok(None)` means
-    /// the client cancelled the request.
-    async fn request_permission(
-        &self,
-        request: RequestPermissionParams,
-    ) -> std::result::Result<Option<String>, agent_client_protocol::Error> {
-        match &self.link {
-            PeerLink::V1(cx) => match cx.send_request(request).block_task().await?.outcome {
-                RequestPermissionOutcome::Selected(selected) => {
-                    Ok(Some(selected.option_id.to_string()))
-                }
-                RequestPermissionOutcome::Cancelled => Ok(None),
-                // `RequestPermissionOutcome` is non-exhaustive: a future
-                // variant must never read as approval.
-                _ => Ok(Some(String::new())),
-            },
-            PeerLink::V2(link) => link.request_permission(request).await,
-        }
-    }
-}
-
-/// Backs the tool-approval gate with the ACP client: each gated tool becomes a
-/// `session/request_permission` the client renders, and the turn suspends on the
-/// answer. Safe because the whole turn runs in a spawned task (see
-/// `respond_prompt`), off the SDK event loop, so awaiting the client reply never
-/// deadlocks dispatch.
-struct AcpToolApprover {
-    peer: Arc<Peer>,
-}
-
-/// Option ids for the four ACP permission choices, mapped back to a decision.
-const PERMISSION_ALLOW_ONCE: &str = "allow_once";
-const PERMISSION_ALLOW_ALWAYS: &str = "allow_always";
-const PERMISSION_REJECT_ONCE: &str = "reject_once";
-const PERMISSION_REJECT_ALWAYS: &str = "reject_always";
-
-#[async_trait]
-impl ToolApprover for AcpToolApprover {
-    async fn approve(
-        &self,
-        session_id: RuntimeSessionId,
-        tool_call: &RuntimeToolCall,
-        tool_def: &RuntimeToolDefinition,
-    ) -> ApprovalDecision {
-        let fields = ToolCallUpdateFields::new()
-            .title(tool_def.name().to_string())
-            .kind(tool_kind(&tool_call.name))
-            .status(ToolCallStatus::Pending)
-            .raw_input(tool_call.arguments.clone());
-        let request = RequestPermissionParams::new(
-            session_id.to_string(),
-            ToolCallUpdate::new(tool_call.id.clone(), fields),
-            vec![
-                PermissionOption::new(
-                    PERMISSION_ALLOW_ONCE,
-                    "Allow",
-                    PermissionOptionKind::AllowOnce,
-                ),
-                PermissionOption::new(
-                    PERMISSION_ALLOW_ALWAYS,
-                    "Allow, don't ask again",
-                    PermissionOptionKind::AllowAlways,
-                ),
-                PermissionOption::new(
-                    PERMISSION_REJECT_ONCE,
-                    "Reject",
-                    PermissionOptionKind::RejectOnce,
-                ),
-                PermissionOption::new(
-                    PERMISSION_REJECT_ALWAYS,
-                    "Reject, don't ask again",
-                    PermissionOptionKind::RejectAlways,
-                ),
-            ],
-        );
-
-        match self.peer.request_permission(request).await {
-            Ok(None) => ApprovalDecision::Cancelled,
-            Ok(Some(option_id)) => match option_id.as_str() {
-                PERMISSION_ALLOW_ONCE => ApprovalDecision::Allow,
-                PERMISSION_ALLOW_ALWAYS => ApprovalDecision::AllowAlways,
-                PERMISSION_REJECT_ONCE => ApprovalDecision::Reject,
-                PERMISSION_REJECT_ALWAYS => ApprovalDecision::RejectAlways,
-                // Unknown options, including a future outcome variant, reject
-                // rather than silently allow.
-                other => {
-                    tracing::warn!(option = other, "acp: unknown permission option");
-                    ApprovalDecision::Reject
-                }
-            },
-            Err(err) => {
-                // The client could not answer or the connection is winding
-                // down. `Unavailable` makes the hard gate fail closed.
-                tracing::warn!(%err, "acp: request_permission failed; rejecting tool");
-                ApprovalDecision::Unavailable
-            }
-        }
-    }
 }
 
 /// State for one open ACP session: the runtime handles plus a one-shot cancel
@@ -429,6 +340,7 @@ struct Session {
     last_config_options: StdMutex<Option<Vec<SessionConfigOption>>>,
     /// Retained for the ACP session lifetime so due local schedules keep polling.
     task_registry: Arc<dyn everruns_core::session_task::SessionTaskRegistry>,
+    task_schedule_store: Arc<dyn everruns_core::session_services::SessionScheduleStore>,
     /// Serializes turns for this session. Both a client prompt and a background
     /// wake turn take it, so two `run_turn`s never overlap.
     turn_lock: tokio::sync::Mutex<()>,
@@ -468,7 +380,7 @@ struct Server<F: RuntimeFactory> {
     /// *before* `serve` returns. Without that join, a poller could outlive the
     /// connection and hold the session open while a later `serve` loads the same
     /// session id from disk — a data race on the session's on-disk state.
-    poller_handles: StdMutex<Vec<JoinHandle<()>>>,
+    poller_handles: StdMutex<HashMap<String, JoinHandle<()>>>,
     /// Whether a task is already awaiting the loopback setup page, so several
     /// sessions opened with nothing connected share one watcher.
     setup_page_watch: AtomicBool,
@@ -511,7 +423,7 @@ where
         factory,
         sessions: StdMutex::new(HashMap::new()),
         shutdown: shutdown_rx,
-        poller_handles: StdMutex::new(Vec::new()),
+        poller_handles: StdMutex::new(HashMap::new()),
         setup_page_watch: AtomicBool::new(false),
         settings_watch: AtomicBool::new(false),
         elicitation_forms: Arc::new(AtomicBool::new(false)),
@@ -704,7 +616,13 @@ where
     // then join them so each drops its `Arc<Session>` — and the runtime it holds
     // open — before `serve` returns.
     let _ = shutdown_tx.send(true);
-    let pollers: Vec<JoinHandle<()>> = server.poller_handles.lock().unwrap().drain(..).collect();
+    let pollers: Vec<JoinHandle<()>> = server
+        .poller_handles
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, handle)| handle)
+        .collect();
     for poller in pollers {
         let _ = poller.await;
     }
@@ -808,16 +726,12 @@ async fn open_session<F: RuntimeFactory>(
     client_mcp_servers: ScopedMcpServers,
     extras: SessionExtras,
 ) -> std::result::Result<Arc<Session>, agent_client_protocol::Error> {
-    let tool_approver: Option<Arc<dyn ToolApprover>> =
-        Some(Arc::new(AcpToolApprover { peer: peer.clone() }));
-
     let built = server
         .factory
         .build(
             cwd,
             None,
             client_mcp_servers,
-            tool_approver,
             server.questioner(peer),
             extras,
         )
@@ -877,15 +791,12 @@ async fn reopen_session<F: RuntimeFactory>(
             "unknown session id `{requested_id}`"
         )));
     }
-    let tool_approver: Option<Arc<dyn ToolApprover>> =
-        Some(Arc::new(AcpToolApprover { peer: peer.clone() }));
     let built = server
         .factory
         .build(
             cwd,
             Some(resume_session_id),
             client_mcp_servers,
-            tool_approver,
             server.questioner(peer),
             extras,
         )
@@ -905,6 +816,7 @@ fn register_session<F: RuntimeFactory>(
     let acp_id = built.handles.session_id.to_string();
     let mut commands = built.startup.capability_commands.clone();
     let skill_commands = built.startup.skill_commands;
+    add_setup_commands(&mut commands);
     commands.extend(skill_commands.clone());
     let task_registry = built.task_registry.clone();
     let session = Arc::new(Session {
@@ -918,6 +830,7 @@ fn register_session<F: RuntimeFactory>(
         last_config_options: StdMutex::new(None),
         settings: built.settings,
         task_registry,
+        task_schedule_store: built.task_schedule_store.clone(),
         turn_lock: tokio::sync::Mutex::new(()),
         reported_background_tasks: StdMutex::new(HashSet::new()),
         closed: AtomicBool::new(false),
@@ -941,7 +854,11 @@ fn register_session<F: RuntimeFactory>(
         built.background_wake,
         server.shutdown.clone(),
     );
-    server.poller_handles.lock().unwrap().push(wake_drain);
+    server
+        .poller_handles
+        .lock()
+        .unwrap()
+        .insert(acp_id.clone(), wake_drain);
 
     acp_id
 }
@@ -1277,13 +1194,23 @@ async fn run_client_turn<F: RuntimeFactory>(
     blocks: &[protocol::ContentBlock],
     input: InputMessage,
 ) -> StopReason {
-    let mut prompt = protocol::prompt_text(blocks);
-
     // Serialize with any proactive background wake turn (and any other in-flight
     // prompt) so two turns never run for one session at once. Held for the whole
     // dispatch; `run_prompt` does not take the lock itself, so the poller can
     // reuse it under its own guard.
     let _turn = session.turn_lock.lock().await;
+    run_client_turn_locked(server, peer, session.clone(), blocks, input).await
+}
+
+/// The v2 prompt queue holds this lock through admission and final state.
+async fn run_client_turn_locked<F: RuntimeFactory>(
+    server: &Arc<Server<F>>,
+    peer: Arc<Peer>,
+    session: Arc<Session>,
+    blocks: &[protocol::ContentBlock],
+    input: InputMessage,
+) -> StopReason {
+    let mut prompt = protocol::prompt_text(blocks);
     if session.closed.load(Ordering::Acquire) {
         return StopReason::Cancelled;
     }
@@ -1299,7 +1226,11 @@ async fn run_client_turn<F: RuntimeFactory>(
         );
     }
     let mode_peer = peer.clone();
-    let parsed_command = parse_command_prompt(&prompt);
+    let observed = input
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.contains_key("yolop.observe_admission"));
+    let parsed_command = (!observed).then(|| parse_command_prompt(&prompt)).flatten();
     // Slash commands refresh options themselves when they change the model.
     let model_before = parsed_command.is_none().then(|| {
         (
@@ -1392,6 +1323,32 @@ async fn respond_prompt<F: RuntimeFactory>(
         Err(err) => {
             let _ = responder.respond_with_error(err);
         }
+    }
+}
+
+fn add_setup_commands(commands: &mut Vec<CommandDescriptor>) {
+    if !commands.iter().any(|c| c.name == "setup") {
+        return;
+    }
+    if !commands.iter().any(|c| c.name == "login") {
+        commands.push(crate::capabilities::client_commands::login_command());
+    }
+    if !commands.iter().any(|c| c.name == "model") {
+        commands.push(CommandDescriptor {
+            name: "model".into(),
+            description:
+                "List or select models. Use add, remove, move, search or test (paid ping).".into(),
+            source: CommandSource::System,
+            args: vec![CommandArg {
+                name: "action".into(),
+                description: "Menu action or model reference".into(),
+                required: false,
+                suggestions: ["list", "search", "add", "move", "remove", "test"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            }],
+        });
     }
 }
 
@@ -1528,6 +1485,19 @@ fn parse_shell_shortcut(rest: &str) -> ParsedCommand {
     }
 }
 
+fn setup_token_guidance<F: RuntimeFactory>(server: &Server<F>) -> &'static str {
+    let setup_page_offered = server
+        .factory
+        .auth_methods()
+        .iter()
+        .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
+    if setup_page_offered {
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; open `/setup web` or use `/setup login`"
+    } else {
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
+    }
+}
+
 async fn run_slash_command<F: RuntimeFactory>(
     server: &Arc<Server<F>>,
     peer: Arc<Peer>,
@@ -1537,25 +1507,35 @@ async fn run_slash_command<F: RuntimeFactory>(
     let name = command.name;
     let args = command.args;
     let title = command.title;
-    if name == "setup"
-        && let Some(stop_reason) = run_setup_login(server, &peer, &session, &args).await
+    // Slash commands must honor the same isolation as ACP authentication.
+    if server.factory.simulation_enabled()
+        && matches!(
+            name.as_str(),
+            "setup" | "provider" | "login" | "logout" | "model"
+        )
+    {
+        peer.session_update(
+            &session.acp_id,
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(
+                "Provider setup is disabled in simulation.",
+            )),
+        );
+        return StopReason::EndTurn;
+    }
+    let login_args = if name == "login" {
+        format!("login {args}")
+    } else {
+        args.clone()
+    };
+    if matches!(name.as_str(), "setup" | "login")
+        && let Some(stop_reason) = run_setup_login(server, &peer, &session, &login_args).await
     {
         return stop_reason;
     }
     if name == "setup" && args.split_whitespace().next() == Some("token") {
-        let setup_page_offered = server
-            .factory
-            .auth_methods()
-            .iter()
-            .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
-        let guidance = if setup_page_offered {
-            "API keys cannot be entered over ACP because the protocol does not provide secure secret input; run `/setup login` to open the local setup page instead"
-        } else {
-            "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
-        };
         peer.session_update(
             &session.acp_id,
-            SessionUpdate::AgentMessageChunk(protocol::text_chunk(guidance)),
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(setup_token_guidance(server))),
         );
         return StopReason::EndTurn;
     }
@@ -1608,12 +1588,21 @@ async fn run_slash_command<F: RuntimeFactory>(
                 ),
             );
 
+            let menu_args = (name == "model").then(|| format!("menu {args}"));
             let (success, message, raw_output) = match session
                 .handles
                 .session
                 .run_command(
-                    &descriptor.name,
-                    (!args.is_empty()).then_some(args.as_str()),
+                    if name == "model" {
+                        "setup"
+                    } else {
+                        &descriptor.name
+                    },
+                    if name == "model" {
+                        menu_args.as_deref()
+                    } else {
+                        (!args.is_empty()).then_some(args.as_str())
+                    },
                 )
                 .await
             {
@@ -1646,7 +1635,13 @@ async fn run_slash_command<F: RuntimeFactory>(
                 )),
             );
             refresh_available_commands(&peer, &session).await;
-            emit_config_options(&peer, &session).await;
+            if matches!(name.as_str(), "model" | "logout" | "provider" | "setup") {
+                for open in server.sessions() {
+                    emit_config_options(&peer, &open).await;
+                }
+            } else {
+                emit_config_options(&peer, &session).await;
+            }
             StopReason::EndTurn
         }
         CommandSource::Skill => {
@@ -1675,6 +1670,17 @@ fn select_setup_auth_method(
         .map(|method| method.id().to_string())
         .collect::<Vec<_>>();
     if let Some(id) = requested {
+        // `/setup login codex` names the provider, as the CLI does; its
+        // browser sign-in is the method that serves it.
+        let browser = format!("{id}_browser");
+        if !available.iter().any(|method| method == id) && available.contains(&browser) {
+            return Ok(Some(browser));
+        }
+        if crate::runtime::SUPPORTED_PROVIDERS.contains(&id)
+            && available.iter().any(|m| m == super::SETUP_PAGE_AUTH_METHOD)
+        {
+            return Ok(Some(super::SETUP_PAGE_AUTH_METHOD.into()));
+        }
         return available
             .contains(&id.to_string())
             .then(|| Some(id.to_string()))
@@ -1711,12 +1717,47 @@ async fn run_setup_login<F: RuntimeFactory>(
     args: &str,
 ) -> Option<StopReason> {
     let mut parts = args.split_whitespace();
-    let requested = match parts.next() {
-        None => None,
-        Some("login" | "reauthenticate") => parts.next(),
+    let (requested, device) = match parts.next() {
+        None => (None, false),
+        Some("web") => (Some(super::SETUP_PAGE_AUTH_METHOD), false),
+        Some("login" | "reauthenticate") => {
+            let rest = parts.collect::<Vec<_>>();
+            let device = rest.contains(&"--device");
+            (
+                rest.into_iter().find(|part| !part.starts_with("--")),
+                device,
+            )
+        }
         Some(_) => return None,
     };
+    if device {
+        // Same spelling as `yolop setup login codex --device`, so the hint a
+        // rejected Codex login prints works in the editor too.
+        if requested.is_some_and(|provider| provider != "codex") {
+            peer.session_update(
+                &session.acp_id,
+                SessionUpdate::AgentMessageChunk(protocol::text_chunk(
+                    "`--device` sign-in is only available for codex: `/setup login codex --device`",
+                )),
+            );
+            return Some(StopReason::EndTurn);
+        }
+        return Some(run_codex_device_login(server, peer, session).await);
+    }
     let methods = server.factory.auth_methods();
+    if requested == Some(super::SETUP_PAGE_AUTH_METHOD)
+        && !methods
+            .iter()
+            .any(|m| m.id().to_string() == super::SETUP_PAGE_AUTH_METHOD)
+    {
+        peer.session_update(
+            &session.acp_id,
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(
+                "Web setup is disabled for this editor. Run `yolop setup web` in a terminal.",
+            )),
+        );
+        return Some(StopReason::EndTurn);
+    }
     if methods.is_empty() {
         return None;
     }
@@ -1746,11 +1787,64 @@ async fn run_setup_login<F: RuntimeFactory>(
             }
         };
 
+    if method_id == super::SETUP_PAGE_AUTH_METHOD
+        && let Some(url) = server.factory.setup_page_url().await
+    {
+        peer.session_update(
+            &session.acp_id,
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
+                "Open local setup: {url}"
+            ))),
+        );
+    }
+    let tool_call_id = start_setup_login_call(peer, session, json!(method_id), "/setup login");
+    let result = server.factory.authenticate(&method_id).await;
+    finish_setup_login_call(server, peer, session, tool_call_id, result).await;
+    Some(StopReason::EndTurn)
+}
+
+/// `/setup login codex --device`: post the verification URL and code as soon
+/// as the device flow issues them, then wait for the person to approve it.
+async fn run_codex_device_login<F: RuntimeFactory>(
+    server: &Arc<Server<F>>,
+    peer: &Arc<Peer>,
+    session: &Arc<Session>,
+) -> StopReason {
+    let tool_call_id = start_setup_login_call(
+        peer,
+        session,
+        json!("codex_device"),
+        "/setup login codex --device",
+    );
+    let on_code: DeviceCodeSink = Box::new({
+        let peer = peer.clone();
+        let acp_id = session.acp_id.clone();
+        move |verification_uri, user_code| {
+            peer.session_update(
+                &acp_id,
+                SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
+                    "To sign in to Codex, open {verification_uri} and enter code {user_code}. \
+                     Waiting for you to approve it..."
+                ))),
+            );
+        }
+    });
+    let result = server.factory.codex_device_login(on_code).await;
+    finish_setup_login_call(server, peer, session, tool_call_id, result).await;
+    StopReason::EndTurn
+}
+
+fn start_setup_login_call(
+    peer: &Arc<Peer>,
+    session: &Arc<Session>,
+    method_id: Value,
+    title: &str,
+) -> String {
     let tool_call_id = format!("command_{}", peer.next_id.fetch_add(1, Ordering::Relaxed));
     peer.session_update(
         &session.acp_id,
         SessionUpdate::ToolCall(
-            ToolCall::new(tool_call_id.clone(), "/setup login")
+            ToolCall::new(tool_call_id.clone(), title)
                 .kind(ToolKind::Execute)
                 .status(ToolCallStatus::InProgress)
                 .raw_input(json!({
@@ -1761,8 +1855,16 @@ async fn run_setup_login<F: RuntimeFactory>(
                 })),
         ),
     );
+    tool_call_id
+}
 
-    let result = server.factory.authenticate(&method_id).await;
+async fn finish_setup_login_call<F: RuntimeFactory>(
+    server: &Arc<Server<F>>,
+    peer: &Arc<Peer>,
+    session: &Arc<Session>,
+    tool_call_id: String,
+    result: Result<()>,
+) {
     let (success, message) = match &result {
         Ok(()) => (
             true,
@@ -1789,7 +1891,6 @@ async fn run_setup_login<F: RuntimeFactory>(
             emit_config_options(peer, &open_session).await;
         }
     }
-    Some(StopReason::EndTurn)
 }
 
 /// With nothing connected, an ACP session can only run the offline `llmsim`
@@ -1901,6 +2002,7 @@ async fn refresh_available_commands(peer: &Arc<Peer>, session: &Arc<Session>) {
     match session.handles.session.commands().await {
         Ok(commands) => {
             let mut commands = crate::runtime::session::command_descriptors(commands);
+            add_setup_commands(&mut commands);
             commands.extend(session.skill_commands.clone());
             *session.commands.lock().unwrap() = commands.clone();
             notify_available_commands(peer, &session.acp_id, &commands);
@@ -1967,6 +2069,18 @@ async fn run_prompt(peer: Arc<Peer>, session: Arc<Session>, mut input: InputMess
             // The engine already reviewed the turn and continued it in place;
             // its notices streamed with the turn's events.
             report_completion_check(&session, &result).await;
+            if !result.success
+                && let PeerLink::V2(link) = &peer.link
+            {
+                link.failed(
+                    &session.acp_id,
+                    result
+                        .error
+                        .as_deref()
+                        .map(crate::runtime::session::turn_failure_message)
+                        .unwrap_or_else(|| "Agent work failed".to_string()),
+                );
+            }
             return stop;
         };
         input = crate::session_state::task_completion::tag_continuation(
@@ -2112,7 +2226,7 @@ async fn run_prompt_once(
                     peer.session_update(
                         &acp_id,
                         SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
-                            "turn error: {}",
+                            "\n\nturn error: {}\n\n",
                             crate::runtime::session::turn_failure_message(error)
                         ))),
                     );
@@ -2130,6 +2244,9 @@ async fn run_prompt_once(
             (StopReason::EndTurn, Some(result))
         }
         Ok(Err(err)) => {
+            if let PeerLink::V2(link) = &peer.link {
+                link.failed(&acp_id, format!("Agent work failed: {err}"));
+            }
             peer.session_update(
                 &acp_id,
                 SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
@@ -2341,11 +2458,29 @@ mod tests {
             Some("codex_browser".to_string())
         );
 
+        assert_eq!(
+            select_setup_auth_method(&with_page, Some("anthropic"), "codex").unwrap(),
+            Some(super::super::SETUP_PAGE_AUTH_METHOD.into())
+        );
         let without_page = super::super::advertised_auth_methods(false);
         assert_eq!(
             select_setup_auth_method(&without_page, None, "openai").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn setup_login_accepts_a_provider_name_for_its_browser_sign_in() {
+        let methods = super::super::advertised_auth_methods(false);
+        assert_eq!(
+            select_setup_auth_method(&methods, Some("codex"), "openai").unwrap(),
+            Some("codex_browser".to_string())
+        );
+        assert_eq!(
+            select_setup_auth_method(&methods, Some("codex_browser"), "openai").unwrap(),
+            Some("codex_browser".to_string())
+        );
+        assert!(select_setup_auth_method(&methods, Some("openai"), "openai").is_err());
     }
 
     #[test]

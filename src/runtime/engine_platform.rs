@@ -117,7 +117,10 @@ impl PlatformStore for PlatformAdapter {
                     .resume(child.id)
                     .await
                     .map_err(host_error)?
-                    .set_model(everruns::Model::on(model.provider.as_str(), model.model))
+                    .set_model(everruns::Model::on(
+                        model.spec.provider.as_str(),
+                        model.spec.model,
+                    ))
                     .await
                     .map_err(host_error)?;
             }

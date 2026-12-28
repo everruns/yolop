@@ -9,8 +9,8 @@
 //! [`tuika::paint`]:
 //!
 //! - **separators** are [`tuika::components::Rule`]s (blue message rule, gold status rule);
-//! - **the composer** is a [`tuika::components::TextInput`] over full-screen's own model of
-//!   record ([`App::composer`], a tuika `TextInputState` that handles its own
+//! - **the composer** is a [`tuika::components::TextArea`] over full-screen's own model of
+//!   record ([`App::composer`], a tuika `TextAreaState` that handles its own
 //!   key events) — no ratatui-textarea widget;
 //! - **the preview row** (reverse-search / suggestions / streaming preview) and
 //!   **the status** are [`tuika::components::Text`] views built from the same pure line
@@ -25,13 +25,11 @@
 use tuika::term::terminal::Frame;
 use tuika::ui::{Color, Line, Modifier, Position, Rect, Span, Style};
 
-use tuika::components::{
-    Boxed, Rule, Scroll, SelectList, SelectState, Spacer, Text, TextInput, TextInputState,
-};
+use tuika::components::{Rule, Scroll, Text, TextArea, TextAreaState};
 use tuika::probe::RectProbe;
 use tuika::term::clipboard;
 use tuika::term::hyperlink::{self, BufferLink};
-use tuika::{Element, Overlay, Padding, element, view};
+use tuika::{Element, Padding, element, view};
 
 use super::render;
 use super::{
@@ -117,7 +115,6 @@ pub(crate) fn native_theme() -> tuika::Theme {
 
 pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-
     // Overlays own the whole viewport, composited as tuika overlays over a blank
     // base (same "sheet" behavior as inline, but tuika-native).
     if app.pending_ask.is_some() {
@@ -128,12 +125,16 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
         draw_setup_overlay(f, area, app);
         return;
     }
+    if app.workflow.panel.is_some() && app.workflow.focused && !app.workflow.docked(area.width) {
+        super::workflow_render::draw(f, area, app);
+        return;
+    }
     if area.width < 4 || area.height == 0 {
         return;
     }
 
     let rail_layout = render::activity_rail_layout(
-        area,
+        super::workflow_render::main_area(app, area),
         app.background_panel.is_some(),
         app.background_panel_focused,
     );
@@ -207,7 +208,7 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     let transcript_probe = RectProbe::new();
     let input_probe = RectProbe::new();
 
-    // The composer is a real tuika TextInput reading full-screen's own composer
+    // The composer is a real tuika TextArea reading full-screen's own composer
     // model of record (`app.composer`) — no per-frame mirror from a
     // ratatui-textarea. `App` routes editing keys straight into it.
     let main = view! {
@@ -225,6 +226,8 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
     // styled lines' own colors show through.
     let theme = yolop_theme();
     tuika::paint(f.buffer_mut(), main_area, &theme, main.as_ref(), &[]);
+    // The tree borrows the composer; release it before the app is updated.
+    drop(main);
     app.set_status_hit_regions(
         Rect {
             y: main_area.bottom().saturating_sub(status_rows),
@@ -326,10 +329,13 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
 
     // The composer remains editable while a turn runs so Enter can queue a
     // steering message for the next safe turn boundary.
-    if app.setup.is_none() && !app.background_panel_focused {
+    super::workflow_render::draw(f, area, app);
+    if app.setup.is_none() && !app.background_panel_focused && !app.workflow.focused {
         let input_rect = input_probe.rect();
-        if input_rect.width > 0 && input_rect.height > 0 {
-            let (x, y) = app.composer.cursor_screen(input_rect);
+        if input_rect.width > 0
+            && input_rect.height > 0
+            && let Some((x, y)) = app.composer.cursor_screen()
+        {
             f.set_cursor_position((x, y));
         }
     }
@@ -380,9 +386,9 @@ fn status_rule() -> Element {
     element(Rule::new().style(Style::default().fg(ACCENT_GOLD)))
 }
 
-/// The composer row: the blue `> ` prompt then the [`TextInput`], the latter
+/// The composer row: the blue `> ` prompt then the [`TextArea`], the latter
 /// probed so the host can place the terminal cursor in it.
-fn composer_row(composer: &TextInputState, probe: &RectProbe) -> Element {
+fn composer_row<'a>(composer: &'a TextAreaState, probe: &RectProbe) -> tuika::ScopedElement<'a> {
     let prompt = Line::from(Span::styled(
         "> ",
         Style::default()
@@ -392,117 +398,20 @@ fn composer_row(composer: &TextInputState, probe: &RectProbe) -> Element {
     view! {
         row {
             fixed(2) { node(Text::new(vec![prompt])) }
-            grow(1) { node(probe.wrap(element(TextInput::new(composer)))) }
+            grow(1) { node(probe.wrap(element(TextArea::new(composer)))) }
         }
     }
 }
 
 // ---- overlays (setup / ask / background) as tuika overlays ----------------
 
-/// Paint `lines` inside a centered bordered panel, composited as a tuika
-/// [`Overlay`] over a blank base — the "sheet" that owns the viewport. Places
-/// the terminal cursor at `cursor` (a `(row, col)` inside the panel interior)
-/// when given.
-///
-/// The panel uses the shared [`render::setup_panel_rect`] geometry, and
-/// [`Boxed`]'s default border + `symmetric(1, 0)` padding reproduces the inline
-/// overlay's interior rect exactly, so the two modes place content identically.
-fn draw_panel_overlay(
-    f: &mut Frame,
-    area: Rect,
-    lines: Vec<Line<'static>>,
-    cursor: Option<(usize, usize)>,
-) {
-    panel_overlay(f, area, element(Text::new(lines)), cursor);
+/// Both screen modes share dialog composition and measured click bounds.
+fn draw_setup_overlay(f: &mut Frame, area: Rect, app: &mut App) {
+    render::draw_setup_overlay(f, area, app);
 }
 
-/// Composite `content` inside the centered bordered panel as a tuika [`Overlay`]
-/// over a blank base, placing the terminal cursor at `cursor` when given.
-///
-/// The panel uses the shared [`render::setup_panel_rect`] geometry, and
-/// [`Boxed`]'s default border + `symmetric(1, 0)` padding reproduces the inline
-/// overlay's interior rect exactly, so the two modes place content identically.
-fn panel_overlay(f: &mut Frame, area: Rect, content: Element, cursor: Option<(usize, usize)>) {
-    let panel = render::setup_panel_rect(area);
-    if panel.width == 0 || panel.height == 0 {
-        return;
-    }
-    let theme = yolop_theme();
-    let boxed = Boxed::new(content).background(Style::default().bg(theme.surface).fg(theme.text));
-    let overlay = Overlay {
-        area: panel,
-        view: &boxed,
-        clear: true,
-    };
-    tuika::paint(f.buffer_mut(), area, &theme, &Spacer, &[overlay]);
-
-    if let Some((row, col)) = cursor {
-        let inner_x = panel.x.saturating_add(2);
-        let inner_y = panel.y.saturating_add(1);
-        let inner_w = panel.width.saturating_sub(4);
-        let inner_h = panel.height.saturating_sub(2);
-        if inner_w > 0 && inner_h > row as u16 {
-            f.set_cursor_position((
-                inner_x.saturating_add((col as u16).min(inner_w.saturating_sub(1))),
-                inner_y.saturating_add(row as u16),
-            ));
-        }
-    }
-}
-
-fn draw_setup_overlay(f: &mut Frame, area: Rect, app: &App) {
-    if app.setup.is_none() || area.width == 0 || area.height == 0 {
-        return;
-    }
-    // Bounded list steps (provider / credential / effort) render through a real
-    // tuika SelectList (item 4); other steps (input fields, Codex login, the
-    // windowed model picker) fall back to the styled-Line Text path.
-    if let Some(picker) = render::setup_picker(app) {
-        draw_setup_picker(f, area, picker);
-    } else {
-        let (lines, cursor) = render::setup_overlay_content(app, None);
-        draw_panel_overlay(f, area, lines, cursor);
-    }
-}
-
-/// Render a bounded setup step as `header · SelectList · footer` inside the
-/// panel. The `SelectState`'s index is driven from the step's own `selected`
-/// field for rendering; the arrow-key transitions in `App::handle_setup_key`
-/// step that field through `SelectState`'s (clamping) `move_up`/`move_down`, so
-/// the pickers share one tested navigation source.
-fn draw_setup_picker(f: &mut Frame, area: Rect, picker: render::SetupPicker) {
-    let render::SetupPicker {
-        header,
-        options,
-        selected,
-        footer,
-        viewport,
-    } = picker;
-    let mut state = SelectState::new();
-    state.select(Some(selected));
-    let mut list = SelectList::new(options, &state);
-    if let Some(rows) = viewport {
-        list = list.viewport(rows);
-    }
-    let content = view! {
-        col {
-            node(Text::new(header))
-            node(list)
-            node(Text::new(footer))
-        }
-    };
-    panel_overlay(f, area, content, None);
-}
-
-fn draw_ask_overlay(f: &mut Frame, area: Rect, app: &App) {
-    let Some(ask) = app.pending_ask.as_ref() else {
-        return;
-    };
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let (lines, cursor) = render::ask_overlay_content(ask);
-    draw_panel_overlay(f, area, lines, Some(cursor));
+fn draw_ask_overlay(f: &mut Frame, area: Rect, app: &mut App) {
+    render::draw_ask_overlay(f, area, app);
 }
 
 #[cfg(test)]
@@ -552,5 +461,65 @@ mod theme_tests {
         for p in tuika::themes::PRESETS {
             assert!(names.contains(&p.name), "missing {}", p.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+    use crate::tui::draft::restore_composer;
+    use tuika::testing::TestSession;
+    use tuika::{Application, ScopedElement, Signal, UpdateResult};
+
+    // Drive the same editor and layout as the async host without a PTY.
+    struct Composer {
+        editor: TextAreaState,
+        input: RectProbe,
+    }
+
+    impl Application for Composer {
+        fn update(&mut self, signal: Signal) -> UpdateResult {
+            if let Signal::Event(event) = signal {
+                let _ = self.editor.handle(&event);
+            }
+            UpdateResult::Dirty
+        }
+
+        fn view(&self, _: u64) -> ScopedElement<'_> {
+            composer_row(&self.editor, &self.input)
+        }
+    }
+
+    #[test]
+    fn restored_paste_stays_collapsed_across_resize_and_edit() {
+        let start = || {
+            let mut editor = TextAreaState::new();
+            restore_composer(
+                &mut editor,
+                "see [paste]",
+                &[("[paste]".into(), "payload".into())],
+            );
+            TestSession::from_app(
+                Composer {
+                    editor,
+                    input: RectProbe::new(),
+                },
+                40,
+                2,
+            )
+        };
+        let mut session = start();
+        session.assert_visible("> see [paste]");
+        session.resize(10, 3);
+        session.assert_in_bounds(session.state().input.rect());
+        session.type_text(" ok");
+        session.resize(40, 2);
+        session.assert_visible("> see [paste] ok");
+        assert_eq!(session.state().editor.text(), "see payload ok");
+
+        let mut replay = start();
+        replay.replay(session.recording());
+        assert_eq!(replay.snapshot(), session.snapshot());
+        assert_eq!(replay.state().editor.text(), "see payload ok");
     }
 }

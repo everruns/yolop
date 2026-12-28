@@ -6,7 +6,7 @@
 //! dependency so transcript wording and status values can be tested without a
 //! terminal buffer.
 
-use crate::config::{ApprovalMode, ApprovalPolicy, SandboxMode};
+use crate::config::ApprovalMode;
 use crate::tui::session_tasks_view::BackgroundCounts;
 use crate::tui::transcript::{Author, ChatLine, StreamKind, StreamPreview};
 use crate::version::VERSION_DETAILS;
@@ -74,6 +74,11 @@ fn compact_elapsed(secs: u64) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PresentationState {
+    pub command_prefix: bool,
+    pub draft_attachments: usize,
+    pub attention_unread: usize,
+    pub changes_open: bool,
+    pub failure_available: bool,
     pub startup: StartupPresentation,
     pub stream_preview: Option<StreamPreview>,
     pub busy: bool,
@@ -116,7 +121,6 @@ pub(crate) struct PresentationState {
 pub(crate) struct StartupPresentation {
     pub workspace: String,
     pub repository: Option<RepositoryPulse>,
-    pub safety_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +175,7 @@ pub(crate) struct StatusField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatusAction {
     ToggleLayout,
+    OpenProvider,
     OpenModel,
     OpenEffort,
     OpenBackground,
@@ -192,7 +197,6 @@ impl Author {
             Author::Tool => "tool",
             Author::ToolDetail => "",
             Author::Stderr => "",
-            Author::Sandbox => "sandbox",
             Author::Diff => "diff",
             Author::Help => "system",
             Author::System => "system",
@@ -210,6 +214,34 @@ impl StreamKind {
 }
 
 impl PresentationState {
+    pub(crate) fn composer_hint(&self) -> String {
+        if self.command_prefix {
+            return "Ctrl+X: d changes · f find · p panel/composer · Esc cancel".into();
+        }
+        let mut hint = if self.busy {
+            format!("Enter to steer · {} pending", self.queued_messages)
+        } else {
+            "Enter to send".into()
+        };
+        if self.draft_attachments > 0 {
+            hint.push_str(&format!(
+                " · {} attachments (/attachments)",
+                self.draft_attachments
+            ));
+        }
+        if self.attention_unread > 0 {
+            hint.push_str(&format!(" · /attention {} new", self.attention_unread));
+        }
+        if self.failure_available && !self.busy {
+            hint.push_str(" · /recover");
+        }
+        if self.changes_open {
+            hint.push_str(" · Ctrl+X P changes");
+        } else {
+            hint.push_str(" · Ctrl+P actions");
+        }
+        hint
+    }
     pub(crate) fn startup_lines(&self) -> Vec<PresentedStartupLine> {
         let mut lines = Vec::new();
         if let Some(repository) = &self.startup.repository {
@@ -252,12 +284,6 @@ impl PresentationState {
             text: format!("Ready in {}", self.startup.workspace),
             tone: StartupLineTone::Muted,
         });
-        if let Some(warning) = &self.startup.safety_warning {
-            lines.push(PresentedStartupLine {
-                text: warning.clone(),
-                tone: StartupLineTone::Warning,
-            });
-        }
         lines.push(PresentedStartupLine {
             text: "type /help for commands · Ctrl+V to paste an image · Ctrl-C twice (or Ctrl-D) to exit"
                 .to_string(),
@@ -320,7 +346,11 @@ impl PresentationState {
                 title: "Runtime",
                 fields: vec![
                     status_value_action("[collapse ↑]", StatusAction::ToggleLayout),
-                    status_field("provider", self.provider_name.clone()),
+                    status_field_action(
+                        "provider",
+                        self.provider_name.clone(),
+                        StatusAction::OpenProvider,
+                    ),
                     status_field_action("model", self.model_id.clone(), StatusAction::OpenModel),
                     status_field_action("effort", effort_label(self), StatusAction::OpenEffort),
                     status_field("approval", self.approval_mode.clone()),
@@ -343,26 +373,8 @@ impl PresentationState {
     }
 }
 
-pub(crate) fn safety_status_label(
-    profile: Option<&str>,
-    approval_mode: ApprovalMode,
-    sandbox: SandboxMode,
-    approval_policy: ApprovalPolicy,
-) -> String {
-    let safety = if sandbox == SandboxMode::DangerFullAccess {
-        format!(
-            "{} · {} · UNSAFE HOST",
-            approval_mode.as_str(),
-            approval_policy.as_str()
-        )
-    } else {
-        format!(
-            "{} · {} · {}",
-            approval_mode.as_str(),
-            sandbox.as_str(),
-            approval_policy.as_str()
-        )
-    };
+pub(crate) fn safety_status_label(profile: Option<&str>, approval_mode: ApprovalMode) -> String {
+    let safety = approval_mode.as_str().to_string();
     match profile {
         Some(profile) => format!("profile {profile} · {safety}"),
         None => safety,
@@ -422,7 +434,11 @@ fn expanded_status_lines(state: &PresentationState) -> Vec<StatusLine> {
         StatusLine {
             fields: vec![
                 status_value_action("[collapse ↑]", StatusAction::ToggleLayout),
-                status_field("provider", state.provider_name.clone()),
+                status_field_action(
+                    "provider",
+                    state.provider_name.clone(),
+                    StatusAction::OpenProvider,
+                ),
                 status_field_action("model", state.model_id.clone(), StatusAction::OpenModel),
             ],
         },
@@ -474,7 +490,7 @@ fn status_contributions(state: &PresentationState) -> Vec<Vec<StatusField>> {
     let mut groups = vec![
         vec![
             status_value_action(toggle_label, StatusAction::ToggleLayout),
-            status_value(state.provider_name.clone()),
+            status_value_action(state.provider_name.clone(), StatusAction::OpenProvider),
             status_value_action(state.model_id.clone(), StatusAction::OpenModel),
         ],
         vec![
@@ -648,10 +664,14 @@ mod tests {
 
     fn state() -> PresentationState {
         PresentationState {
+            command_prefix: false,
+            draft_attachments: 0,
+            attention_unread: 0,
+            changes_open: false,
+            failure_available: false,
             startup: StartupPresentation {
                 workspace: "/work/yolop".to_string(),
                 repository: None,
-                safety_warning: None,
             },
             stream_preview: None,
             busy: false,
@@ -795,13 +815,8 @@ mod tests {
     #[test]
     fn safety_status_identifies_the_active_profile() {
         assert_eq!(
-            safety_status_label(
-                Some("deep-review"),
-                ApprovalMode::Protective,
-                SandboxMode::WorkspaceWrite,
-                ApprovalPolicy::OnRequest,
-            ),
-            "profile deep-review · protective · workspace-write · on-request"
+            safety_status_label(Some("deep-review"), ApprovalMode::Protective,),
+            "profile deep-review · protective"
         );
     }
 
@@ -822,6 +837,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Runtime", "Session", "Workspace"]
         );
+        assert!(sections[0].fields.iter().any(|field| {
+            field.label == Some("provider") && field.action == Some(StatusAction::OpenProvider)
+        }));
         assert!(sections[0].fields.iter().any(|field| {
             field.label == Some("model") && field.action == Some(StatusAction::OpenModel)
         }));
@@ -847,22 +865,6 @@ mod tests {
             plain_transcript_line(&line),
             "tool › ✓ Bash `git status --short` exit=0"
         );
-    }
-
-    #[test]
-    fn presentation_distinguishes_stderr_detail_from_sandbox_notice() {
-        let stderr = present_transcript_line(&ChatLine {
-            author: Author::Stderr,
-            text: "stderr:\nOperation not permitted".to_string(),
-        });
-        let sandbox = present_transcript_line(&ChatLine {
-            author: Author::Sandbox,
-            text: "native sandbox likely blocked this operation".to_string(),
-        });
-
-        assert_eq!(stderr.label, None);
-        assert_eq!(sandbox.label, Some("sandbox"));
-        assert_eq!(sandbox.text, "native sandbox likely blocked this operation");
     }
 
     #[test]
@@ -931,7 +933,7 @@ mod tests {
 
     #[test]
     fn session_task_narration_is_visible_in_live_activity_and_transcript() {
-        use crate::capabilities::narration::{narrate_spawn_background, narrate_wait_task};
+        use crate::capabilities::narration::narrate_spawn_background;
         use crate::tui::transcript::status_for_event;
         use everruns_contracts::ToolCall;
         use everruns_core::ToolStartedData;
@@ -942,7 +944,7 @@ mod tests {
             name: "wait_task".to_string(),
             arguments: json!({ "task_id": "task_ci_watch" }),
         };
-        let wait_narration = narrate_wait_task(&wait_call, ToolNarrationPhase::Started);
+        let wait_narration = "Wait for task: task_ci_watch".to_string();
         let started = RuntimeEvent::new(
             SessionId::new(),
             EventContext::empty(),

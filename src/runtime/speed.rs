@@ -5,8 +5,8 @@
 //! (OpenAI's newer name for priority) or `ultrafast`. Yolop exposes it as one
 //! setting rather than as model-list variants, because the tier a model offers
 //! comes from its upstream profile, not from yolop. GPT-6.2 Astra and Sol
-//! support Ultrafast; models without a speed config list none. The engine drops a tier the selected model's
-//! profile does not list, with a warning, so a global `ultrafast` stays safe
+//! support Ultrafast; models without a speed config list none. The engine drops a tier the
+//! selected model's profile does not list, with a warning, so a global `ultrafast` stays safe
 //! when the user switches to a model that cannot serve it.
 //!
 //! Precedence: `YOLOP_SPEED`, then the `speed` setting. `default` (or unset)

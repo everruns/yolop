@@ -57,8 +57,8 @@ no way to clear a transcript or open an overlay. Rather than add a second,
 non-capability command path in the host, yolop injects a host UI port
 (`HostUi`) into the capability at construction, the same dependency-injection
 pattern `ModelsCapability` already uses for its settings/provider stores. The
-capability requests an effect (`UiCommand`); the host, the only thing that can
-, performs it. This keeps all commands in one registry, keeps them pluggable
+capability requests an effect (`UiCommand`); the host, the only thing that
+can, performs it. This keeps all commands in one registry, keeps them pluggable
 (remove the capability and its commands disappear from the UI; swap it and they
 reroute), and requires **no `everruns-core` change**.
 

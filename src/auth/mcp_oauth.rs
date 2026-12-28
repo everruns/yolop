@@ -304,11 +304,11 @@ mod tests {
             let provider = CoordinatedOAuthProvider::new(store.clone(), egress.clone());
             provider
                 .authorization(&McpAuthRequest {
-                    session_id: None,
                     server_url: None,
                     server_name: "server",
                     auth_mode: everruns_core::McpServerAuthMode::OAuth,
                     oauth_provider_id: None,
+                    session_id: None,
                 })
                 .await
                 .unwrap()
@@ -346,11 +346,11 @@ mod tests {
             CoordinatedOAuthProvider::new(Arc::new(ConnectionStore::open(path)), egress.clone());
         let error = provider
             .authorization(&McpAuthRequest {
-                session_id: None,
                 server_url: None,
                 server_name: "server",
                 auth_mode: everruns_core::McpServerAuthMode::OAuth,
                 oauth_provider_id: None,
+                session_id: None,
             })
             .await
             .unwrap_err();
@@ -409,11 +409,11 @@ mod tests {
                 tokio::time::timeout(
                     std::time::Duration::from_millis(50),
                     provider.authorization(&McpAuthRequest {
-                        session_id: None,
                         server_url: None,
                         server_name: &provider_name,
                         auth_mode: everruns_core::McpServerAuthMode::OAuth,
                         oauth_provider_id: None,
+                        session_id: None,
                     })
                 )
                 .await
@@ -423,11 +423,11 @@ mod tests {
         }
         let result = provider
             .authorization(&everruns_core::mcp::McpAuthRequest {
-                session_id: None,
                 server_url: None,
                 server_name: &provider_name,
                 auth_mode: everruns_core::McpServerAuthMode::OAuth,
                 oauth_provider_id: None,
+                session_id: None,
             })
             .await;
         if std::env::var_os("YOLOP_TEST_REFRESH_ERROR").is_some() {
@@ -683,11 +683,11 @@ mod tests {
             let credential = tokio::time::timeout(
                 std::time::Duration::from_millis(100),
                 provider.authorization(&McpAuthRequest {
-                    session_id: None,
                     server_url: None,
                     server_name: provider_name,
                     auth_mode: everruns_core::McpServerAuthMode::OAuth,
                     oauth_provider_id: None,
+                    session_id: None,
                 }),
             )
             .await
@@ -712,11 +712,11 @@ mod tests {
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(50),
             provider.authorization(&McpAuthRequest {
-                session_id: None,
                 server_url: None,
                 server_name: "server",
                 auth_mode: everruns_core::McpServerAuthMode::OAuth,
                 oauth_provider_id: None,
+                session_id: None,
             }),
         )
         .await;

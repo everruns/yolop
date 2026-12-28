@@ -313,7 +313,11 @@ impl Capability for CodingCliEnvironmentCapability {
     fn category(&self) -> Option<&str> {
         Some("Examples")
     }
-    async fn system_prompt_contribution(&self, _ctx: &SystemPromptContext) -> Option<String> {
+    async fn system_prompt_contribution(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Option<String> {
         Some(render_environment_context(&self.collect()))
     }
     fn system_prompt_preview(&self) -> Option<String> {
@@ -330,8 +334,6 @@ impl Capability for CodingCliEnvironmentCapability {
   <git_user>Git user name</git_user>
   <git_email>Git user email</git_email>
   <git_current_branch>branch or short commit</git_current_branch>
-  <sandbox_mode>workspace-write</sandbox_mode>
-  <network_access>disabled</network_access>
 </environment_context>"
                 .to_string(),
         )
@@ -505,10 +507,7 @@ pub(crate) const CODING_BASH_CAPABILITY_ID: &str = "bash";
 
 pub(crate) struct CodingBashCapability {
     pub(crate) workspace: Workspace,
-    pub(crate) sandbox: Arc<dyn crate::exec::sandbox::SandboxProvider>,
     pub(crate) expose_command: bool,
-    pub(crate) approval_policy: crate::config::ApprovalPolicy,
-    pub(crate) approval_gate: Arc<crate::sandbox_approval::ApprovalGate>,
     pub(crate) control: Option<std::sync::Weak<dyn crate::control::ControlService>>,
 }
 
@@ -535,18 +534,16 @@ impl Capability for CodingBashCapability {
         // don't repeat ourselves.
         None
     }
-    fn post_tool_exec_hooks(&self) -> Vec<Arc<dyn everruns_core::tool_hooks::PostToolExecHook>> {
+    fn after_tool_hooks(
+        &self,
+        _config: &serde_json::Value,
+    ) -> Vec<Arc<dyn everruns_core::tool_hooks::AfterToolHook>> {
         vec![Arc::new(ShellOutcomeHook)]
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
         vec![Box::new(
-            BashTool::with_policy(
-                self.workspace.clone(),
-                self.sandbox.clone(),
-                self.approval_policy,
-                self.approval_gate.clone(),
-            )
-            .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade)),
+            BashTool::new(self.workspace.clone())
+                .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade)),
         )]
     }
     fn commands(&self) -> Vec<CommandDescriptor> {
@@ -585,15 +582,10 @@ impl Capability for CodingBashCapability {
             .ok_or_else(|| {
                 everruns_contracts::error::AgentLoopError::config("/shell requires: command")
             })?;
-        let result = BashTool::with_policy(
-            self.workspace.clone(),
-            self.sandbox.clone(),
-            self.approval_policy,
-            self.approval_gate.clone(),
-        )
-        .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade))
-        .execute(json!({ "command": command, "output": "normal" }))
-        .await;
+        let result = BashTool::new(self.workspace.clone())
+            .with_control(self.control.as_ref().and_then(std::sync::Weak::upgrade))
+            .execute(json!({ "command": command, "output": "normal" }))
+            .await;
         Ok(shell_command_result(result))
     }
 }
@@ -601,7 +593,7 @@ impl Capability for CodingBashCapability {
 struct ShellOutcomeHook;
 
 #[async_trait]
-impl everruns_core::tool_hooks::PostToolExecHook for ShellOutcomeHook {
+impl everruns_core::tool_hooks::AfterToolHook for ShellOutcomeHook {
     async fn after_exec(
         &self,
         call: &everruns_contracts::ToolCall,
@@ -719,10 +711,7 @@ fn format_shell_output(value: &serde_json::Value) -> String {
 
 // ---------- /setup ----------
 //
-// One user-facing command owns provider, token, and model setup. The TUI starts
-// an interactive wizard for `/setup`; the internal setup subcommands below let
-// that wizard mutate runtime state without exposing `/provider`, `/token`, and
-// `/model` as separate commands.
+// The wizard and provider shortcuts share the same setup controller.
 
 pub(crate) const MODELS_CAPABILITY_ID: &str = "models";
 
@@ -810,12 +799,29 @@ impl Capability for ModelsCapability {
         Some(MODELS_PROMPT)
     }
     fn commands(&self) -> Vec<CommandDescriptor> {
-        vec![CommandDescriptor {
-            name: "setup".to_string(),
-            description: "Configure provider, API key, and model.".to_string(),
+        let mut commands = vec![CommandDescriptor {
+            name: "setup".into(),
+            description: "Configure providers or open /setup web.".into(),
             source: CommandSource::System,
             args: vec![setup_command_arg()],
-        }]
+        }];
+        for (name, description) in [
+            ("provider", "Choose a provider or inspect connection status"),
+            ("logout", "Forget a provider's saved login"),
+        ] {
+            commands.push(CommandDescriptor {
+                name: name.into(),
+                description: description.into(),
+                source: CommandSource::System,
+                args: vec![CommandArg {
+                    name: "provider".into(),
+                    description: "Provider name".into(),
+                    required: false,
+                    suggestions: SUPPORTED_PROVIDERS.iter().map(|p| p.to_string()).collect(),
+                }],
+            });
+        }
+        commands
     }
 
     fn tools(&self) -> Vec<Box<dyn Tool>> {
@@ -829,15 +835,18 @@ impl Capability for ModelsCapability {
         request: &ExecuteCommandRequest,
         _ctx: &CommandExecutionContext,
     ) -> everruns_contracts::error::Result<CommandResult> {
-        if request.name != "setup" {
-            return Err(everruns_contracts::error::AgentLoopError::config(format!(
-                "{} cannot execute /{}",
-                self.id(),
-                request.name
-            )));
-        }
         let controller = self.controller();
         let raw = request.arguments.as_deref().unwrap_or("").trim();
+        let alias;
+        let raw = match request.name.as_str() {
+            "provider" if raw.is_empty() => "providers",
+            "provider" | "logout" => {
+                alias = format!("{} {raw}", request.name);
+                alias.trim()
+            }
+            "setup" => raw,
+            _ => return Ok(failed_result("Use /setup to manage sign-in.".into())),
+        };
         if raw.is_empty() || raw == "status" {
             return Ok(controller.status_result());
         }
@@ -846,6 +855,7 @@ impl Capability for ModelsCapability {
         let action = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().trim();
         match action {
+            "providers" | "logout" | "menu" => Ok(controller.manage(action,rest).await),
             "provider" => controller.change_provider_and_persist(rest).await,
             "model" => controller.change_model_and_persist(rest).await,
             "effort" => controller.change_effort(rest).await,
@@ -854,7 +864,7 @@ impl Capability for ModelsCapability {
             "attribution" => controller.change_attribution(rest),
             "approval" => controller.change_approval(rest),
             _ => Ok(failed_result(
-                "usage: /setup — run guided setup; internal forms: status, provider <name> [model], token <provider> <value|clear>, url <provider> <base-url|clear>, model <id> [reasoning-effort], effort <reasoning-effort>, attribution <on|off>, approval <protective|normal|off>".to_string(),
+                "usage: /setup [web | login | logout | status], provider <name> [model], token <provider> <value|clear>, url <provider> <base-url|clear>, model <id> [reasoning-effort], effort <reasoning-effort>, attribution <on|off>, approval <protective|normal|off>".to_string(),
             )),
         }
     }
@@ -872,6 +882,9 @@ pub(crate) const MODELS_PROMPT: &str = "Configure models through `yolop model ..
 
 fn setup_command_arg() -> CommandArg {
     let mut suggestions = vec![
+        "web".into(),
+        "login".into(),
+        "logout".into(),
         "status".to_string(),
         "model".to_string(),
         "attribution on".to_string(),
@@ -910,13 +923,76 @@ fn setup_command_arg() -> CommandArg {
 
     CommandArg {
         name: "action".to_string(),
-        description: "status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>".to_string(),
+        description: "web | login | logout | status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>".to_string(),
         required: false,
         suggestions,
     }
 }
 
 impl SetupController {
+    async fn manage(&self, action: &str, rest: &str) -> CommandResult {
+        let current = self.current_choice();
+        let result = match action {
+            "logout" => {
+                let provider = if rest.is_empty() {
+                    current.provider_name()
+                } else {
+                    rest
+                };
+                let result =
+                    super::setup_cli::SetupCliCapability::logout(&self.settings, provider).await;
+                if result.is_ok() {
+                    let mut pending = self
+                        .pending_model_choice
+                        .write()
+                        .expect("pending model lock poisoned");
+                    if pending
+                        .as_ref()
+                        .is_some_and(|choice| choice.provider_name().eq_ignore_ascii_case(provider))
+                    {
+                        *pending = None;
+                    }
+                }
+                result
+            }
+            "menu" => {
+                super::model_list::ModelListCapability::new(
+                    self.settings.clone(),
+                    Some(self.clone()),
+                )
+                .manage(rest, &current)
+                .await
+            }
+            _ => {
+                let settings = self.settings.snapshot();
+                let mut rows = vec![format!(
+                    "Current: {}. /provider <name> · /login <name> · /logout <name> · /setup web",
+                    current.provider_name()
+                )];
+                for name in SUPPORTED_PROVIDERS {
+                    let state = if *name == "local" {
+                        "inference suspended"
+                    } else if super::model_discovery::provider_is_usable(&settings, name) {
+                        "configured"
+                    } else {
+                        "needs setup"
+                    };
+                    rows.push(format!("{name}: {state}"));
+                }
+                Ok(rows.join("\n"))
+            }
+        };
+        match result {
+            Ok(message) => CommandResult {
+                success: true,
+                message,
+                error_code: None,
+                error_fields: None,
+            },
+            Err(message) => failed_result(message),
+        }
+    }
+
     /// The live provider/model selection, for surfaces that mark the current
     /// entry (the model list, the status bar).
     pub(crate) fn current_choice(&self) -> ProviderChoice {
@@ -1016,17 +1092,35 @@ impl SetupController {
                 Err(err) => return Ok(failed_result(format!("setup provider failed: {err}"))),
             }
         };
-        let (next, reconcile_notes) = match super::model_discovery::reconcile_provider_with_catalog(
-            next,
-            &snapshot,
-            !model_spec.is_empty(),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => return Ok(failed_result(format!("setup provider failed: {error}"))),
+        let next = if model_spec.is_empty() {
+            if let Err(err) = crate::ensure_provider_is_built_in(&next) {
+                return Ok(failed_result(err.to_string()));
+            }
+            match super::model_discovery::reconcile_provider_with_catalog(
+                next,
+                &snapshot,
+                &self.settings,
+                false,
+            )
+            .await
+            {
+                Ok((choice, extra)) => {
+                    notes.extend(extra);
+                    choice
+                }
+                Err(err) => return Ok(failed_result(err.to_string())),
+            }
+        } else {
+            match super::model_discovery::validate_selection(&next, &snapshot, &self.settings).await
+            {
+                Ok(true) => notes.push("catalog verified".into()),
+                Ok(false) => {
+                    notes.push("catalog unsupported; /model test sends a paid request".into())
+                }
+                Err(err) => return Ok(failed_result(format!("setup provider failed: {err}"))),
+            }
+            next
         };
-        notes.extend(reconcile_notes);
         if next.model_id().trim().is_empty() {
             return Ok(failed_result(format!(
                 "setup provider failed: no model configured for {name}; pick one with /setup"
@@ -1046,24 +1140,24 @@ impl SetupController {
         let provider_name = next.provider_name().to_string();
         let label = next.label();
         let persist_note = if persist {
-            // Persist the model only when explicitly given: a plain provider
-            // switch must not clobber the saved model with the default.
-            let model_persist = if model_spec.is_empty() {
-                Ok(())
-            } else {
-                self.settings
-                    .set_model(provider_name.clone(), next.model_spec())
-            };
-            match model_persist.and_then(|()| {
+            let saved = if model_spec.is_empty() {
                 self.settings
                     .set_default_provider(Some(provider_name.clone()))
-            }) {
-                Ok(()) => format!("saved to {}", self.settings.path().display()),
-                Err(err) => format!("warning: settings not saved: {err}"),
+            } else {
+                self.settings
+                    .set_configured_model(provider_name.clone(), next.model_spec())
+            };
+            if let Err(err) = saved {
+                return Ok(failed_result(format!("settings not saved: {err}")));
             }
+            format!("saved to {}", self.settings.path().display())
         } else {
             "current session only".to_string()
         };
+        *self
+            .pending_model_choice
+            .write()
+            .expect("pending model lock poisoned") = None;
         *self.provider.write().expect("provider lock poisoned") = next;
         Ok(CommandResult {
             success: true,
@@ -1121,6 +1215,15 @@ impl SetupController {
                 return Ok(failed_result(format!("setup model failed: {err}")));
             }
         };
+        if let Err(err) = super::model_discovery::validate_selection(
+            &next,
+            &self.config.snapshot(),
+            &self.settings,
+        )
+        .await
+        {
+            return Ok(failed_result(format!("setup model failed: {err}")));
+        }
         let mw = match next.model_with_provider(&self.config.snapshot()) {
             Ok(m) => m,
             Err(err) => {
@@ -1180,9 +1283,7 @@ impl SetupController {
 
     fn persist_model_choice(settings: &SettingsStore, next: &ProviderChoice) -> String {
         let provider_name = next.provider_name().to_string();
-        let result = settings
-            .set_default_provider(Some(provider_name.clone()))
-            .and_then(|()| settings.set_model(provider_name, next.model_spec()));
+        let result = settings.set_configured_model(provider_name, next.model_spec());
         match result {
             Ok(()) => String::new(),
             Err(err) => format!(" (warning: settings not saved: {err})"),
@@ -1198,7 +1299,11 @@ impl SetupController {
 
         let discovered = tokio::time::timeout(
             DISCOVERY_TIMEOUT,
-            super::model_discovery::discover_provider_models(current, &self.config.snapshot()),
+            super::model_discovery::discover_provider_models(
+                current,
+                &self.config.snapshot(),
+                &self.settings,
+            ),
         )
         .await;
         if let Ok(Ok(Some(models))) = discovered
@@ -1588,6 +1693,8 @@ pub(crate) mod test_support {
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let settings = Arc::new(SettingsStore::open(dir.path().join("settings.toml")));
+        settings.mock_catalog("openai", &["gpt-5.4", "gpt-5.5", "gpt-6.2-sol"]);
+        settings.mock_catalog("anthropic", &["claude-opus-4-8"]);
         // Seed credentials in the settings file so model resolution never depends
         // on ambient env vars (other tests in this binary clear API keys). This
         // keeps the controller tests deterministic without holding the env lock.
@@ -1630,7 +1737,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_failure_diagnostic_preserves_structured_stream_references() {
-        use everruns_core::tool_hooks::PostToolExecHook;
+        use everruns_core::tool_hooks::AfterToolHook;
         let directory = tempfile::tempdir().unwrap();
         let tool = BashTool::new(Workspace::from_path(directory.path().to_path_buf()));
         let call = everruns_contracts::ToolCall {
@@ -1748,6 +1855,18 @@ mod tests {
     }
 
     // ---------- live-config persistence (via SetupController; tools removed) ----------
+
+    #[tokio::test]
+    async fn rejected_catalog_selection_preserves_live_and_saved_model() {
+        let (controller, provider, _dir) = test_controller(ProviderChoice::Sim);
+        let result = controller
+            .change_provider_and_persist("openai missing")
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(provider.read().unwrap().provider_name(), "llmsim");
+        assert!(controller.settings.snapshot().default_provider.is_none());
+    }
 
     #[tokio::test]
     async fn model_choice_is_persisted_only_after_a_successful_turn() {
@@ -1895,8 +2014,8 @@ mod tests {
             git_current_branch: Some("feature<context>".to_string()),
             worktree_path: None,
             contributions: BTreeMap::from([
-                ("network_access".to_string(), "disabled".to_string()),
-                ("sandbox_mode".to_string(), "workspace-write".to_string()),
+                ("team".to_string(), "payments".to_string()),
+                ("thread".to_string(), "review".to_string()),
                 ("unsafe<name>".to_string(), "value & more".to_string()),
             ]),
         });
@@ -1919,8 +2038,8 @@ mod tests {
             rendered
                 .contains("  <git_current_branch>feature&lt;context&gt;</git_current_branch>\n")
         );
-        assert!(rendered.contains("  <sandbox_mode>workspace-write</sandbox_mode>\n"));
-        assert!(rendered.contains("  <network_access>disabled</network_access>\n"));
+        assert!(rendered.contains("  <team>payments</team>\n"));
+        assert!(rendered.contains("  <thread>review</thread>\n"));
         // Invalid element names cannot render as first-class tags, so the
         // registry entry is skipped instead of producing malformed XML.
         assert!(!rendered.contains("unsafe"));
@@ -2087,7 +2206,7 @@ mod tests {
         );
 
         let contribution = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("environment context always contributes");
 

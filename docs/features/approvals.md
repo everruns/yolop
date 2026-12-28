@@ -1,40 +1,14 @@
 # Approvals
 
-Yolop has two independent approval layers. **Hard shell approval** controls
-when a command may execute or cross the sandbox boundary. **Soft approval** is
-spoken consent in chat for actions that require judgement beyond shell access,
-including destructive or outward-facing structured tools.
+Yolop approves in conversation only. Nothing is blocked behind a permission
+prompt, in the terminal or in an editor over ACP: yolop is prompted to batch
+safe work, pause before critical actions, ask one short approval question,
+record the approval, and then continue. There is no approval modal, button, or
+editor permission request.
 
-## Hard shell approval policies
-
-`approval_policy` composes with any `sandbox_mode`:
-
-| Policy | Behavior |
-|---|---|
-| `untrusted` | Ask before a command outside Yolop's conservative read-only command set. |
-| `on-failure` | Run sandboxed first; if the sandbox likely denies it, ask before retrying with `danger-full-access`. |
-| `on-request` | Run sandboxed by default; ask only when the agent explicitly requests `danger-full-access`. This is the default. |
-| `never` | Never prompt and never grant a full-access escalation. |
-
-The TUI renders shell approvals with the command and reason. Press `y` to
-approve once, `a` to approve requests with the displayed sandbox scope for the
-rest of the session, or `n`/Escape to deny. Session approval is not persisted to
-later yolop sessions, and sandbox-only approval never grants `danger-full-access`.
-One-shot print and ACP sessions do not service this shell-escalation gate, so
-those requests fail closed. ACP's separate general tool-permission gate remains
-available to compatible editor clients. The default **Auto** preset is
-`workspace-write × on-request`.
-
-Commands and reasons that need hard approval must each fit within 32 KiB of
-UTF-8 text. Larger requests are denied, including after a session grant,
-rather than shortened for review. Ask the agent to split the work into smaller
-commands. Thread approvals preserve the full command and reason; upgrading
-denies pending approvals from older hosts, which must submit a fresh request.
-
-Soft approval is guidance to the model, not a hard permission gate. yolop is
-prompted to batch safe work, pause before critical actions, ask one short
-approval question, record the approval, and then continue. There is no separate
-approval modal or button.
+Shell commands are not contained. They run on the host with your OS account
+permissions; see [Shell isolation](./sandboxing/sandboxing.md) for how to run
+Yolop inside a container or VM when you need a boundary.
 
 ## Soft approval levels
 
@@ -104,6 +78,6 @@ recorded in the session log.
 
 Soft approval is not a hard gate. It asks the model to pause at the right time,
 but it does not mechanically block a tool call. For deterministic enforcement,
-use the shell approval policy or hooks. Soft approval is for judgement and
-workflow; hard approvals, hooks, and sandboxing provide enforcement. See
-[Shell sandboxing](./sandboxing/sandboxing.md) for the kernel-enforced boundary.
+use hooks. Soft approval is for judgement and workflow; hooks and the
+environment Yolop runs in provide enforcement. See
+[Shell isolation](./sandboxing/sandboxing.md).

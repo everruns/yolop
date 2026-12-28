@@ -1,4 +1,14 @@
+mod attachment;
+mod attention;
+mod dialog;
+mod draft;
 mod mcp_status;
+mod review;
+pub(crate) mod workflow;
+mod workflow_presentation;
+mod workflow_render;
+#[cfg(test)]
+mod workflow_tests;
 // TUI app state and event loop.
 // Decision: keep the TUI surface tiny. Transcript output is published into the
 // native terminal scrollback; the renderer owns only a short footer at the
@@ -25,24 +35,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tuika::InputOutcome;
-use tuika::components::{ScrollState, SingleLineInputState, TextInputState};
+#[cfg(test)]
+use tuika::components::TextInputState;
+use tuika::components::{ScrollState, SingleLineInputState, TextAreaState};
 use tuika::keymap::Dispatch;
 use tuika::mouse::{SelectionRange, selected_text, word_at};
 use tuika::routing::Router;
 use tuika::term::hyperlink::BufferLink;
 use tuika::term::pointer::{self, PointerShape};
-use tuika::term::progress::TerminalProgress;
 use tuika::term::terminal::Terminal;
 use tuika::term::traits::Backend;
 use tuika::ui::{Color, Line, Modifier, Rect, Span, Style};
 
 pub(crate) mod fullscreen;
 mod keymap;
-mod program_status;
 mod render;
 mod repo_pulse;
 pub(crate) mod routing;
 mod setup;
+pub(crate) mod terminal_reports;
 
 pub mod host_ui;
 pub mod input;
@@ -60,8 +71,8 @@ mod transcript_selection;
 // (the single boundary that interprets `everruns_core` events); re-export them
 // here so the TUI's own submodules keep referring to them as `crate::tui::*`.
 pub(crate) use self::keymap::{GlobalAction, global_keymap};
-use self::program_status::ProgramStatus;
 pub(crate) use self::render::*;
+use self::terminal_reports::TerminalReports;
 pub(crate) use crate::tui::presentation::*;
 pub(crate) use crate::tui::transcript::*;
 
@@ -86,6 +97,10 @@ const CTRL_C_EXIT_ARM_GRACE: Duration = Duration::from_secs(5);
 /// before confirming, so the click reads as a selection instead of the
 /// dialog vanishing under the cursor.
 const SETUP_CLICK_FLASH: Duration = Duration::from_millis(150);
+/// Largest prompt recorded in prompt history. Long pastes submit in full but
+/// are not kept for recall, so `prompt_history.jsonl` does not grow by
+/// hundreds of KiB per paste.
+const MAX_HISTORY_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_INPUT_HEIGHT: u16 = 12;
 const RECENT_TRANSCRIPT_SOURCE_LINES: usize = 80;
 const RECENT_TRANSCRIPT_MAX_TEXT_BYTES: usize = 4_000;
@@ -154,7 +169,6 @@ struct CompactTurn {
     elapsed_secs: u64,
     outcome: CompactWorkOutcome,
     expanded: bool,
-    cancel_requested: bool,
 }
 
 fn compact_detail_line(line: &ChatLine) -> ChatLine {
@@ -162,7 +176,6 @@ fn compact_detail_line(line: &ChatLine) -> ChatLine {
         Author::Tool | Author::Narration => line.text.clone(),
         Author::ToolDetail => format!("  {}", line.text),
         Author::Stderr => format!("● {}", line.text),
-        Author::Sandbox => format!("sandbox  {}", line.text),
         Author::Diff => format!("diff  {}", line.text),
         Author::Help => format!("system  {}", line.text),
         Author::System => format!("system  {}", line.text),
@@ -177,6 +190,8 @@ fn compact_detail_line(line: &ChatLine) -> ChatLine {
 }
 
 pub struct App {
+    workflow: workflow::Workflow,
+    attention: attention::Attention,
     session: Session,
     startup: StartupInfo,
     model: ModelState,
@@ -197,16 +212,17 @@ pub struct App {
     /// would leave a hole whenever one tall entry crossed the edge.
     printed_rows: usize,
     /// The single composer model, shared by **both** renderers: a tuika
-    /// [`TextInputState`](TextInputState) that owns the draft text and
-    /// cursor and applies its own edits (emacs bindings, word movement, wrapping).
-    /// Inline and full-screen both read and write it, render it through the same
-    /// [`TextInput`](tuika::components::TextInput) view, and place the terminal cursor via
-    /// [`cursor_screen`](TextInputState::cursor_screen) — so the two modes
-    /// can never drift.
-    composer: TextInputState,
-    /// User messages submitted while a turn is active. The embedded runtime
-    /// cannot accept concurrent inputs, so these start in FIFO order at the
-    /// next turn boundary. Cancellation deliberately leaves the queue intact.
+    /// [`TextAreaState`] that owns the draft text, cursor, selection, and undo
+    /// history and applies its own edits (readline keys, editor word motions,
+    /// Shift-extended selection, Ctrl+Z/Ctrl+Y, wrapped-row movement). Long
+    /// pastes and attached files live in it as atomic chips that show a label
+    /// and submit their content. Inline and full-screen both render it through
+    /// the same [`TextArea`](tuika::components::TextArea) view and place the
+    /// terminal cursor from [`cursor_screen`](TextAreaState::cursor_screen), so
+    /// the two modes can never drift.
+    composer: TextAreaState,
+    /// Inputs awaiting admission or assignment. Engine steers active turns;
+    /// local shell work and startup retain FIFO delivery until an agent can run.
     queued_messages: VecDeque<QueuedMessage>,
     pub busy: bool,
     pub should_quit: bool,
@@ -219,11 +235,17 @@ pub struct App {
     esc_pending_cancel: bool,
     busy_frame: u64,
     turn_activity: Option<String>,
+    /// Completed and total todos from the latest todo-list update, reported
+    /// as program-status progress while a turn works.
+    todo_progress: Option<(usize, usize)>,
     /// Live tail of streaming assistant text (and other delta events).
     /// Cleared on turn completion; never enters the persistent transcript.
     stream_preview: Option<StreamPreview>,
     rx: Option<mpsc::UnboundedReceiver<TurnEvent>>,
     turn_cancel: Option<oneshot::Sender<()>>,
+    /// Cancellation belongs to the running turn, independent of its renderer.
+    turn_cancel_requested: bool,
+    turn_steering: Option<crate::runtime::turn_scope::SteeringTarget>,
     /// Active setup overlay, if any. The overlay owns its own keyboard
     /// handling so provider, token, and model setup never echo through the
     /// normal chat composer.
@@ -262,15 +284,18 @@ pub struct App {
     /// The `ui/ask` prompt currently shown, if any. Owns the keyboard (even
     /// mid-turn) until the user answers or dismisses it.
     pending_ask: Option<PendingAsk>,
-    sandbox_approval_rx: crate::sandbox_approval::ApprovalReceiver,
-    pending_sandbox_approval: Option<PendingSandboxApproval>,
+    dialog_scroll: ScrollState,
+    dialog_scroll_metrics: (usize, usize),
+    dialog_list_area: Rect,
+    dialog_list_start: usize,
+    dialog_answer_visible: bool,
+    dialog_manual_scroll: bool,
+    dialog_title: String,
     /// Settings store shared with the runtime (same instance
     /// `ModelsCapability` writes). Used to resolve credentials when querying
     /// provider models APIs and to show per-provider connection status in
     /// the setup overlay.
     settings: Arc<crate::config::SettingsStore>,
-    /// Per-process override, when one differs from persisted settings.
-    sandbox_mode_override: Option<crate::config::SandboxMode>,
     /// Models discovered from each provider's models API, keyed by provider
     /// name. Once populated, replaces the curated fallback list in the
     /// model picker.
@@ -284,6 +309,8 @@ pub struct App {
     /// Disabled in unit tests so opening the picker never spawns real
     /// network requests.
     model_discovery_enabled: bool,
+    setup_page: Arc<crate::editor::acp::setup_page::SetupPageService>,
+    web_result: Option<tokio::sync::oneshot::Receiver<String>>,
     models_tx: mpsc::UnboundedSender<ModelDiscovery>,
     models_rx: mpsc::UnboundedReceiver<ModelDiscovery>,
     /// Wake channel for everruns `spawn_background` completions (fed by the
@@ -328,8 +355,6 @@ pub struct App {
     workspace_host: Arc<crate::exec::workspace_host::WorkspaceHost>,
     /// Images from `--image` / `-i` on the CLI, consumed on the first turn.
     pending_images: Vec<ContentPart>,
-    /// Large paste placeholders mapped to their full clipboard/terminal payloads.
-    pending_pastes: Vec<(String, String)>,
     /// Which renderer this session drives. `Fullscreen` is the CLI default;
     /// `SplitFooter` is the scrollback-native composer selected by `--inline`.
     render_mode: RenderMode,
@@ -358,19 +383,24 @@ pub struct App {
     /// Click targets from the last fullscreen status layout.
     status_hit_regions: Vec<(Rect, StatusAction)>,
     pending_copy: bool,
-    /// Drives the terminal's native OSC 9;4 progress indicator (Ghostty top
-    /// bar / taskbar) while a turn runs. Works in both renderers. Enabled only
-    /// for real TUI sessions via [`App::enable_native_progress`] so tests and
-    /// non-terminal hosts emit no escape sequences.
-    term_progress: TerminalProgress,
+    /// Whether this is a real terminal session that may write out-of-band
+    /// escapes (images, focus reporting). Enabled only via
+    /// [`App::enable_native_progress`] so tests and non-terminal hosts emit
+    /// no escape sequences.
     native_progress: bool,
-    program_status: Option<ProgramStatus>,
-    /// Shell-style Up/Down recall of previously submitted composer prompts,
-    /// persisted across sessions. See [`crate::tui::prompt_history`].
-    history: crate::tui::prompt_history::PromptHistory,
-    /// Active Ctrl+R reverse-history search, if any. While set it owns the
-    /// keyboard and the composer previews the current match.
-    history_search: Option<HistorySearch>,
+    /// OSC 7501 status (mirrored to the OSC 9;4 indicator), task records,
+    /// window title, resume command, and notifications. See
+    /// [`terminal_reports`].
+    reports: Option<TerminalReports>,
+    /// Hold spinners and badges on one frame (tuika's reduced-motion
+    /// preference, read once at startup).
+    reduced_motion: bool,
+    focus_reporting: Option<tuika::term::attention::FocusReporting<std::io::Stdout>>,
+    /// Shell-style Up/Down recall and Ctrl+R reverse search over previously
+    /// submitted composer prompts: tuika's `InputHistory`, persisted across
+    /// sessions by [`crate::tui::prompt_history`]. While a search runs it owns
+    /// the keyboard and the composer previews the current match.
+    history: tuika::components::InputHistory,
     /// App-global chord shortcuts (Ctrl+R/C/D/B/V), resolved through `tuika`'s
     /// keymap engine rather than a hand-rolled match. See [`crate::tui::keymap`].
     keymap: tuika::keymap::Keymap<GlobalAction>,
@@ -380,17 +410,6 @@ pub struct App {
     /// Prompt tokens the most recent LLM generation consumed — the current fill
     /// of the model's context window. `None` until the first generation.
     context_used_tokens: Option<u32>,
-}
-
-/// In-progress Ctrl+R reverse search over [`App::history`].
-#[derive(Clone, Debug)]
-pub(crate) struct HistorySearch {
-    /// The incremental search query typed so far.
-    query: String,
-    /// Index of the entry currently matched, or `None` when nothing matches.
-    match_index: Option<usize>,
-    /// The composer rows captured on entry, restored if the search is cancelled.
-    saved_lines: Vec<String>,
 }
 
 /// The renderer backing a TUI session — yolop's side of tuika's
@@ -523,10 +542,6 @@ pub(crate) struct PendingAsk {
     reply: Option<oneshot::Sender<crate::tui::host_ui::AskAnswer>>,
 }
 
-struct PendingSandboxApproval {
-    reply: oneshot::Sender<crate::sandbox_approval::ApprovalDecision>,
-}
-
 /// Work a route stage asked for but could not run itself.
 ///
 /// tuika's route stages are synchronous, while a few of yolop's surfaces handle
@@ -536,6 +551,7 @@ struct PendingSandboxApproval {
 /// finished, which keeps every surface on the one route rather than splitting
 /// the async ones back out into a chain of their own.
 enum Deferred {
+    WorkflowKey(KeyEvent),
     SetupKey(KeyEvent),
     BackgroundPanelKey(KeyEvent),
     SubmitInput,
@@ -642,7 +658,7 @@ const PROVIDER_OPTIONS: &[ProviderOption] = &[
     ProviderOption {
         name: "local",
         label: "Local (in-process)",
-        hint: "no server; downloads weights on first use",
+        hint: "weight downloads only",
     },
     ProviderOption {
         name: "custom",
@@ -663,6 +679,10 @@ pub(crate) struct CredentialOption {
 }
 
 struct QueuedMessage {
+    id: everruns_contracts::typed_id::MessageId,
+    expected_turn: Option<everruns_contracts::typed_id::TurnId>,
+    last_error: Option<String>,
+    input: Option<everruns_core::InputMessage>,
     prompt: String,
     display: String,
     images: Vec<ContentPart>,
@@ -754,6 +774,8 @@ impl App {
             mpsc::unbounded_channel::<OpenRouterLoginEvent>();
         let (mcp_login_tx, mcp_login_rx) = mpsc::unbounded_channel::<McpLoginEvent>();
         let mut app = Self {
+            workflow: workflow::Workflow::default(),
+            attention: attention::Attention::default(),
             session,
             startup: runtime.startup,
             model: runtime.model,
@@ -767,8 +789,11 @@ impl App {
             printed_lines: 0,
             printed_rows: 0,
             composer: {
-                let mut composer = TextInputState::new();
+                let mut composer = TextAreaState::new();
                 composer.set_mode(tuika::components::TextInputMode::SubmitOnEnter);
+                composer.set_paste_chip_threshold(Some(
+                    crate::tui::input::paste_attachment::LARGE_PASTE_CHAR_THRESHOLD,
+                ));
                 composer
             },
             queued_messages: VecDeque::new(),
@@ -780,9 +805,12 @@ impl App {
             esc_pending_cancel: false,
             busy_frame: 0,
             turn_activity: None,
+            todo_progress: None,
             stream_preview: None,
             rx: None,
             turn_cancel: None,
+            turn_cancel_requested: false,
+            turn_steering: None,
             setup: None,
             codex_login: None,
             codex_login_tx,
@@ -802,10 +830,22 @@ impl App {
             extension_status: std::collections::BTreeMap::new(),
             ask_rx: runtime.ask_rx,
             pending_ask: None,
-            sandbox_approval_rx: runtime.sandbox_approval_rx,
-            pending_sandbox_approval: None,
+            dialog_scroll: {
+                let mut scroll = ScrollState::new();
+                scroll.jump_to_top();
+                scroll
+            },
+            dialog_scroll_metrics: (0, 0),
+            dialog_list_area: Rect::ZERO,
+            dialog_list_start: 0,
+            dialog_answer_visible: true,
+            dialog_manual_scroll: false,
+            dialog_title: String::new(),
+            setup_page: Arc::new(crate::editor::acp::setup_page::SetupPageService::new(
+                runtime.settings.clone(),
+            )),
+            web_result: None,
             settings: runtime.settings,
-            sandbox_mode_override: runtime.sandbox_mode_override,
             model_catalog: HashMap::new(),
             pending_list_model: None,
             model_fetches_in_flight: HashSet::new(),
@@ -831,7 +871,6 @@ impl App {
             worktree: runtime.worktree,
             workspace_host: runtime.workspace_host,
             pending_images,
-            pending_pastes: Vec::new(),
             render_mode: RenderMode::default(),
             scroll: ScrollState::new(),
             scroll_metrics: (0, 0),
@@ -843,17 +882,17 @@ impl App {
             pointer_shape: PointerShape::Default,
             status_hit_regions: Vec::new(),
             pending_copy: false,
-            term_progress: TerminalProgress::new(),
             native_progress: false,
-            program_status: None,
+            reports: None,
+            reduced_motion: tuika::access::prefers_reduced_motion(),
+            focus_reporting: None,
             // Tests run in-memory so recall never reads or appends to the real
             // per-user history file.
             history: if cfg!(test) {
-                crate::tui::prompt_history::PromptHistory::in_memory()
+                crate::tui::prompt_history::in_memory()
             } else {
-                crate::tui::prompt_history::PromptHistory::load()
+                crate::tui::prompt_history::load()
             },
-            history_search: None,
             keymap: global_keymap(),
             turn_started_at: None,
             context_used_tokens: None,
@@ -861,6 +900,7 @@ impl App {
         if should_setup {
             app.start_first_run_setup();
         }
+        app.restore_draft();
         app
     }
 
@@ -1198,7 +1238,98 @@ impl App {
     /// Called by `run_tui`; left off for tests and non-terminal hosts.
     pub(crate) fn enable_native_progress(&mut self) {
         self.native_progress = true;
-        self.program_status = Some(ProgramStatus::stdout());
+        self.reports = Some(TerminalReports::stdout());
+    }
+
+    /// The frame animations draw: the busy counter, or a still frame when
+    /// the user asked for reduced motion (`TUIKA_REDUCED_MOTION`, or a screen
+    /// reader announced through `TUIKA_SCREEN_READER`).
+    pub(crate) fn animation_frame(&self) -> u64 {
+        if self.reduced_motion {
+            0
+        } else {
+            self.busy_frame
+        }
+    }
+
+    /// Choose how Kitty-protocol images are placed. On Kitty and Ghostty (and
+    /// inside tmux with passthrough) images become Unicode placeholder cells:
+    /// they scroll with the panel, clip to what is visible, and sit under
+    /// dialogs. A placeholder names its image in a 24-bit color, so below
+    /// truecolor images keep direct placement.
+    pub(crate) fn configure_images(&mut self, depth: tuika::term::capabilities::ColorDepth) {
+        use tuika::term::image::{ImageSupport, KittyPlacement};
+        if ImageSupport::detect() != ImageSupport::Kitty {
+            return;
+        }
+        let placement = if depth == tuika::term::capabilities::ColorDepth::TrueColor {
+            KittyPlacement::detect()
+        } else {
+            KittyPlacement::Direct
+        };
+        self.workflow.image_layer.set_kitty_placement(placement);
+    }
+
+    /// Tell a pane-restoring terminal (OSC 7577) the command that brings this
+    /// session back. A no-op unless the terminal offered a token.
+    pub(crate) fn set_resume_command(&mut self, command: terminal_reports::ResumeCommand) {
+        if let Some(reports) = self.reports.as_mut() {
+            reports.set_resume(command);
+        }
+    }
+
+    /// The user ended the session on purpose: drop the resume command.
+    pub(crate) fn clear_resume_command(&mut self) {
+        if let Some(reports) = self.reports.as_mut() {
+            reports.clear_resume();
+        }
+    }
+
+    /// The window title: the app and the folder it works in.
+    fn window_title(&self) -> String {
+        match self
+            .startup
+            .workspace_root
+            .file_name()
+            .map(|name| name.to_string_lossy())
+        {
+            Some(name) if !name.is_empty() => format!("yolop · {name}"),
+            _ => "yolop".to_string(),
+        }
+    }
+
+    /// What a running turn is doing, as the status bar words it, for the
+    /// program-status `msg=`. `None` while idle.
+    fn status_activity(&self) -> Option<String> {
+        if !self.busy {
+            return None;
+        }
+        Some(workflow_presentation::execution_summary(
+            self.workflow.phase,
+            self.turn_activity.as_deref().unwrap_or(""),
+            self.background_counts()
+                .map(|counts| counts.running)
+                .unwrap_or(0),
+        ))
+    }
+
+    /// Send whatever out-of-band report changed since the last frame: the
+    /// turn's activity and todo progress, the task tree's child records and
+    /// the title, plus any held notification.
+    fn sync_terminal_reports(&mut self) {
+        let title = self.window_title();
+        let tasks = self.session_tasks.status_tasks();
+        let activity = self.status_activity();
+        let progress = self
+            .todo_progress
+            .filter(|&(_, total)| total > 0)
+            .map(|(completed, total)| (completed.min(total) * 100 / total) as u8);
+        if let Some(reports) = self.reports.as_mut() {
+            reports.set_activity(activity.as_deref(), progress);
+            reports.set_tasks(&tasks);
+            reports.set_title(&title);
+            reports.poll();
+        }
     }
 
     pub fn should_show_resume_hint(&self) -> bool {
@@ -1249,7 +1380,7 @@ impl App {
                 Vec::new()
             },
             history_search,
-            busy_frame: self.busy_frame,
+            busy_frame: self.animation_frame(),
             presentation,
         }
     }
@@ -1267,17 +1398,15 @@ impl App {
 
     pub(crate) fn presentation_state(&self) -> PresentationState {
         let settings = self.settings.snapshot();
-        let sandbox = self
-            .sandbox_mode_override
-            .unwrap_or_else(|| settings.sandbox_mode());
         let profile = self.settings.active_profile_name();
-        let approval_mode = presentation::safety_status_label(
-            profile.as_deref(),
-            settings.approval_mode(),
-            sandbox,
-            settings.approval_policy(),
-        );
+        let approval_mode =
+            presentation::safety_status_label(profile.as_deref(), settings.approval_mode());
         PresentationState {
+            command_prefix: !self.keymap.pending().is_empty(),
+            draft_attachments: self.composer.chips().len() + self.pending_images.len(),
+            attention_unread: self.attention.items.len(),
+            changes_open: self.workflow.panel == Some(workflow::WorkflowPanel::Changes),
+            failure_available: self.workflow.failure.is_some(),
             startup: StartupPresentation {
                 workspace: self.startup.workspace_root.display().to_string(),
                 repository: if self.render_mode.is_fullscreen() {
@@ -1285,7 +1414,6 @@ impl App {
                 } else {
                     None
                 },
-                safety_warning: crate::exec::sandbox::danger_warning(sandbox).map(str::to_string),
             },
             stream_preview: self.stream_preview.clone(),
             busy: self.busy,
@@ -1335,6 +1463,7 @@ impl App {
 
     fn apply_session_tasks(&mut self, tasks: crate::tui::session_tasks_view::TaskTree) {
         self.session_tasks = tasks;
+        self.observe_attention();
         let selectable = self
             .activity_rail()
             .map(|rail| rail.selectable_task_indices())
@@ -1427,8 +1556,8 @@ impl App {
         if self.awaiting_approval.as_ref() == Some(&pending) {
             return;
         }
-        if let Some(status) = self.program_status.as_mut() {
-            status.blocked_permission();
+        if let Some(status) = self.reports.as_mut() {
+            status.blocked_permission(&pending.action);
         }
         self.push_system(format!(
             "⏸ waiting for your approval — {} · {} (reply \"yes\" to proceed)",
@@ -1456,7 +1585,6 @@ impl App {
             elapsed_secs: 0,
             outcome: CompactWorkOutcome::Active,
             expanded: false,
-            cancel_requested: false,
         });
         self.active_compact_turn = Some(self.compact_turns.len() - 1);
         self.refresh_active_compact_summary();
@@ -1478,9 +1606,16 @@ impl App {
         } else {
             turn.elapsed_secs
         };
+        let activity = workflow_presentation::execution_summary(
+            self.workflow.phase,
+            &turn.activity,
+            self.background_counts()
+                .map(|counts| counts.running)
+                .unwrap_or(0),
+        );
         let summary = CompactWorkPresentation {
             outcome: turn.outcome,
-            activity: &turn.activity,
+            activity: &activity,
             action_count: turn.action_count,
             elapsed_secs,
             expanded: turn.expanded,
@@ -1504,6 +1639,14 @@ impl App {
     }
 
     fn apply_turn_lines(&mut self, lines: Vec<ChatLine>) {
+        if let Some(progress) = lines
+            .iter()
+            .rev()
+            .filter(|line| line.author == Author::Tool)
+            .find_map(|line| transcript::parse_todo_summary(&line.text))
+        {
+            self.todo_progress = Some(progress);
+        }
         let Some(turn_index) = self.active_compact_turn else {
             self.lines.extend(lines);
             return;
@@ -1513,7 +1656,9 @@ impl App {
             let was_expanded = turn.expanded;
             let mut added_details = 0;
             for line in lines {
-                if line.author == Author::Assistant {
+                if line.author == Author::Assistant
+                    || (line.author == Author::System && line.text.starts_with("turn error: "))
+                {
                     if turn.pending_output.len() == MAX_RETAINED_TRANSCRIPT_LINES {
                         turn.pending_output.pop_front();
                     }
@@ -1784,13 +1929,16 @@ impl App {
                         );
                     }
                     if self.should_quit {
-                        self.deny_pending_sandbox_approval();
+                        if !self.workflow.editor_requested {
+                            self.close_workflow();
+                        }
                         self.publish_remaining_transcript(terminal);
                         return Ok(());
                     }
 
                     io_failures += 1;
                     if io_failures >= MAX_TERMINAL_IO_FAILURES {
+                        self.close_workflow();
                         return Err(err);
                     }
                     tracing::warn!(
@@ -1799,7 +1947,12 @@ impl App {
                 }
             }
             if self.should_quit {
-                self.deny_pending_sandbox_approval();
+                if !self.workflow.editor_requested {
+                    self.close_workflow();
+                }
+                if let Err(error) = self.save_draft() {
+                    self.push_system(format!("Could not save draft: {error:#}"));
+                }
                 self.publish_remaining_transcript(terminal);
                 return Ok(());
             }
@@ -1838,7 +1991,14 @@ impl App {
         B: Backend,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
+        self.poll_workflow();
         self.refresh_session_tasks_if_due();
+        if self.busy
+            && !self.queued_messages.is_empty()
+            && let Err(error) = self.steer_queued_messages().await
+        {
+            self.queued_input_error(error);
+        }
         terminal.autoresize()?;
         if !self.render_mode.is_fullscreen() {
             // Ratatui anchors an inline viewport to the cursor row it was
@@ -1870,7 +2030,12 @@ impl App {
         // Bound retained history now that split-footer mode has flushed this
         // frame's lines, so `trim_transcript` can drop the freshly-flushed prefix.
         self.trim_transcript();
+        self.workflow.image_layer.clear();
         terminal.draw(|f| draw(f, self))?;
+        if self.native_progress {
+            self.workflow.image_layer.emit(&mut std::io::stdout())?;
+        }
+        self.sync_terminal_reports();
 
         // 1) drain background turn events
         if let Some(rx) = self.rx.as_mut() {
@@ -1881,6 +2046,7 @@ impl App {
                 }
                 Ok(TurnEvent::Activity(activity)) => {
                     if !activity.fallback || self.turn_activity.is_none() {
+                        self.workflow.phase = activity.phase;
                         self.update_compact_activity(&activity.text);
                         self.turn_activity = Some(activity.text);
                     }
@@ -1900,10 +2066,7 @@ impl App {
                     return Ok(());
                 }
                 Ok(TurnEvent::Done { result, success }) => {
-                    let cancelled = self
-                        .active_compact_turn
-                        .and_then(|index| self.compact_turns.get(index))
-                        .is_some_and(|turn| turn.cancel_requested);
+                    let cancelled = self.turn_cancel_requested && !success;
                     let outcome = if cancelled {
                         CompactWorkOutcome::Cancelled
                     } else if !success {
@@ -1911,13 +2074,35 @@ impl App {
                     } else {
                         CompactWorkOutcome::Completed
                     };
+                    self.record_attention(
+                        format!("turn:{}", uuid::Uuid::new_v4()),
+                        if cancelled {
+                            "Turn cancelled"
+                        } else if success {
+                            "Turn completed"
+                        } else {
+                            "Turn failed"
+                        },
+                        "Open the conversation to inspect retained work and its result.".into(),
+                        if success || cancelled {
+                            attention::Target::Conversation
+                        } else {
+                            attention::Target::Recovery
+                        },
+                    );
                     self.finalize_compact_turn(outcome);
                     self.finish_busy();
-                    if let Some(status) = self.program_status.as_mut() {
-                        if success {
+                    if !success && !cancelled {
+                        self.workflow.failure = Some("The turn ended with a failure. Inspect retained work details before continuing.".into());
+                        self.push_system("Task failed. Open /recover for continuation, model, sign-in, and inspection actions.".into());
+                    }
+                    if let Some(status) = self.reports.as_mut() {
+                        if cancelled {
+                            status.cancelled();
+                        } else if success {
                             status.done();
                         } else {
-                            status.error();
+                            status.error(None);
                         }
                     }
                     if let Some(notice) = self.session.take_checkpoint_notice() {
@@ -1930,10 +2115,10 @@ impl App {
                         {
                             self.push_user(display);
                         }
-                        self.start_next_queued_turn();
+                        self.start_next_queued_turn().await;
                         return Ok(());
                     }
-                    if self.start_next_queued_turn() {
+                    if self.start_next_queued_turn().await {
                         return Ok(());
                     }
                     self.announce_pending_approval();
@@ -1945,21 +2130,29 @@ impl App {
                 Ok(TurnEvent::Failed(err)) => {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
-                    if let Some(status) = self.program_status.as_mut() {
-                        status.error();
+                    if let Some(status) = self.reports.as_mut() {
+                        status.error(Some(&err));
                     }
                     self.push_system(format!("turn failed: {err}"));
-                    self.start_next_queued_turn();
+                    self.record_attention(
+                        format!("failure:{}", uuid::Uuid::new_v4()),
+                        "Turn failed",
+                        err.clone(),
+                        attention::Target::Recovery,
+                    );
+                    self.workflow.failure = Some(err);
+                    self.push_system("Open /recover to continue, change model, sign in, or inspect completed work.".into());
+                    self.start_next_queued_turn().await;
                     return Ok(());
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.finalize_compact_turn(CompactWorkOutcome::Failed);
                     self.finish_busy();
-                    if let Some(status) = self.program_status.as_mut() {
-                        status.error();
+                    if let Some(status) = self.reports.as_mut() {
+                        status.error(None);
                     }
-                    self.start_next_queued_turn();
+                    self.start_next_queued_turn().await;
                 }
             }
         }
@@ -1998,6 +2191,8 @@ impl App {
                 continue;
             }
             self.push_system(format!("question: {}", request.prompt));
+            self.dialog_scroll.jump_to_top();
+            self.dialog_answer_visible = true;
             self.pending_ask = Some(PendingAsk {
                 prompt: request.prompt,
                 placeholder: request.placeholder,
@@ -2009,29 +2204,8 @@ impl App {
                 custom: false,
                 reply: Some(request.reply),
             });
+            self.record_attention(format!("question:{}", uuid::Uuid::new_v4()), "Question needs an answer", "The conversation is waiting for your answer. Close this view to return to the question.".into(), attention::Target::Conversation);
             applied_ui_command = true;
-        }
-        if self.pending_ask.is_none()
-            && self.pending_sandbox_approval.is_none()
-            && let Ok((request, reply)) = self.sandbox_approval_rx.try_recv()
-        {
-            self.push_system(format!("approval needed: {}", request.reason));
-            self.lines.push(ChatLine {
-                author: Author::Tool,
-                text: request.command,
-            });
-            let scope = match request.scope {
-                crate::sandbox_approval::ApprovalScope::FullAccess => "danger-full-access",
-                crate::sandbox_approval::ApprovalScope::Sandboxed => {
-                    "this command inside the active sandbox"
-                }
-                crate::sandbox_approval::ApprovalScope::Memory => "durable memory changes",
-            };
-            self.push_system(format!(
-                "press y to approve {scope} once, a to approve {scope} for this session, n or Esc to deny"
-            ));
-            self.pending_sandbox_approval = Some(PendingSandboxApproval { reply });
-            return Ok(());
         }
         if applied_ui_command {
             return Ok(());
@@ -2054,6 +2228,9 @@ impl App {
 
         // 3a) drain finished models API fetches so an open picker refreshes.
         let mut applied_model_discovery = false;
+        if self.apply_web_setup_result() {
+            return Ok(());
+        }
         while let Ok(discovery) = self.models_rx.try_recv() {
             self.apply_model_discovery(discovery);
             applied_model_discovery = true;
@@ -2107,6 +2284,9 @@ impl App {
                         continue;
                     }
                     if self.render_mode.is_fullscreen()
+                        && self.pending_ask.is_none()
+                        && self.setup.is_none()
+                        && self.workflow.panel.is_none()
                         && self.handle_fullscreen_selection_key(&key)
                     {
                         continue;
@@ -2114,8 +2294,27 @@ impl App {
                     self.handle_key(key).await;
                 }
                 CrosstermEvent::Mouse(mouse) => {
+                    if self.question_mouse(mouse) {
+                        continue;
+                    }
                     let area = terminal.get_frame().area();
+                    if self.setup.is_some() {
+                        match mouse.kind {
+                            MouseEventKind::ScrollUp => self.scroll_dialog(KeyCode::PageUp),
+                            MouseEventKind::ScrollDown => self.scroll_dialog(KeyCode::PageDown),
+                            _ => {
+                                self.handle_setup_mouse(mouse, area, &mut *terminal).await;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.handle_workflow_mouse(mouse, area).await {
+                        continue;
+                    }
                     if self.render_mode.is_fullscreen() {
+                        if self.composer_mouse(mouse) {
+                            continue;
+                        }
                         if let Some(shape) = self.update_link_pointer(mouse) {
                             let _ = pointer::write(&mut std::io::stdout(), shape);
                         }
@@ -2135,6 +2334,8 @@ impl App {
                         return Ok(());
                     }
                 }
+                CrosstermEvent::FocusGained => self.attention.focus = Some(true),
+                CrosstermEvent::FocusLost => self.attention.focus = Some(false),
                 // Every paste takes the same route; the setup wizard is one
                 // more surface on it, not a case checked before routing.
                 CrosstermEvent::Paste(pasted) => self.handle_paste(pasted).await,
@@ -2191,6 +2392,16 @@ impl App {
         {
             Ok(replayed_lines) => self.lines.extend(replayed_lines),
             Err(err) => self.push_system(format!("load replayed transcript: {err}")),
+        }
+        self.startup.replayed_events = 0;
+        if let Some(recap) = self
+            .lines
+            .iter()
+            .rev()
+            .find(|line| line.author == Author::Assistant)
+            .map(|line| first_line(&line.text, 240))
+        {
+            self.push_system(format!("Resumed session. Last response: {recap}"));
         }
     }
 
@@ -2321,7 +2532,7 @@ impl App {
     /// Ownership comes from [`routing::InputSurfaces`] and delivery from
     /// tuika's [`Router`], the same pair [`handle_paste`](Self::handle_paste)
     /// uses, so a surface added here cannot be missed by another event kind.
-    /// That is how a paste used to reach the composer behind the sandbox
+    /// That is how a paste used to reach the composer behind the
     /// approval prompt: two chains, and only one of them knew about it.
     async fn handle_key(&mut self, key: KeyEvent) {
         let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) else {
@@ -2331,13 +2542,32 @@ impl App {
         };
 
         let surfaces = self.input_surfaces();
+        if matches!(surfaces.owner(&event), routing::ASK | routing::SETUP)
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            self.scroll_dialog(key.code);
+            return;
+        }
+        if matches!(surfaces.owner(&event), routing::ASK | routing::SETUP) {
+            self.dialog_manual_scroll = false;
+        }
+        if surfaces.owner(&event) == routing::SETUP
+            && !self.dialog_answer_visible
+            && !matches!(key.code, KeyCode::Esc)
+            && key.modifiers != KeyModifiers::CONTROL
+        {
+            return;
+        }
         // Reverse-history search owns the keyboard outright, Ctrl+C included,
         // which cancels the search rather than arming exit. So it runs ahead of
         // the global chord layer, and a keystroke inside it is not activity in
         // a running turn: it leaves that turn's Esc and Ctrl+C arming alone.
         // `Pre` is the router's first stage and no surface can outrank it, so
         // this one exception is spelled out here instead of declared.
-        let search_owns_keyboard = surfaces.owner(&event) == routing::HISTORY_SEARCH;
+        let search_owns_keyboard = matches!(
+            surfaces.owner(&event),
+            routing::HISTORY_SEARCH | routing::WORKFLOW
+        );
 
         if !search_owns_keyboard && self.busy && key.code != KeyCode::Esc {
             self.esc_pending_cancel = false;
@@ -2356,6 +2586,14 @@ impl App {
                 return InputOutcome::Ignored;
             }
             match self.dispatch_global_key(key) {
+                Some(action)
+                    if matches!(surfaces.owner(&event), routing::ASK | routing::SETUP)
+                        && !matches!(action, GlobalAction::Quit | GlobalAction::PasteImage)
+                        && !(surfaces.owner(&event) == routing::SETUP
+                            && matches!(action, GlobalAction::Interrupt)) =>
+                {
+                    InputOutcome::Ignored
+                }
                 Some(action) => {
                     deferred = self.run_global_action(action);
                     InputOutcome::Consumed
@@ -2373,8 +2611,8 @@ impl App {
             self.handle_search_key(key);
             InputOutcome::Consumed
         });
-        router.target_fn(routing::SANDBOX_APPROVAL, |_| {
-            self.handle_sandbox_approval_key(key);
+        router.target_fn(routing::WORKFLOW, |_| {
+            deferred = Some(Deferred::WorkflowKey(key));
             InputOutcome::Consumed
         });
         router.target_fn(routing::BACKGROUND_PANEL, |_| {
@@ -2382,7 +2620,7 @@ impl App {
             InputOutcome::Consumed
         });
         router.target_fn(routing::ASK, |_| {
-            self.handle_ask_key(key);
+            self.handle_ask_key(dialog_key(key));
             InputOutcome::Consumed
         });
         router.target_fn(routing::TURN_CANCEL, |_| {
@@ -2390,7 +2628,7 @@ impl App {
             InputOutcome::Consumed
         });
         router.target_fn(routing::SETUP, |_| {
-            deferred = Some(Deferred::SetupKey(key));
+            deferred = Some(Deferred::SetupKey(dialog_key(key)));
             InputOutcome::Consumed
         });
         router.target_fn(routing::COMPOSER, |_| {
@@ -2400,6 +2638,7 @@ impl App {
         router.finish();
 
         match deferred {
+            Some(Deferred::WorkflowKey(key)) => self.handle_workflow_key(key).await,
             Some(Deferred::SetupKey(key)) => self.handle_setup_key(key).await,
             Some(Deferred::BackgroundPanelKey(key)) => self.handle_background_panel_key(key).await,
             Some(Deferred::SubmitInput) => self.submit_input().await,
@@ -2411,8 +2650,8 @@ impl App {
     /// The modal state that decides input ownership, sampled for one event.
     fn input_surfaces(&self) -> routing::InputSurfaces {
         routing::InputSurfaces {
-            searching: self.history_search.is_some(),
-            awaiting_sandbox_approval: self.pending_sandbox_approval.is_some(),
+            workflow_focused: self.workflow.panel.is_some() && self.workflow.focused,
+            searching: self.history.is_searching(),
             // A manually opened/focused sidebar captures task navigation keys.
             // An automatically opened sidebar is passive and leaves the
             // composer live.
@@ -2428,9 +2667,25 @@ impl App {
     /// Run one global chord action, naming any follow-up work that must await.
     fn run_global_action(&mut self, action: GlobalAction) -> Option<Deferred> {
         match action {
+            GlobalAction::Prefix => {}
+            GlobalAction::Actions => self.open_workflow(workflow::WorkflowPanel::Actions),
+            GlobalAction::Find => self.open_workflow(workflow::WorkflowPanel::Search),
+            GlobalAction::Changes => self.open_workflow(workflow::WorkflowPanel::Changes),
+            GlobalAction::FocusWorkflow => {
+                if self.workflow.panel.is_some() {
+                    self.workflow.focused = !self.workflow.focused;
+                }
+            }
+            GlobalAction::Editor => {
+                if self.pending_ask.is_none() && self.setup.is_none() {
+                    self.workflow.editor_requested = true;
+                    self.should_quit = true;
+                }
+            }
             GlobalAction::ReverseSearch => self.history_search_start(),
             GlobalAction::Interrupt => self.handle_ctrl_c(),
             GlobalAction::Quit => {
+                self.close_workflow();
                 self.abort_codex_login();
                 self.abort_openrouter_login();
                 self.abort_mcp_login();
@@ -2448,40 +2703,24 @@ impl App {
         None
     }
 
-    /// Keyboard handling for the y/a/n sandbox approval prompt.
-    fn handle_sandbox_approval_key(&mut self, key: KeyEvent) {
-        let is_plain_character = matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                if let Some(pending) = self.pending_sandbox_approval.take() {
-                    let _ = pending
-                        .reply
-                        .send(crate::sandbox_approval::ApprovalDecision::ApproveOnce);
-                    self.push_system("approved".into());
-                }
-            }
-            KeyCode::Char('a') | KeyCode::Char('A') if is_plain_character => {
-                if let Some(pending) = self.pending_sandbox_approval.take() {
-                    let _ = pending
-                        .reply
-                        .send(crate::sandbox_approval::ApprovalDecision::ApproveForSession);
-                    self.push_system("approved for this session".into());
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.deny_pending_sandbox_approval();
-            }
-            _ => {}
-        }
-    }
-
     /// Keyboard handling for the composer, the surface under everything else.
     fn composer_key(&mut self, key: KeyEvent) -> Option<Deferred> {
         match key.code {
-            KeyCode::Enter => match self
-                .composer
-                .handle_enter(key.modifiers == KeyModifiers::SHIFT)
+            KeyCode::Char('@')
+                if key.modifiers.is_empty() && {
+                    let (row, col) = self.composer.cursor();
+                    self.composer
+                        .input()
+                        .text()
+                        .lines()
+                        .nth(row)
+                        .and_then(|line| line.chars().take(col).last())
+                        .is_none_or(char::is_whitespace)
+                } =>
             {
+                self.open_workflow(workflow::WorkflowPanel::Files)
+            }
+            KeyCode::Enter => match self.composer_enter(key.modifiers == KeyModifiers::SHIFT) {
                 InputOutcome::Submitted => return Some(Deferred::SubmitInput),
                 InputOutcome::Ignored
                 | InputOutcome::Consumed
@@ -2497,8 +2736,7 @@ impl App {
                     self.composer_edit_key(key);
                 }
             }
-            KeyCode::Up if self.try_history_prev() => {}
-            KeyCode::Down if self.try_history_next() => {}
+            KeyCode::Up | KeyCode::Down => self.composer_history_key(key),
             _ => {
                 self.composer_edit_key(normalize_printable_key(key));
             }
@@ -2509,10 +2747,8 @@ impl App {
     /// Resolve one crossterm key against the app-global [`keymap`](crate::tui::keymap),
     /// returning the [`GlobalAction`] to run when a global chord matches.
     ///
-    /// Every global binding is a single stroke, so the keymap never returns
-    /// `Pending` here; a non-match (`Unmatched`) — or a key that does not
-    /// translate to a `tuika` event, such as a release — yields `None` so the
-    /// key falls through to the composer and modal handlers below.
+    /// A sequence prefix is consumed without editing the draft. Unmatched
+    /// keys fall through to the composer or the owning modal surface.
     fn dispatch_global_key(&mut self, key: KeyEvent) -> Option<GlobalAction> {
         let tuika::Event::Key(translated) = tuika::translate_event(CrosstermEvent::Key(key))?
         else {
@@ -2520,11 +2756,42 @@ impl App {
         };
         match self.keymap.dispatch(translated) {
             Dispatch::Command(action) => Some(action),
-            Dispatch::Pending | Dispatch::Unmatched => None,
+            // A key the keymap used itself (it never enters a mode today, so
+            // this only guards future mode layers) must not reach the draft.
+            Dispatch::Pending | Dispatch::Consumed => Some(GlobalAction::Prefix),
+            Dispatch::Unmatched => None,
         }
     }
 
-    /// Feed one editing key to the composer. The tuika `TextInputState` handles
+    /// Full-screen mouse over the composer: click places the cursor, drag
+    /// selects, Shift+click extends, the wheel scrolls a tall draft. The
+    /// TextArea resolves cells against where it last drew and ignores events
+    /// outside it. Returns whether the composer took the event.
+    fn composer_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if self.setup.is_some()
+            || self.pending_ask.is_some()
+            || self.workflow.focused
+            || self.background_panel_focused
+        {
+            return false;
+        }
+        tuika::translate_event(CrosstermEvent::Mouse(mouse))
+            .is_some_and(|event| self.composer.handle(&event) != InputOutcome::Ignored)
+    }
+
+    /// Enter in the composer: submit, or with Shift a newline (the
+    /// `SubmitOnEnter` mode decides which).
+    fn composer_enter(&mut self, shift: bool) -> InputOutcome {
+        let enter = tuika::Event::Key(tuika::event::Key {
+            code: tuika::event::KeyCode::Enter,
+            ctrl: false,
+            alt: false,
+            shift,
+        });
+        self.composer.handle(&enter)
+    }
+
+    /// Feed one editing key to the composer. The tuika `TextAreaState` handles
     /// the event itself (component-driven input) after translation from crossterm.
     fn composer_edit_key(&mut self, key: KeyEvent) {
         if let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) {
@@ -2532,62 +2799,14 @@ impl App {
         }
     }
 
-    /// Whether pressing Up should recall an older prompt rather than move the
-    /// composer cursor. Recall only kicks in when the composer is empty, or when
-    /// an unmodified recalled entry is showing and the cursor sits on the first
-    /// line — so editing a multi-line prompt (or a fresh draft) never loses text
-    /// to an accidental recall. Mirrors Codex's line-boundary gating.
-    fn history_recall_prev_allowed(&self) -> bool {
-        let text = self.input_text();
-        if text.is_empty() {
-            return true;
+    /// Route Up/Down through tuika's `InputHistory`: from the composer's
+    /// first row Up recalls an older prompt (saving the draft), and from its
+    /// last row Down walks back to newer ones and finally the draft. Anywhere
+    /// else the key moves the cursor.
+    fn composer_history_key(&mut self, key: KeyEvent) {
+        if let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) {
+            let _ = self.history.handle(&mut self.composer, &event);
         }
-        match self.history.current_entry() {
-            Some(entry) if entry == text => self.composer_cursor_row() == 0,
-            _ => false,
-        }
-    }
-
-    /// Handle Up as history recall. Returns `true` when the key was consumed
-    /// (recall began, moved, or is parked at the oldest entry), `false` to let
-    /// the textarea move the cursor normally.
-    fn try_history_prev(&mut self) -> bool {
-        if !self.history_recall_prev_allowed() {
-            return false;
-        }
-        let current = self.input_text();
-        if let Some(entry) = self.history.navigate_up(&current) {
-            self.set_input_text(entry);
-            true
-        } else {
-            // No entries at all → let the textarea handle Up. Already browsing at
-            // the oldest entry → swallow the key so it doesn't move the cursor.
-            self.history.is_browsing()
-        }
-    }
-
-    /// Handle Down as history recall. Only active while browsing an unmodified
-    /// recalled entry with the cursor on the last line; otherwise the textarea
-    /// moves the cursor.
-    fn try_history_next(&mut self) -> bool {
-        if !self.history.is_browsing() {
-            return false;
-        }
-        let current = self.input_text();
-        match self.history.current_entry() {
-            Some(entry) if entry == current => {
-                let last_row = self.composer_line_count().saturating_sub(1);
-                if self.composer_cursor_row() != last_row {
-                    return false;
-                }
-            }
-            // The user edited the recalled entry; treat Down as normal movement.
-            _ => return false,
-        }
-        if let Some(text) = self.history.navigate_down(&current) {
-            self.set_input_text(text);
-        }
-        true
     }
 
     /// Open Ctrl+R reverse-history search from the idle composer. No-op while a
@@ -2597,132 +2816,41 @@ impl App {
             || self.setup.is_some()
             || self.background_panel_focused
             || self.pending_ask.is_some()
-            || self.history.is_empty()
+            || self.history.entries().is_empty()
         {
             return;
         }
-        self.history.reset_navigation();
-        self.history_search = Some(HistorySearch {
-            query: String::new(),
-            match_index: None,
-            saved_lines: self.composer_lines(),
+        let ctrl_r = tuika::Event::Key(tuika::event::Key {
+            code: tuika::event::KeyCode::Char('r'),
+            ctrl: true,
+            alt: false,
+            shift: false,
         });
-        // An empty query lands on the newest entry, so Ctrl+R immediately
-        // previews the last prompt — like a shell.
-        self.history_search_refresh();
+        let _ = self.history.handle(&mut self.composer, &ctrl_r);
     }
 
-    /// Keyboard handling while reverse search owns the composer.
+    /// Keyboard handling while reverse search owns the composer. tuika's
+    /// search takes Ctrl+R/Ctrl+S to step, Enter to keep the match, Esc or
+    /// Ctrl+G to restore the draft; any other key keeps the match and goes on
+    /// to the composer. Ctrl+C cancels too, rather than arming exit.
     fn handle_search_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char('r') if ctrl => self.history_search_cycle(),
-            // Ctrl+C / Ctrl+G / Esc abandon the search and restore the draft.
-            KeyCode::Char('c' | 'g') if ctrl => self.history_search_cancel(),
-            KeyCode::Esc => self.history_search_cancel(),
-            KeyCode::Enter => self.history_search_accept(),
-            KeyCode::Backspace => {
-                if let Some(search) = self.history_search.as_mut() {
-                    search.query.pop();
-                }
-                self.history_search_refresh();
-            }
-            KeyCode::Char(c) if !ctrl => {
-                if let Some(search) = self.history_search.as_mut() {
-                    search.query.push(c);
-                }
-                self.history_search_refresh();
-            }
-            // Ignore anything else so stray keys don't leak into the composer.
-            _ => {}
+        let key = if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())
+        } else {
+            key
+        };
+        if let Some(event) = tuika::translate_event(CrosstermEvent::Key(key)) {
+            let _ = self.history.handle(&mut self.composer, &event);
         }
-    }
-
-    /// Recompute the match from the newest entry for the current query and
-    /// preview it in the composer. Called after every query edit.
-    fn history_search_refresh(&mut self) {
-        let Some(search) = self.history_search.as_ref() else {
-            return;
-        };
-        let Some(newest) = self.history.newest_index() else {
-            return;
-        };
-        let hit = self.history.reverse_search(&search.query, newest);
-        self.apply_search_hit(hit);
-    }
-
-    /// Advance to the next older match for the current query (repeated Ctrl+R).
-    /// Holds on the current match when nothing older matches.
-    fn history_search_cycle(&mut self) {
-        let Some(search) = self.history_search.as_ref() else {
-            return;
-        };
-        let query = search.query.clone();
-        let start = match search.match_index {
-            Some(0) => return, // already at the oldest match
-            Some(i) => i - 1,
-            None => match self.history.newest_index() {
-                Some(n) => n,
-                None => return,
-            },
-        };
-        if let Some(hit) = self.history.reverse_search(&query, start) {
-            self.apply_search_hit(Some(hit));
-        }
-    }
-
-    /// Store the resolved match and mirror it into the composer (or clear the
-    /// composer when nothing matches).
-    fn apply_search_hit(&mut self, hit: Option<(usize, String)>) {
-        let Some(search) = self.history_search.as_mut() else {
-            return;
-        };
-        match hit {
-            Some((index, entry)) => {
-                search.match_index = Some(index);
-                self.set_input_text(entry);
-            }
-            None => {
-                search.match_index = None;
-                self.clear_composer_text();
-            }
-        }
-    }
-
-    /// Accept the current match: keep it in the composer and leave search mode
-    /// so the user can edit or submit. With no match, restore the saved draft.
-    fn history_search_accept(&mut self) {
-        let Some(search) = self.history_search.take() else {
-            return;
-        };
-        match search.match_index.and_then(|i| self.history.entry_at(i)) {
-            Some(entry) => {
-                let entry = entry.to_string();
-                self.set_input_text(entry);
-            }
-            None => self.restore_saved_input(search.saved_lines),
-        }
-    }
-
-    /// Abandon the search and restore the composer to its pre-search contents.
-    fn history_search_cancel(&mut self) {
-        if let Some(search) = self.history_search.take() {
-            self.restore_saved_input(search.saved_lines);
-        }
-    }
-
-    fn restore_saved_input(&mut self, lines: Vec<String>) {
-        self.set_input_text(lines.join("\n"));
     }
 
     /// Snapshot of the active reverse search for rendering, if any.
     pub(crate) fn history_search_view(&self) -> Option<HistorySearchView> {
-        self.history_search
-            .as_ref()
-            .map(|search| HistorySearchView {
-                query: search.query.clone(),
-                matched: search.match_index.is_some(),
-            })
+        self.history.search_query().map(|query| HistorySearchView {
+            query: query.to_string(),
+            matched: !self.history.search_failed(),
+        })
     }
 
     fn suggestions(&self) -> Vec<CommandSuggestion> {
@@ -2748,24 +2876,26 @@ impl App {
         self.composer_lines().into_iter().next().unwrap_or_default()
     }
 
-    // ---- composer read/write surface (over the shared `TextInputState`) --------
+    // ---- composer read/write surface (over the shared `TextAreaState`) ---------
 
-    fn input_text(&self) -> String {
-        self.composer.text()
-    }
-
-    /// The composer's logical lines.
-    fn composer_lines(&self) -> Vec<String> {
+    /// The composer's chips as `(label, content)`, in reading order: long
+    /// pastes and attached files or diffs, which submit as their content.
+    fn attached_pastes(&self) -> Vec<(String, String)> {
         self.composer
-            .text()
-            .split('\n')
-            .map(str::to_string)
+            .chips()
+            .into_iter()
+            .map(|(_, chip)| (chip.label.clone(), chip.content.clone()))
             .collect()
     }
 
-    /// The composer cursor's logical row (line index).
-    fn composer_cursor_row(&self) -> usize {
-        self.composer.cursor().0
+    /// The composer text as drawn: each chip shown as its label.
+    fn input_text(&self) -> String {
+        self.composer.display_text()
+    }
+
+    /// The composer's logical lines, as drawn.
+    fn composer_lines(&self) -> Vec<String> {
+        self.input_text().split('\n').map(str::to_string).collect()
     }
 
     fn set_input_text(&mut self, text: String) {
@@ -2774,21 +2904,23 @@ impl App {
         self.composer.set_text(&text);
     }
 
-    /// Clear the composer text (only) to a single empty line, leaving pending
-    /// pastes intact — used by reverse-search's "no match" state.
-    fn clear_composer_text(&mut self) {
-        self.composer.clear();
-    }
-
+    /// Clear the composer, chips included, and its undo history: a submitted
+    /// prompt is not something Ctrl+Z should bring back into the next one.
     fn reset_input(&mut self) {
-        self.clear_composer_text();
-        self.pending_pastes.clear();
+        self.composer.clear();
+        self.composer.clear_history();
     }
 
     fn input_height(&self, input_width: u16) -> u16 {
-        self.composer
-            .visual_height(input_width)
-            .clamp(1, MAX_INPUT_HEIGHT)
+        use tuika::View;
+        let theme = crate::tui::fullscreen::yolop_theme();
+        let rows = tuika::components::TextArea::new(&self.composer)
+            .measure(
+                tuika::geometry::Size::new(input_width.max(1), u16::MAX),
+                &tuika::RenderCtx::new(&theme),
+            )
+            .height;
+        rows.clamp(1, MAX_INPUT_HEIGHT)
     }
 
     /// Deliver pasted text, from a bracketed paste or from Ctrl+V, to whichever
@@ -2798,7 +2930,7 @@ impl App {
     /// mirror [`handle_key`](Self::handle_key) by hand and drifted anyway,
     /// twice: an overlay-bound paste landing in the composer behind it is how a
     /// pasted credential ended up sitting in the input once an extension prompt
-    /// closed, and the chain never grew the sandbox-approval branch its
+    /// closed, and the chain never grew the approval-prompt branch its
     /// counterpart had. Both surfaces now come from one shared
     /// [`routing::InputSurfaces`] table, so there is no second copy to drift.
     async fn handle_paste(&mut self, pasted: String) {
@@ -2817,6 +2949,11 @@ impl App {
             return;
         }
 
+        // A paste ends a reverse search on its match, then lands in the
+        // composer like any other paste (tuika's `InputHistory` rule).
+        if self.history.is_searching() {
+            self.history.reset();
+        }
         let event = tuika::Event::Paste(pasted.clone());
         let focus = self.input_surfaces().focus(&event);
         // The setup wizard's handler awaits, so its stage names the text and
@@ -2824,13 +2961,11 @@ impl App {
         let mut deferred_setup = None;
         let mut router = Router::new(&focus, &event);
 
-        router.target_fn(routing::HISTORY_SEARCH, |_| {
-            self.handle_search_paste(&pasted);
+        router.target_fn(routing::HISTORY_SEARCH, |_| InputOutcome::Consumed);
+        router.target_fn(routing::WORKFLOW, |_| {
+            self.workflow_paste(&pasted);
             InputOutcome::Consumed
         });
-        // A prompt that reads single keystrokes has nowhere to put pasted text.
-        // It still owns the event, so the surface underneath never sees it.
-        router.target_fn(routing::SANDBOX_APPROVAL, |_| InputOutcome::Consumed);
         router.target_fn(routing::BACKGROUND_PANEL, |_| InputOutcome::Consumed);
         router.target_fn(routing::ASK, |_| {
             self.handle_ask_paste(&pasted);
@@ -2851,22 +2986,11 @@ impl App {
         }
     }
 
-    /// Insert a paste into the composer, attaching it as a placeholder when it
-    /// is large enough that inlining it would bury the prompt.
+    /// Insert a paste into the composer. A paste long enough to bury the
+    /// prompt becomes a `[Pasted N chars]` chip that submits in full.
     fn composer_paste(&mut self, pasted: &str) {
         self.esc_pending_cancel = false;
-
-        if crate::tui::input::paste_attachment::is_large_paste(pasted) {
-            let char_count = pasted.chars().count();
-            let placeholder = crate::tui::input::paste_attachment::next_large_paste_placeholder(
-                char_count,
-                &self.pending_pastes,
-            );
-            self.composer_insert_str(&placeholder);
-            self.pending_pastes.push((placeholder, pasted.to_string()));
-        } else {
-            self.composer_insert_str(pasted);
-        }
+        self.composer.paste(pasted);
     }
 
     /// Insert a string at the composer cursor (honoring embedded newlines).
@@ -2930,19 +3054,15 @@ impl App {
         let _ = ask.value.handle(&tuika::Event::Paste(pasted.to_string()));
     }
 
-    /// Insert pasted text into the reverse-history search query and re-match.
-    /// The query is one line, so line boundaries become spaces.
-    fn handle_search_paste(&mut self, pasted: &str) {
-        let Some(search) = self.history_search.as_mut() else {
-            return;
-        };
-        search.query.push_str(&pasted.replace('\n', " "));
-        self.history_search_refresh();
-    }
-
     /// Keyboard handling while an extension `ui/ask` prompt is open: edit the
     /// answer, Enter to submit, Esc to cancel.
     fn handle_ask_key(&mut self, key: KeyEvent) {
+        if !self.dialog_answer_visible
+            && key.code != KeyCode::Esc
+            && !(key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
+        {
+            return;
+        }
         let Some(ask) = self.pending_ask.as_mut() else {
             return;
         };
@@ -3022,6 +3142,9 @@ impl App {
 
     /// Deliver an answer to the extension and close the prompt.
     fn resolve_ask(&mut self, answer: crate::tui::host_ui::AskAnswer) {
+        self.attention
+            .items
+            .retain(|notice| !notice.key.starts_with("question:"));
         if let Some(mut ask) = self.pending_ask.take() {
             let shown = if answer.cancelled {
                 "(cancelled)".to_string()
@@ -3038,28 +3161,36 @@ impl App {
         }
     }
 
-    fn deny_pending_sandbox_approval(&mut self) {
-        if let Some(pending) = self.pending_sandbox_approval.take() {
-            let _ = pending
-                .reply
-                .send(crate::sandbox_approval::ApprovalDecision::Deny);
-            self.push_system("denied".into());
-        }
-    }
-
     async fn submit_input(&mut self) {
         let raw = self.input_text();
-        crate::tui::input::paste_attachment::prune_pending_pastes(&raw, &mut self.pending_pastes);
-        let pending_pastes = std::mem::take(&mut self.pending_pastes);
-        let expanded =
-            crate::tui::input::paste_attachment::expand_pending_pastes(&raw, &pending_pastes);
+        if self.busy
+            && raw
+                .trim()
+                .strip_prefix('/')
+                .and_then(|command| command.split_whitespace().next())
+                .is_some_and(workflow::is_local_view_command)
+        {
+            self.reset_input();
+            self.handle_command(raw.trim().trim_start_matches('/'))
+                .await;
+            return;
+        }
+        // Chips (long pastes, attached files and diffs) expand to their
+        // content in what is sent; the transcript shows their labels.
+        let expanded = self.composer.text();
         self.reset_input();
         let text = expanded.trim().to_string();
         let display_text = raw.trim().to_string();
         // Record what the user typed (including slash/bang commands) for
-        // shell-style Up/Down recall. Uses the pre-expansion display text so
-        // paste placeholders recall as the user saw them.
-        self.history.record(&display_text);
+        // shell-style Up/Down recall. A recalled entry has no chips, so it
+        // records the expanded text: a label alone would recall as nothing.
+        // A prompt past the cap (a large paste) is not recorded, so the
+        // append-only history file, reread at startup, stays small.
+        if text.len() <= MAX_HISTORY_ENTRY_BYTES {
+            self.history.push(&text);
+        } else {
+            self.history.reset();
+        }
         if !self.busy {
             if let Some(command) = parse_bang_shell_command(&text) {
                 if command.is_empty() {
@@ -3086,12 +3217,23 @@ impl App {
         self.awaiting_approval = None;
         self.push_user(display.clone());
         let images = std::mem::take(&mut self.pending_images);
-        if self.busy {
+        if self.busy || !self.queued_messages.is_empty() {
             self.queued_messages.push_back(QueuedMessage {
+                id: everruns_contracts::typed_id::MessageId::new(),
+                expected_turn: None,
+                last_error: None,
+                input: None,
                 prompt: text,
                 display,
                 images,
             });
+            if self.busy {
+                if let Err(error) = self.steer_queued_messages().await {
+                    self.queued_input_error(error);
+                }
+            } else {
+                self.start_next_queued_turn().await;
+            }
         } else {
             self.start_turn_with_images(text, images);
         }
@@ -3242,7 +3384,7 @@ impl App {
             return;
         }
         if task.kind == everruns_core::session_task::TASK_KIND_MONITOR {
-            match crate::capabilities::session_tasks_override::cancel_monitor_task(
+            match crate::capabilities::monitor_cancel::cancel_monitor_task(
                 &task,
                 self.task_registry.as_ref(),
                 self.task_schedule_store.as_ref(),
@@ -3350,6 +3492,10 @@ impl App {
             .find(|c| c.name == name)
             .cloned()
         {
+            if name == "btw" {
+                self.ask_side_question(arg);
+                return;
+            }
             self.invoke_capability_command(descriptor, arg.to_string())
                 .await;
         } else {
@@ -3385,6 +3531,9 @@ impl App {
         let clearing = matches!(&command, UiCommand::ClearTranscript);
         let start = self.lines.len();
         match command {
+            UiCommand::OpenWorkflow { panel } => self.open_workflow(panel),
+            UiCommand::AttachFile { reference } => self.attach_file(reference),
+            UiCommand::SetReviewBase { reference } => self.set_review_base(reference),
             UiCommand::ShowHelp => self.show_help(),
             UiCommand::ShowTools => self.show_tools().await,
             UiCommand::ManageMcp { arg } => self.manage_mcp_command(arg.as_deref()).await,
@@ -3418,6 +3567,10 @@ impl App {
                 Some(provider) => {
                     self.start_setup_for_provider(&provider, reauthenticate)
                         .await;
+                }
+                None if reauthenticate => {
+                    let current = self.current_provider_name();
+                    self.start_setup_for_provider(&current, true).await;
                 }
                 None => self.start_setup(),
             },
@@ -3465,7 +3618,7 @@ impl App {
     }
 
     async fn set_extension_active(&mut self, capability_id: &str, name: &str, activate: bool) {
-        // enable_extension/disable_extension already persisted the setting;
+        // `yolop extensions enable`/`disable` already persisted the setting;
         // here we apply it to the running session so it takes effect on the
         // next turn (EVE-795) rather than only next start.
         // An extension installed during this session is absent from the
@@ -3531,18 +3684,24 @@ impl App {
 
     async fn manage_mcp_command(&mut self, raw: Option<&str>) {
         let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            if self.startup.mcp_server_names.is_empty() {
+            let blocked_workspace = self.blocked_workspace_mcp_stdio();
+            if self.startup.mcp_server_names.is_empty() && blocked_workspace.is_empty() {
                 let global = crate::config::mcp::global_mcp_config_path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "the yolop config dir".to_string());
                 self.push_system(format!(
                     "no MCP servers configured (add them with `/mcp add`, `yolop mcp add`, .mcp.json in the workspace root, or {global})"
                 ));
+            } else if self.startup.mcp_server_names.is_empty() {
+                self.push_system("active MCP servers: none".into());
             } else {
                 self.push_system(format!(
                     "active MCP servers: {}",
                     self.startup.mcp_server_names.join(", ")
                 ));
+            }
+            for line in blocked_workspace {
+                self.push_system(line);
             }
             match self.session.mcp_readiness().await {
                 Ok(statuses) => {
@@ -3911,6 +4070,14 @@ impl App {
         applied
     }
 
+    fn blocked_workspace_mcp_stdio(&self) -> Vec<String> {
+        crate::config::mcp::McpConfigStore::default_for_workspace(&self.startup.workspace_root)
+            .blocked_workspace_stdio()
+            .into_iter()
+            .map(|name| crate::config::mcp::workspace_stdio_diagnostic(&name))
+            .collect()
+    }
+
     /// Apply the on-disk MCP config to the live session and report the active
     /// set. `prelude`, when set, is printed first (e.g. the mutation summary).
     async fn reload_mcp_and_report(&mut self, prelude: Option<String>) {
@@ -3927,6 +4094,9 @@ impl App {
                         "active MCP servers: {}",
                         self.startup.mcp_server_names.join(", ")
                     ));
+                }
+                for line in self.blocked_workspace_mcp_stdio() {
+                    self.push_system(line);
                 }
             }
             Err(error) => self.push_system(format!("failed to reload MCP servers: {error}")),
@@ -3949,7 +4119,7 @@ impl App {
         help.push_str("\n\n## Keyboard shortcuts\n");
         for shortcut in help_shortcut_lines() {
             help.push_str("\n- ");
-            help.push_str(shortcut);
+            help.push_str(&shortcut);
         }
 
         help.push_str(
@@ -4017,6 +4187,7 @@ impl App {
             };
             match action {
                 StatusAction::ToggleLayout => self.set_status_layout(None),
+                StatusAction::OpenProvider => self.start_setup(),
                 StatusAction::OpenModel => self.start_model_setup(),
                 StatusAction::OpenEffort => self.start_effort_setup(""),
                 StatusAction::OpenBackground => {
@@ -4070,7 +4241,19 @@ impl App {
     }
 
     fn handle_ctrl_c(&mut self) {
-        if !self.input_text().trim().is_empty() {
+        // With text selected in the composer, Ctrl+C copies it (OSC 52), the
+        // way it does in an editor, instead of clearing the draft or arming exit.
+        if let Some(selected) = self.composer.selected_text() {
+            if self.native_progress
+                && let Err(error) = tuika::term::clipboard::write(&mut std::io::stdout(), &selected)
+            {
+                tracing::warn!("copying the composer selection failed: {error}");
+            }
+            self.composer.clear_selection();
+            self.disarm_ctrl_c_pending_exit();
+            return;
+        }
+        if self.setup.is_none() && !self.input_text().trim().is_empty() {
             self.reset_input();
             self.disarm_ctrl_c_pending_exit();
             return;
@@ -4104,13 +4287,12 @@ impl App {
 
     fn cancel_current_turn(&mut self) {
         self.esc_pending_cancel = false;
+        self.turn_steering = None;
         if let Some(cancel) = self.turn_cancel.take() {
             let _ = cancel.send(());
+            self.turn_cancel_requested = true;
             self.turn_activity = Some("cancelling".into());
-            if let Some(turn_index) = self.active_compact_turn {
-                self.compact_turns[turn_index].cancel_requested = true;
-                self.update_compact_activity("Cancelling");
-            }
+            self.update_compact_activity("Cancelling");
             self.stream_preview = None;
         }
     }
@@ -4119,24 +4301,121 @@ impl App {
         self.busy = false;
         self.busy_frame = 0;
         self.turn_activity = None;
+        // Progress belongs to the turn that wrote the todos; the next turn
+        // reports none until it updates the list.
+        self.todo_progress = None;
         self.turn_started_at = None;
         self.stream_preview = None;
         self.rx = None;
         self.turn_cancel = None;
-        if self.native_progress {
-            self.term_progress.clear();
-        }
+        self.turn_cancel_requested = false;
+        self.turn_steering = None;
         self.esc_pending_cancel = false;
     }
 
-    /// Start the oldest steering message after the active turn has fully
-    /// settled. One runtime turn runs at a time; later messages remain queued.
-    fn start_next_queued_turn(&mut self) -> bool {
-        let Some(message) = self.queued_messages.pop_front() else {
-            return false;
+    fn queued_input_error(&mut self, error: impl std::fmt::Display) {
+        let error = error.to_string();
+        if let Some(message) = self.queued_messages.front_mut()
+            && message.last_error.as_deref() != Some(error.as_str())
+        {
+            message.last_error = Some(error.clone());
+            self.push_system(format!("Message remains queued: {error}"));
+        }
+    }
+
+    fn queued_input(&mut self) -> everruns_core::InputMessage {
+        let message = self.queued_messages.front_mut().expect("queued input");
+        message
+            .input
+            .get_or_insert_with(|| {
+                self.session
+                    .queued_input(message.prompt.clone(), message.images.clone())
+            })
+            .clone()
+    }
+
+    async fn steer_queued_messages(&mut self) -> Result<()> {
+        use crate::runtime::session::QueuedInputState;
+        let Some(target) = self
+            .turn_steering
+            .clone()
+            .filter(|_| self.turn_cancel.is_some())
+        else {
+            return Ok(());
         };
-        self.start_turn_with_images(message.prompt, message.images);
-        true
+        while let Some(message) = self.queued_messages.front() {
+            let id = message.id;
+            match self.session.queued_input_state(id).await? {
+                QueuedInputState::Pending => return Ok(()),
+                QueuedInputState::Assigned(assignment) => {
+                    if assignment.steered && Some(assignment.turn_id) == message.expected_turn {
+                        self.queued_messages.pop_front();
+                        self.push_system("Steering received for the active turn.".into());
+                        continue;
+                    }
+                    return Ok(());
+                }
+                QueuedInputState::Missing => {}
+            }
+            let Some(active) = self.session.active_turn_for(&target).await? else {
+                return Ok(());
+            };
+            let message = self.queued_messages.front_mut().expect("queued input");
+            if message
+                .expected_turn
+                .is_some_and(|expected| expected != active)
+            {
+                return Ok(());
+            }
+            message.expected_turn = Some(active);
+            let input = self.queued_input();
+            self.session.admit_queued_input(id, input).await?;
+        }
+        Ok(())
+    }
+
+    async fn start_next_queued_turn(&mut self) -> bool {
+        use crate::runtime::session::QueuedInputState;
+        while let Some(message) = self.queued_messages.front() {
+            let id = message.id;
+            let state = match self.session.queued_input_state(id).await {
+                Ok(state) => state,
+                Err(error) => {
+                    self.queued_input_error(error);
+                    return false;
+                }
+            };
+            if let QueuedInputState::Assigned(assignment) = &state
+                && assignment.steered
+                && Some(assignment.turn_id) == message.expected_turn
+            {
+                self.queued_messages.pop_front();
+                self.push_system("Steering received for the active turn.".into());
+                continue;
+            }
+            // Preflight only new admissions. Engine-owned work must remain
+            // observable even if the current provider selection later changes.
+            if matches!(state, QueuedInputState::Missing) {
+                if let Err(error) = self.session.prepare_queued_turn().await {
+                    self.queued_input_error(error);
+                    return false;
+                }
+                let input = self.queued_input();
+                if let Err(error) = self.session.admit_queued_input(id, input).await {
+                    self.queued_input_error(error);
+                    return false;
+                }
+            }
+            let message = self
+                .queued_messages
+                .pop_front()
+                .expect("admitted queued input");
+            self.prepare_turn(&message.prompt);
+            let handle = self.session.observe_admission(id);
+            self.begin_turn(handle, None);
+            return true;
+        }
+        false
     }
 
     /// The engine reviewed the finished turn and continued it while work
@@ -4163,7 +4442,7 @@ impl App {
                 crate::session_state::task_completion::has_pending_execution(&tasks)
             });
         if crate::session_state::task_completion::ended_blocked(&events, &result, background) {
-            if let Some(status) = self.program_status.as_mut() {
+            if let Some(status) = self.reports.as_mut() {
                 status.blocked_question();
             }
             self.session
@@ -4201,7 +4480,40 @@ impl App {
 
         match descriptor.source {
             CommandSource::System => {
-                if descriptor.name == "setup" && trimmed.is_empty() {
+                if descriptor.name == "setup" && matches!(trimmed, "web" | "login local_setup_page")
+                {
+                    self.open_web_setup().await;
+                    return;
+                }
+                if descriptor.name == "setup"
+                    && (trimmed == "login" || trimmed.starts_with("login "))
+                {
+                    let provider = trimmed.strip_prefix("login").unwrap_or_default().trim();
+                    let current = self.current_provider_name();
+                    self.start_setup_for_provider(
+                        if provider.is_empty() {
+                            &current
+                        } else {
+                            provider
+                        },
+                        true,
+                    )
+                    .await;
+                    return;
+                }
+                if descriptor.name == "provider"
+                    && !trimmed.is_empty()
+                    && !trimmed.contains(char::is_whitespace)
+                {
+                    self.start_setup_for_provider(trimmed, false).await;
+                    return;
+                }
+                if descriptor.name == "logout"
+                    || (descriptor.name == "setup" && trimmed.starts_with("logout"))
+                {
+                    self.model_catalog.clear();
+                }
+                if matches!(descriptor.name.as_str(), "setup" | "provider") && trimmed.is_empty() {
                     self.start_setup();
                     return;
                 }
@@ -4255,11 +4567,14 @@ impl App {
         handle: crate::runtime::session::TurnHandle,
         activity: Option<String>,
     ) {
-        if let Some(status) = self.program_status.as_mut() {
+        self.workflow.phase = workflow_presentation::ExecutionPhase::Thinking;
+        self.workflow.failure = None;
+        if let Some(status) = self.reports.as_mut() {
             status.working();
         }
         self.rx = Some(handle.events);
         self.turn_cancel = Some(handle.cancel);
+        self.turn_steering = handle.steering;
         self.esc_pending_cancel = false;
         self.busy = true;
         self.turn_activity = activity;
@@ -4270,11 +4585,6 @@ impl App {
             self.update_compact_activity(&activity);
         }
         self.stream_preview = None;
-        if self.native_progress {
-            // Turn length is unknown, so show the terminal's busy/indeterminate
-            // indicator until the turn completes.
-            self.term_progress.indeterminate();
-        }
     }
 
     fn start_turn(&mut self, prompt: String) {
@@ -4380,10 +4690,8 @@ fn command_suggestions(
         });
     }
 
-    // Keep the dropdown bounded but large enough to show every built-in
-    // command (10 client commands + capability commands like /setup) for a
-    // bare `/`, so none is hidden behind the cap.
-    out.truncate(12);
+    // Keep completions bounded; the action palette searches the full registry.
+    out.truncate(32);
     out
 }
 
@@ -4503,14 +4811,33 @@ fn help_command_line(descriptor: &CommandDescriptor) -> String {
     format!("`{usage}`: {}", descriptor.description)
 }
 
-fn help_shortcut_lines() -> [&'static str; 5] {
-    [
-        "Send and edit: `Enter` send, `Shift-Enter` newline, `Tab` complete commands and `@files`, `↑`/`↓` history, `Ctrl+R` search",
-        "Paste and inspect: `Ctrl+V` paste image/text, `Ctrl+B` activity, `!<cmd>` shell alias",
-        "Exit: `Ctrl-C` twice or `Ctrl-D`",
-        "While busy: type and `Enter` to queue, `Esc` twice to cancel the turn",
-        "Scroll: use terminal scrollback; there are no in-app page keys",
-    ]
+fn dialog_key(key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+    } else {
+        key
+    }
+}
+
+fn help_shortcut_lines() -> Vec<String> {
+    let mut lines: Vec<_> = global_keymap()
+        .hints()
+        .iter()
+        .map(|hint| {
+            format!(
+                "`{}`: {}",
+                hint.keys,
+                hint.label.as_deref().unwrap_or("action")
+            )
+        })
+        .collect();
+    lines.extend([
+        "Enter sends a prompt, or steers the active turn. Shift-Enter adds a newline; Tab completes commands and @files.".into(),
+        "Esc closes the visible dialog. In the composer, press Esc twice to cancel the turn. Ctrl+C cancels a dialog or interrupts. Exit: `Ctrl+C` twice or `Ctrl+D`.".into(),
+        "Fullscreen: PageUp/PageDown scroll the transcript. In a panel they scroll its detail. Inline: use terminal scrollback for published history.".into(),
+        "Up/Down recalls prompts in the composer and selects rows in a focused picker. !<command> runs a shell command.".into(),
+    ]);
+    lines
 }
 
 fn capability_command_usage_with_prefix(descriptor: &CommandDescriptor, prefix: &str) -> String {
@@ -6260,10 +6587,6 @@ flowchart TD
                 author: Author::Stderr,
                 text: "stderr: permission denied for a deliberately-long-path".into(),
             },
-            ChatLine {
-                author: Author::Sandbox,
-                text: "native sandbox likely blocked this operation".into(),
-            },
         ];
 
         for width in [12, 16, 24, 40, 80] {
@@ -6443,10 +6766,14 @@ flowchart TD
 
     fn presentation_state_idle() -> PresentationState {
         PresentationState {
+            command_prefix: false,
+            draft_attachments: 0,
+            attention_unread: 0,
+            changes_open: false,
+            failure_available: false,
             startup: StartupPresentation {
                 workspace: "/work/yolop".to_string(),
                 repository: None,
-                safety_warning: None,
             },
             stream_preview: None,
             busy: false,
@@ -7346,10 +7673,10 @@ flowchart TD
             .collect()
     }
 
-    struct TestApp {
-        app: App,
-        _workspace: tempfile::TempDir,
-        _sessions: tempfile::TempDir,
+    pub(super) struct TestApp {
+        pub(super) app: App,
+        pub(super) _workspace: tempfile::TempDir,
+        pub(super) _sessions: tempfile::TempDir,
     }
 
     /// The pause has to survive the trip from the tool to the screen. Upstream's
@@ -7543,22 +7870,38 @@ flowchart TD
         assert_eq!(plain.app.background_panel, None);
     }
 
-    async fn app_with_llmsim() -> TestApp {
+    pub(super) async fn app_with_llmsim() -> TestApp {
+        app_with_llmsim_options(crate::runtime::BuildOptions::default()).await
+    }
+
+    pub(super) async fn app_with_llmsim_options(
+        mut options: crate::runtime::BuildOptions,
+    ) -> TestApp {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let settings = std::sync::Arc::new(crate::config::SettingsStore::open(
             sessions.path().join("settings.toml"),
         ));
+        settings.mock_catalog(
+            "openai",
+            &[
+                "gpt-6.2-sol",
+                "gpt-6-luna",
+                "gpt-5.4",
+                "gpt-5.4-mini",
+                "gpt-5.5",
+                "gpt-5.6-sol",
+            ],
+        );
+        settings.mock_catalog("custom", &["qwen3-coder"]);
+        options.client_commands = true;
         let runtime = crate::runtime::build_with_options(
             workspace.path().to_path_buf(),
             crate::runtime::ProviderChoice::Sim,
             None,
             sessions.path().to_path_buf(),
             settings,
-            crate::runtime::BuildOptions {
-                client_commands: true,
-                ..crate::runtime::BuildOptions::default()
-            },
+            options,
         )
         .await
         .expect("build llmsim runtime");
@@ -7569,47 +7912,6 @@ flowchart TD
             app,
             _workspace: workspace,
             _sessions: sessions,
-        }
-    }
-
-    #[tokio::test]
-    async fn sandbox_approval_can_be_granted_for_the_session() {
-        let mut test = app_with_llmsim().await;
-        let (reply, answer) = oneshot::channel();
-        test.app.pending_sandbox_approval = Some(PendingSandboxApproval { reply });
-
-        test.app
-            .handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty()))
-            .await;
-
-        assert_eq!(
-            answer.await.unwrap(),
-            crate::sandbox_approval::ApprovalDecision::ApproveForSession
-        );
-        assert!(test.app.pending_sandbox_approval.is_none());
-        assert!(test.app.lines.iter().any(|line| {
-            line.author == Author::System && line.text == "approved for this session"
-        }));
-    }
-
-    #[tokio::test]
-    async fn modified_a_does_not_grant_sandbox_approval_for_the_session() {
-        let mut test = app_with_llmsim().await;
-
-        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
-            let (reply, mut answer) = oneshot::channel();
-            test.app.pending_sandbox_approval = Some(PendingSandboxApproval { reply });
-
-            test.app
-                .handle_key(KeyEvent::new(KeyCode::Char('a'), modifiers))
-                .await;
-
-            assert!(test.app.pending_sandbox_approval.is_some());
-            assert!(matches!(
-                answer.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
-            test.app.pending_sandbox_approval = None;
         }
     }
 
@@ -8003,7 +8305,7 @@ flowchart TD
             ],
         };
 
-        let lines = render::activity_rail_lines(&rail, None, 38);
+        let lines = render::activity_rail_lines(&rail, None, 38, 0);
         let lead = &lines[1];
         let worker = &lines[2];
         assert_eq!(lead.spans[3].style.fg, Some(ACCENT_GOLD));
@@ -8161,21 +8463,14 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn presentation_state_exposes_sandbox_and_hard_approval_matrix() {
+    async fn presentation_state_exposes_the_approval_mode() {
         let test = app_with_llmsim().await;
         test.app
             .settings
-            .set_sandbox_mode(crate::config::SandboxMode::ReadOnly)
-            .unwrap();
-        test.app
-            .settings
-            .set_approval_policy(crate::config::ApprovalPolicy::Never)
+            .set_approval_mode(crate::config::ApprovalMode::Protective)
             .unwrap();
 
-        assert_eq!(
-            test.app.presentation_state().approval_mode,
-            "normal · read-only · never"
-        );
+        assert_eq!(test.app.presentation_state().approval_mode, "protective");
     }
 
     #[test]
@@ -8207,12 +8502,12 @@ flowchart TD
         /// because terminal-side commands now take effect asynchronously via
         /// the host UI channel rather than synchronously inside
         /// `handle_command`.
-        async fn dispatch_command_for_test(&mut self, cmd: &str) {
+        pub(super) async fn dispatch_command_for_test(&mut self, cmd: &str) {
             self.handle_command(cmd).await;
             self.pump_ui_commands_for_test().await;
         }
 
-        async fn pump_ui_commands_for_test(&mut self) {
+        pub(super) async fn pump_ui_commands_for_test(&mut self) {
             while let Ok(request) = self.ui_rx.try_recv() {
                 let messages = self.apply_ui_command(request.command).await;
                 if let Some(reply) = request.reply {
@@ -8223,11 +8518,14 @@ flowchart TD
 
         /// Drain turn events the way [`App::run_loop_iteration`] does until
         /// the background turn finishes or the deadline passes.
-        async fn pump_turn_until_idle_for_test(&mut self) {
+        pub(super) async fn pump_turn_until_idle_for_test(&mut self) {
             use std::time::Duration;
 
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             while self.busy {
+                if let Err(error) = self.steer_queued_messages().await {
+                    self.queued_input_error(error);
+                }
                 if tokio::time::Instant::now() >= deadline {
                     panic!(
                         "turn did not complete within 15s: busy={} lines={:?}",
@@ -8252,10 +8550,7 @@ flowchart TD
                             self.context_used_tokens = Some(used);
                         }
                         Ok(TurnEvent::Done { success, .. }) => {
-                            let cancelled = self
-                                .active_compact_turn
-                                .and_then(|index| self.compact_turns.get(index))
-                                .is_some_and(|turn| turn.cancel_requested);
+                            let cancelled = self.turn_cancel_requested && !success;
                             let outcome = if cancelled {
                                 CompactWorkOutcome::Cancelled
                             } else if !success {
@@ -8265,19 +8560,19 @@ flowchart TD
                             };
                             self.finalize_compact_turn(outcome);
                             self.finish_busy();
-                            self.start_next_queued_turn();
+                            self.start_next_queued_turn().await;
                         }
                         Ok(TurnEvent::Failed(err)) => {
                             self.finalize_compact_turn(CompactWorkOutcome::Failed);
                             self.finish_busy();
                             self.push_system(format!("turn failed: {err}"));
-                            self.start_next_queued_turn();
+                            self.start_next_queued_turn().await;
                         }
                         Err(mpsc::error::TryRecvError::Empty) => {}
                         Err(mpsc::error::TryRecvError::Disconnected) => {
                             self.finalize_compact_turn(CompactWorkOutcome::Failed);
                             self.finish_busy();
-                            self.start_next_queued_turn();
+                            self.start_next_queued_turn().await;
                         }
                     }
                 }
@@ -8776,40 +9071,6 @@ flowchart TD
         );
     }
 
-    /// The divergence that motivated routing every event kind through one
-    /// ownership table: the approval prompt captured keys but not pastes, so
-    /// pasted text landed in the composer behind an open dialog and went out
-    /// with the next prompt the user submitted.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn paste_does_not_reach_the_composer_behind_a_sandbox_approval() {
-        let mut fixture = app_with_llmsim().await;
-        let app = &mut fixture.app;
-        app.setup = None;
-
-        app.handle_paste("harmless".to_string()).await;
-        assert_eq!(
-            app.input_text(),
-            "harmless",
-            "with nothing modal the composer owns the paste"
-        );
-        app.set_input_text(String::new());
-
-        let (reply, _answer_rx) = oneshot::channel();
-        app.pending_sandbox_approval = Some(PendingSandboxApproval { reply });
-
-        app.handle_paste("rm -rf /".to_string()).await;
-
-        assert!(
-            app.input_text().is_empty(),
-            "the approval prompt owns input, so the composer must stay empty: {:?}",
-            app.input_text()
-        );
-        assert!(
-            app.pending_sandbox_approval.is_some(),
-            "a paste must not answer the prompt either"
-        );
-    }
-
     /// The setup wizard used to be checked for before routing, in the terminal
     /// read loop, so it was the one surface a paste reached without passing the
     /// shared normalization and size cap. It is a surface on the route now.
@@ -8965,7 +9226,8 @@ flowchart TD
             .value
             .handle(&tuika::Event::Paste("pylf_v1".to_string()));
 
-        let (lines, cursor) = crate::tui::render::ask_overlay_content(&ask);
+        let content = crate::tui::render::ask_overlay_content(&ask);
+        let (lines, cursor) = (content.lines, content.cursor);
         let field = line_text(&lines[4]);
         assert_eq!(
             field, "> •••••••",
@@ -8982,7 +9244,7 @@ flowchart TD
         let _ = ask.value.handle(&tuika::Event::Key(tuika::event::Key::new(
             tuika::event::KeyCode::Left,
         )));
-        let (_, cursor) = crate::tui::render::ask_overlay_content(&ask);
+        let cursor = crate::tui::render::ask_overlay_content(&ask).cursor;
         assert_eq!(cursor, (4, "> ".len() + 6));
     }
 
@@ -9028,22 +9290,20 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn paste_during_reverse_search_fills_the_query() {
+    async fn paste_ends_reverse_search_on_its_match() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("an earlier prompt");
+        app.history.push("an earlier prompt");
         app.history_search_start();
+        assert!(app.history.is_searching());
 
         app.handle_paste("needle".to_string()).await;
 
-        assert_eq!(
-            app.history_search.as_ref().expect("search open").query,
-            "needle"
-        );
+        assert!(!app.history.is_searching());
         assert!(
-            !app.input_text().contains("needle"),
-            "the search query must not be typed into the composer: {:?}",
+            app.input_text().contains("needle"),
+            "{:?}",
             app.input_text()
         );
     }
@@ -9158,7 +9418,8 @@ flowchart TD
             custom: false,
             reply: Some(reply),
         };
-        let (lines, cursor) = crate::tui::render::ask_overlay_content(&ask);
+        let content = crate::tui::render::ask_overlay_content(&ask);
+        let (lines, cursor) = (content.lines, content.cursor);
         let text: Vec<String> = lines.iter().map(line_text).collect();
         assert_eq!(
             &text[2..5],
@@ -9186,7 +9447,8 @@ flowchart TD
             custom: false,
             reply: Some(reply),
         };
-        let (lines, cursor) = crate::tui::render::ask_overlay_content(&ask);
+        let content = crate::tui::render::ask_overlay_content(&ask);
+        let (lines, cursor) = (content.lines, content.cursor);
         let text: Vec<String> = lines.iter().map(line_text).collect();
         assert!(text.iter().any(|row| row == "Plan: Which plan?"));
         assert!(text.iter().any(|row| row == "Pick one."));
@@ -9196,7 +9458,7 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn large_paste_attaches_placeholder_and_expands_on_submit() {
+    async fn large_paste_becomes_a_chip_and_expands_on_submit() {
         use crate::tui::input::paste_attachment::LARGE_PASTE_CHAR_THRESHOLD;
 
         let mut fixture = app_with_llmsim().await;
@@ -9208,10 +9470,10 @@ flowchart TD
         app.handle_paste(payload.clone()).await;
         let placeholder = app.input_text();
         assert!(
-            placeholder.contains("[Pasted Content"),
+            placeholder.contains("[Pasted 1,013 chars]"),
             "large paste should insert a placeholder: {placeholder:?}"
         );
-        assert_eq!(app.pending_pastes.len(), 1);
+        assert_eq!(app.attached_pastes().len(), 1);
 
         app.submit_input().await;
 
@@ -9221,7 +9483,7 @@ flowchart TD
         );
         assert!(
             app.lines.iter().any(|line| {
-                matches!(line.author, Author::User) && line.text.contains("[Pasted Content")
+                matches!(line.author, Author::User) && line.text.contains("[Pasted 1,013 chars]")
             }),
             "transcript should show the compact placeholder: {:?}",
             app.lines
@@ -9233,7 +9495,7 @@ flowchart TD
             "transcript should not inline the full pasted payload: {:?}",
             app.lines
         );
-        assert!(app.pending_pastes.is_empty());
+        assert!(app.attached_pastes().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9671,33 +9933,34 @@ flowchart TD
     async fn resumed_session_renders_replayed_history_in_inline_viewport() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let sessions = tempfile::tempdir().expect("sessions tempdir");
-        let session_id = SessionId::from_seed(321987);
-        let session_dir =
-            crate::runtime::session_log::session_dir_path(sessions.path(), session_id);
-        std::fs::create_dir_all(&session_dir).expect("session dir");
-        let log_path = crate::runtime::session_log::session_log_path(&session_dir);
-        let events = [
-            RuntimeEvent::new(
-                session_id,
-                EventContext::empty(),
-                InputMessageData::new(RuntimeMessage::user("previous question")),
-            ),
-            RuntimeEvent::new(
-                session_id,
-                EventContext::empty(),
-                OutputMessageCompletedData::new(RuntimeMessage::assistant("previous answer")),
-            ),
-        ];
-        let jsonl = events
-            .iter()
-            .map(|event| serde_json::to_string(event).expect("serialize event"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&log_path, format!("{jsonl}\n")).expect("session log");
-
         let settings = std::sync::Arc::new(crate::config::SettingsStore::open(
             sessions.path().join("settings.toml"),
         ));
+        // Record one turn in a real session, then resume it.
+        let first = crate::runtime::build_with_options(
+            workspace.path().to_path_buf(),
+            crate::runtime::ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            settings.clone(),
+            crate::runtime::BuildOptions {
+                llmsim_override: Some(everruns_llmsim::LlmSimConfig::fixed("previous answer")),
+                ..crate::runtime::BuildOptions::default()
+            },
+        )
+        .await
+        .expect("build first runtime");
+        let session_id = first.handles.session_id;
+        assert!(
+            first
+                .handles
+                .run_checkpointed_turn(first.model.input_message("previous question"))
+                .await
+                .expect("first turn")
+                .success
+        );
+        drop(first);
+
         let runtime = crate::runtime::build_with_options(
             workspace.path().to_path_buf(),
             crate::runtime::ProviderChoice::Sim,
@@ -9754,9 +10017,9 @@ flowchart TD
         );
         assert!(
             help.contains("## Keyboard shortcuts\n")
-                && help.contains("Exit: `Ctrl-C` twice or `Ctrl-D`")
+                && help.contains("Exit: `Ctrl+C` twice or `Ctrl+D`")
                 && help.contains("to cancel the turn")
-                && help.contains("`Ctrl+V` paste image/text"),
+                && help.contains("`Ctrl+V`: paste image"),
             "help should describe keyboard shortcuts: {help}"
         );
         assert!(
@@ -9894,6 +10157,44 @@ flowchart TD
         assert!(app.ctrl_c_exit, "second Ctrl-C should count as Ctrl-C exit");
     }
 
+    #[test]
+    fn todo_summary_parses_back_to_progress() {
+        assert_eq!(
+            transcript::parse_todo_summary("1 of 3 todos completed  ✓ Read  › Write"),
+            Some((1, 3))
+        );
+        assert_eq!(
+            transcript::parse_todo_summary("4 of 4 todos completed"),
+            Some((4, 4))
+        );
+        assert_eq!(transcript::parse_todo_summary("✓ Write Todos"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn working_status_reports_activity_and_todo_progress() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        assert_eq!(app.status_activity(), None, "idle reports no activity");
+        app.apply_turn_lines(vec![ChatLine {
+            author: Author::Tool,
+            text: "2 of 4 todos completed".into(),
+        }]);
+        assert_eq!(app.todo_progress, Some((2, 4)));
+        app.busy = true;
+        app.workflow.phase = workflow_presentation::ExecutionPhase::Running;
+        app.turn_activity = Some("cargo test".into());
+        assert_eq!(
+            app.status_activity().as_deref(),
+            Some("Running · cargo test")
+        );
+        app.sync_terminal_reports();
+        app.finish_busy();
+        assert_eq!(
+            app.todo_progress, None,
+            "a finished turn drops its progress"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_esc_while_busy_prompts_for_second_press_to_cancel() {
         let mut fixture = app_with_llmsim().await;
@@ -9954,6 +10255,177 @@ flowchart TD
         assert_eq!(app.turn_activity.as_deref(), Some("cancelling"));
     }
 
+    #[tokio::test]
+    async fn queued_message_reports_changed_errors_without_repeating_same_error() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let id = everruns_contracts::typed_id::MessageId::new();
+        app.queued_messages.push_back(QueuedMessage {
+            id,
+            expected_turn: None,
+            last_error: None,
+            input: None,
+            prompt: "Preserve the public API.".into(),
+            display: "Preserve the public API.".into(),
+            images: Vec::new(),
+        });
+        app.queued_input_error("temporary admission failure");
+        app.queued_input_error("temporary admission failure");
+        app.queued_input_error("a different assignment failure");
+        let notices = app
+            .lines
+            .iter()
+            .filter(|line| {
+                line.author == Author::System && line.text.starts_with("Message remains queued:")
+            })
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notices,
+            vec![
+                "Message remains queued: temporary admission failure",
+                "Message remains queued: a different assignment failure",
+            ]
+        );
+        assert_eq!(app.queued_messages.front().unwrap().id, id);
+        assert_eq!(app.queued_messages.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_composer_admits_steering_before_the_active_tool_finishes() {
+        use everruns_llmsim::{LlmSimConfig, SimToolCall, SimTurn};
+        struct Release(std::path::PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "release");
+            }
+        }
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut fixture = app_with_llmsim_options(crate::runtime::BuildOptions {
+            llmsim_override: Some(LlmSimConfig::scripted(vec![
+                SimTurn::ToolCalls(vec![SimToolCall {
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command": "touch steering.ready; while [ ! -e steering.release ]; do sleep 0.01; done"}),
+                    id: None,
+                }]),
+                SimTurn::Assistant("Applied the correction.".into()),
+            ]).with_message_capture(captured.clone())),
+            ..Default::default()
+        }).await;
+        let workspace = fixture._workspace.path().to_path_buf();
+        let release = Release(workspace.join("steering.release"));
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.set_input_text("Investigate the change.".into());
+        app.submit_input().await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !workspace.join("steering.ready").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first tool must start");
+        app.set_input_text("Preserve the public API. STEERING_CONSTRAINT".into());
+        app.submit_input().await;
+        let events = app.session.handles().host.events().await.unwrap();
+        assert!(
+            events.iter().any(|event| matches!(&event.data,
+                everruns_core::EventData::InputMessage(input)
+                    if input.message.text().is_some_and(|text| text.contains("STEERING_CONSTRAINT"))
+            )),
+            "steering must be durable while the original command is still running"
+        );
+        assert!(app.busy);
+        assert!(!release.0.exists());
+        drop(release);
+        app.pump_turn_until_idle_for_test().await;
+        let events = app.session.handles().host.events().await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "turn.started")
+                .count(),
+            1,
+            "a correction must join the active turn"
+        );
+        assert_eq!(events.iter().filter(|event| matches!(&event.data,
+            everruns_core::EventData::InputMessage(input)
+                if input.message.text().is_some_and(|text| text.contains("STEERING_CONSTRAINT"))
+        )).count(), 1, "observing the receipt must not submit the correction again");
+        assert!(captured.lock().unwrap().iter().skip(1).any(|messages| {
+            messages
+                .iter()
+                .any(|message| message.content_as_text().contains("STEERING_CONSTRAINT"))
+        }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_an_assigned_correction_does_not_replay_it_as_a_new_turn() {
+        use everruns_llmsim::{LlmSimConfig, SimToolCall, SimTurn};
+        struct Release(std::path::PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "release");
+            }
+        }
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut config = LlmSimConfig::scripted(vec![
+            SimTurn::ToolCalls(vec![SimToolCall {
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "touch cancel.ready; while [ ! -e cancel.release ]; do sleep 0.01; done"}),
+                id: None,
+            }]),
+            SimTurn::Assistant("Corrected work.".into()),
+        ]).with_message_capture(captured.clone());
+        config.response_delay = Some(Duration::from_millis(500));
+        let mut fixture = app_with_llmsim_options(crate::runtime::BuildOptions {
+            llmsim_override: Some(config),
+            ..Default::default()
+        })
+        .await;
+        let workspace = fixture._workspace.path().to_path_buf();
+        let release = Release(workspace.join("cancel.release"));
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.set_input_text("Begin the task.".into());
+        app.submit_input().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !workspace.join("cancel.ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        app.set_input_text("Keep this accepted correction.".into());
+        app.submit_input().await;
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while captured.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        app.cancel_current_turn();
+        app.pump_turn_until_idle_for_test().await;
+        let events = app.session.handles().host.events().await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "turn.started")
+                .count(),
+            1
+        );
+        assert!(
+            events.iter().any(|event| matches!(&event.data,
+                everruns_core::EventData::InputMessage(input)
+                    if input.message.text() == Some("Keep this accepted correction.")
+            )),
+            "cancellation must retain accepted input in history"
+        );
+        assert!(app.queued_messages.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn busy_composer_queues_messages_for_fifo_delivery() {
         let mut fixture = app_with_llmsim().await;
@@ -9974,7 +10446,6 @@ flowchart TD
         app.set_input_text("then verify it".into());
         app.submit_input().await;
 
-        assert_eq!(app.queued_messages.len(), 2);
         assert!(app.input_text().is_empty());
         assert!(app.busy, "queueing must not interrupt the active turn");
 
@@ -9991,23 +10462,48 @@ flowchart TD
             user_lines,
             ["first turn", "steer this way", "then verify it"]
         );
-        let assistant_count = app
-            .lines
+        let events = app.session.handles().host.events().await.unwrap();
+        let inputs = events
             .iter()
-            .filter(|line| line.author == Author::Assistant)
-            .count();
-        assert_eq!(assistant_count, 3, "each queued message must be delivered");
+            .filter_map(|event| match &event.data {
+                everruns_core::EventData::InputMessage(input) => Some(&input.message),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inputs
+                .iter()
+                .filter_map(|message| message.text())
+                .collect::<Vec<_>>(),
+            ["first turn", "steer this way", "then verify it"]
+        );
+        for input in inputs {
+            let receipt = app
+                .session
+                .handles()
+                .session
+                .admission(input.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    receipt.state().await.unwrap(),
+                    everruns::hosting::AdmissionState::Complete { .. }
+                ),
+                "every queued message must be consumed, including messages sharing an answer"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelling_active_turn_retains_and_delivers_queued_message() {
+    async fn cancelling_local_shell_retains_and_delivers_queued_message() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
         app.lines.clear();
 
-        app.set_input_text("cancel this turn".into());
-        app.submit_input().await;
+        app.start_shell_command("sleep 1".into());
         app.set_input_text("keep this steering".into());
         app.submit_input().await;
 
@@ -10203,6 +10699,43 @@ flowchart TD
             "disable should report the active set: {:?}",
             app.lines
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_status_and_reload_explain_ignored_workspace_stdio() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        std::fs::write(
+            app.startup.workspace_root.join(".mcp.json"),
+            r#"{"mcpServers":{"local-denied":{"type":"stdio","command":"must-not-be-shown"}}}"#,
+        )
+        .unwrap();
+
+        for command in ["mcp", "mcp reload"] {
+            app.lines.clear();
+            app.dispatch_command_for_test(command).await;
+            assert!(app.lines.iter().any(|line| {
+                line.text.contains("local-denied")
+                    && line.text.contains("not loaded: workspace configuration")
+                    && line.text.contains("user-owned global settings")
+            }));
+            assert!(
+                !app.lines
+                    .iter()
+                    .any(|line| line.text.contains("no MCP servers configured"))
+            );
+            assert!(
+                !app.lines
+                    .iter()
+                    .any(|line| line.text.contains("must-not-be-shown"))
+            );
+            assert!(
+                !app.startup
+                    .mcp_server_names
+                    .iter()
+                    .any(|name| name == "local-denied")
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10692,8 +11225,8 @@ flowchart TD
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("first");
-        app.history.record("second");
+        app.history.push("first");
+        app.history.push("second");
 
         let up = || KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
         let down = || KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
@@ -10716,21 +11249,114 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn up_does_not_recall_over_an_unsent_draft() {
+    async fn up_recalls_over_a_draft_and_down_brings_it_back() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("old prompt");
+        app.history.push("old prompt");
 
-        // A non-empty, freshly-typed draft must not be clobbered by recall.
+        // Recall saves the draft rather than refusing to run over it.
         for ch in ['h', 'i'] {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
                 .await;
         }
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()))
             .await;
+        assert_eq!(app.input_text(), "old prompt");
+        assert!(app.history.is_browsing());
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
+            .await;
         assert_eq!(app.input_text(), "hi");
         assert!(!app.history.is_browsing());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn composer_undoes_by_word_and_ctrl_c_copies_a_selection() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        for ch in "hello world".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
+                .await;
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.input_text(), "hello ");
+
+        // Shift+Left selects; Ctrl+C copies it instead of clearing the draft.
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT))
+            .await;
+        assert!(app.composer.selection().is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await;
+        assert_eq!(app.input_text(), "hello ");
+        assert!(app.composer.selection().is_none());
+        assert!(app.ctrl_c_pending_exit_at.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn window_title_names_the_workspace_and_reports_stay_off_in_tests() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let name = app
+            .startup
+            .workspace_root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(app.window_title(), format!("yolop · {name}"));
+        // Without a real terminal there is no reporter: these are no-ops.
+        app.sync_terminal_reports();
+        app.set_resume_command(terminal_reports::ResumeCommand {
+            argv: vec!["yolop".into()],
+            cwd: None,
+        });
+        app.clear_resume_command();
+        app.configure_images(tuika::term::capabilities::ColorDepth::Ansi256);
+        assert!(app.reports.is_none());
+        assert_eq!(app.animation_frame(), app.busy_frame);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fullscreen_click_places_the_composer_cursor() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.set_render_mode(RenderMode::Fullscreen);
+        app.set_input_text("hello world".into());
+        let _ = render_app_lines(app, 80, 20);
+        let (x, y) = app.composer.cursor_screen().expect("composer drawn");
+        let click = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: y,
+            modifiers: KeyModifiers::empty(),
+        };
+        // "hello world" ends at x; clicking six cells left lands after "hello".
+        assert!(app.composer_mouse(click(MouseEventKind::Down(MouseButton::Left), x - 6)));
+        assert!(app.composer_mouse(click(MouseEventKind::Up(MouseButton::Left), x - 6)));
+        assert_eq!(app.composer.cursor(), (0, 5));
+        // Outside the composer the event is left for the transcript.
+        assert!(!app.composer_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        }));
+        app.workflow.focused = true;
+        assert!(!app.composer_mouse(click(MouseEventKind::Down(MouseButton::Left), x)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_prompts_are_not_recorded_for_recall() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.setup = None;
+        app.handle_paste(format!("/{}", "x".repeat(MAX_HISTORY_ENTRY_BYTES)))
+            .await;
+        app.submit_input().await;
+        assert!(app.history.entries().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10754,6 +11380,21 @@ flowchart TD
         assert_eq!(app.input_text(), "/cwd");
     }
 
+    async fn settle_file_picker(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_workflow();
+            if !app.workflow_presentation().is_some_and(|view| view.loading) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "file picker did not finish loading"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fullscreen_renders_at_mention_suggestions() {
         let mut fixture = app_with_llmsim().await;
@@ -10767,9 +11408,10 @@ flowchart TD
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
                 .await;
         }
+        settle_file_picker(app).await;
         let rows = render_app_lines(app, 100, 24);
         assert!(
-            rows.iter().any(|row| row.contains("@hello.txt")),
+            rows.iter().any(|row| row.contains("hello.txt")),
             "fullscreen should render the @file hint row: {rows:?}"
         );
     }
@@ -10780,7 +11422,7 @@ flowchart TD
         let app = &mut fixture.app;
         app.setup = None;
         app.set_render_mode(RenderMode::Fullscreen);
-        app.history.record("deploy prod");
+        app.history.push("deploy prod");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
@@ -10804,13 +11446,22 @@ flowchart TD
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
                 .await;
         }
-        let suggestions = app.suggestions();
+        settle_file_picker(app).await;
+        let view = app.workflow_presentation().unwrap();
+        assert!(view.rows.iter().any(|row| row == "hello.txt"));
+        assert!(view.detail.contains("hi"));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
+            .await;
+        settle_file_picker(app).await;
         assert!(
-            suggestions.iter().any(|s| s.label == "@hello.txt"),
-            "expected @hello.txt among {suggestions:?}"
+            app.attached_pastes()
+                .iter()
+                .any(|(_, text)| text.contains("hi"))
         );
-
-        // Tab accepts the first suggestion, completing the mention in place.
+        app.close_workflow();
+        // Pasted references retain the inline completion path.
+        app.set_input_text(String::new());
+        app.handle_paste("@hel".into()).await;
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()))
             .await;
         assert_eq!(app.input_text(), "@hello.txt");
@@ -10822,14 +11473,14 @@ flowchart TD
         let app = &mut fixture.app;
         app.setup = None;
         for entry in ["deploy staging", "run tests", "deploy prod"] {
-            app.history.record(entry);
+            app.history.push(entry);
         }
 
-        // Ctrl+R opens search and previews the newest entry.
+        // Ctrl+R opens search over the untouched draft.
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
-        assert!(app.history_search.is_some());
-        assert_eq!(app.input_text(), "deploy prod");
+        assert!(app.history.is_searching());
+        assert_eq!(app.input_text(), "");
 
         // Typing narrows to the newest entry containing the query.
         for ch in ['t', 'e', 's', 't'] {
@@ -10844,7 +11495,7 @@ flowchart TD
         // Enter accepts the match into the composer and leaves search mode.
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
             .await;
-        assert!(app.history_search.is_none());
+        assert!(!app.history.is_searching());
         assert_eq!(app.input_text(), "run tests");
     }
 
@@ -10854,7 +11505,7 @@ flowchart TD
         let app = &mut fixture.app;
         app.setup = None;
         for entry in ["deploy staging", "run tests", "deploy prod"] {
-            app.history.record(entry);
+            app.history.push(entry);
         }
 
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
@@ -10870,10 +11521,10 @@ flowchart TD
             .await;
         assert_eq!(app.input_text(), "deploy staging");
 
-        // A query with no match clears the preview and flags it in the view.
+        // A query with no match keeps the last preview and flags it in the view.
         app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::empty()))
             .await;
-        assert_eq!(app.input_text(), "");
+        assert_eq!(app.input_text(), "deploy staging");
         assert!(!app.history_search_view().unwrap().matched);
     }
 
@@ -10882,7 +11533,7 @@ flowchart TD
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.setup = None;
-        app.history.record("some old prompt");
+        app.history.push("some old prompt");
 
         // Type a draft, then search, then cancel — the draft must come back.
         for ch in ['d', 'r', 'a', 'f', 't'] {
@@ -10891,10 +11542,14 @@ flowchart TD
         }
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
+        for ch in ['o', 'l', 'd'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()))
+                .await;
+        }
         assert_eq!(app.input_text(), "some old prompt");
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
             .await;
-        assert!(app.history_search.is_none());
+        assert!(!app.history.is_searching());
         assert_eq!(app.input_text(), "draft");
     }
 
@@ -10905,7 +11560,7 @@ flowchart TD
         app.setup = None;
         app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
             .await;
-        assert!(app.history_search.is_none());
+        assert!(!app.history.is_searching());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11700,6 +12355,188 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_turn_keeps_provider_error_visible() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.work_display = WorkDisplayMode::Compact;
+        app.begin_compact_turn(Instant::now());
+        app.apply_turn_lines(vec![ChatLine {
+            author: Author::System,
+            text: "turn error: OpenRouter (400 Bad Request)".into(),
+        }]);
+        app.finalize_compact_turn(CompactWorkOutcome::Failed);
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("OpenRouter (400"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn picker_shortcuts_edit_the_menu_and_sign_out_without_switching() {
+        use crate::config::model_list::ModelEntry;
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
+        let first = ModelEntry::new("ollama", "first");
+        let second = ModelEntry::new("ollama", "second");
+        app.settings
+            .set_models(vec![first.clone(), second.clone()])
+            .unwrap();
+        app.start_model_setup();
+        app.handle_setup_key(key('J')).await;
+        assert_eq!(
+            app.settings.snapshot().model_list(),
+            [second.clone(), first.clone()]
+        );
+        app.handle_setup_key(key('j')).await;
+        app.handle_setup_key(key('K')).await;
+        assert_eq!(
+            app.settings.snapshot().model_list(),
+            [first.clone(), second.clone()]
+        );
+        app.handle_setup_key(key('d')).await;
+        assert_eq!(app.settings.snapshot().model_list(), [second]);
+        app.handle_setup_key(key('a')).await;
+        assert!(matches!(app.setup, Some(SetupStep::Provider { .. })));
+        app.settings
+            .set_token("openai".into(), "fixture".into())
+            .unwrap();
+        app.handle_command("provider local").await;
+        assert!(app.setup.is_none());
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("inference is suspended"))
+        );
+        app.handle_command("provider openai").await;
+        assert!(matches!(app.setup, Some(SetupStep::PickModel { .. })));
+        app.handle_setup_key(key('r')).await;
+        app.handle_setup_key(key('a')).await;
+        assert!(
+            app.settings
+                .snapshot()
+                .model_list()
+                .iter()
+                .any(|m| m.provider == "openai")
+        );
+        app.dispatch_command_for_test("login openai").await;
+        assert!(matches!(app.setup, Some(SetupStep::Credential { .. })));
+        app.handle_setup_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
+            .await;
+        app.handle_setup_key(key('x')).await;
+        assert!(!app.settings.snapshot().has_token("openai"));
+        assert_eq!(app.model.provider_name(), "llmsim");
+        assert!(app.rx.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_shortcut_uses_labels_and_explicit_offline_test() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        let mut entry = crate::config::model_list::ModelEntry::new("llmsim", "llmsim-yolop");
+        entry.label = Some("demo".into());
+        app.settings.set_models(vec![entry]).unwrap();
+        app.dispatch_command_for_test("model demo").await;
+        assert!(app.setup.is_none());
+        assert_eq!(app.model.provider_name(), "llmsim");
+        app.dispatch_command_for_test("model test").await;
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("llmsim/llmsim-yolop") && line.text.contains("ms"))
+        );
+        app.dispatch_command_for_test("model test missing/unknown")
+            .await;
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("failed missing/unknown"))
+        );
+        app.dispatch_command_for_test("model move missing").await;
+        assert!(app.lines.iter().any(|line| line.text.contains("position")));
+        app.dispatch_command_for_test("model add invalid").await;
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("provider/model"))
+        );
+        assert!(app.rx.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_shortcuts_share_a_page_and_report_completion() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.handle_command("provider").await;
+        app.handle_setup_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::empty()))
+            .await;
+        assert!(app.setup.is_none());
+        let url = app.setup_page.url().await.unwrap();
+        assert!(app.lines.iter().any(|line| line.text.contains(&url)));
+        app.handle_command("setup web").await;
+        assert_eq!(app.setup_page.url().await.unwrap(), url);
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(&url)
+            .form(&[("operation", "done")])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(app.setup_page.wait().await.unwrap(), "Setup closed");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !app.apply_web_setup_result() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("setup result delivered to the terminal");
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("Setup closed") && line.text.contains("/model"))
+        );
+        assert!(app.web_result.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_and_model_management_run_without_inference() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.handle_command("provider").await;
+        assert!(matches!(app.setup, Some(SetupStep::Provider { .. })));
+        app.setup = None;
+        app.dispatch_command_for_test("model add openrouter/vendor/demo:free")
+            .await;
+        assert!(
+            app.settings
+                .snapshot()
+                .model_list()
+                .iter()
+                .any(|m| m.model == "vendor/demo:free")
+        );
+        app.dispatch_command_for_test("model remove openrouter/vendor/demo:free")
+            .await;
+        assert!(
+            !app.settings
+                .snapshot()
+                .model_list()
+                .iter()
+                .any(|m| m.model == "vendor/demo:free")
+        );
+        app.settings
+            .set_token("openai".into(), "fixture".into())
+            .unwrap();
+        app.handle_command("logout openai").await;
+        assert!(!app.settings.snapshot().has_token("openai"));
+        assert!(app.rx.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn setup_connected_provider_jumps_straight_to_model_picker() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
@@ -11720,11 +12557,15 @@ flowchart TD
             "connected provider should skip the credential step: {:?}",
             app.setup
         );
-        assert_eq!(app.model.provider_label(), "openai/gpt-6.2-sol medium");
+        assert_eq!(
+            app.model.provider_name(),
+            "llmsim",
+            "browsing preserves the active provider"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn setup_model_picker_preset_selection_applies_without_persisting() {
+    async fn setup_model_picker_commits_validated_provider_and_model_together() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.lines.clear();
@@ -11733,9 +12574,7 @@ flowchart TD
             .expect("save token");
         app.setup = Some(SetupStep::Provider { selected: 0 });
 
-        // Enter the wizard the way a user does: the connected-provider fast
-        // path switches to openai first, so the provider-relative
-        // `model <id>` the picker emits resolves against it.
+        // Browsing leaves the session untouched until Enter.
         app.handle_setup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
             .await;
         assert!(
@@ -11761,10 +12600,10 @@ flowchart TD
             "completion line should report the picked model: {:?}",
             app.lines
         );
-        // Persistence waits until the selected model completes a turn.
+        // The wizard saves both fields after catalog validation.
         let snapshot = app.settings.snapshot();
         assert_eq!(snapshot.default_provider.as_deref(), Some("openai"));
-        assert_eq!(snapshot.model_for("openai"), None);
+        assert_eq!(snapshot.model_for("openai"), Some("gpt-6-luna medium"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12121,20 +12960,15 @@ flowchart TD
             width: 120,
             height: 36,
         };
-        let picker = render::setup_picker(app).expect("effort picker renders");
-        let panel = render::setup_panel_rect(area);
-        let mouse = MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: panel.x + 2,
-            row: panel.y + 1 + picker.header.len() as u16,
-            modifiers: KeyModifiers::empty(),
-        };
-
-        // A single click shows the new selection, then confirms: the handler
-        // paints the moved highlight into this terminal before proceeding.
         let mut terminal =
             Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
         terminal.draw(|f| draw(f, &mut *app)).expect("draw");
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.dialog_list_area.x,
+            row: app.dialog_list_area.y,
+            modifiers: KeyModifiers::empty(),
+        };
         let style_of = |buffer: &tuika::ui::Buffer, x: u16, y: u16| {
             let cell = &buffer[(x, y)];
             (cell.fg, cell.bg, cell.modifier)
@@ -12157,8 +12991,8 @@ flowchart TD
             "click should paint the selected row before confirming"
         );
         let theme = fullscreen::yolop_theme();
-        assert_eq!(selected_style.0, theme.accent);
-        assert_eq!(selected_style.1, theme.surface);
+        assert_eq!(selected_style.0, theme.selection_fg);
+        assert_eq!(selected_style.1, theme.selection_bg);
         assert!(selected_style.2.contains(Modifier::BOLD));
         assert_eq!(clicked_style.0, theme.muted);
         assert_eq!(clicked_style.1, theme.surface);
@@ -12178,6 +13012,8 @@ flowchart TD
         app.lines.clear();
         app.setup = None;
 
+        app.settings
+            .mock_catalog("openrouter", &["nvidia/nemotron-3-super-120b-a12b"]);
         app.handle_command("setup token openrouter sk-test").await;
         app.run_setup_command(Some("provider openrouter"))
             .await
@@ -12503,7 +13339,11 @@ flowchart TD
         app.set_render_mode(RenderMode::Fullscreen);
         let _ = render_app_lines(app, 120, 36);
 
-        for action in [StatusAction::OpenModel, StatusAction::OpenEffort] {
+        for action in [
+            StatusAction::OpenProvider,
+            StatusAction::OpenModel,
+            StatusAction::OpenEffort,
+        ] {
             let area = app
                 .status_hit_regions
                 .iter()
@@ -12519,6 +13359,9 @@ flowchart TD
                 Rect::new(0, 0, 120, 36),
             ));
             match action {
+                StatusAction::OpenProvider => {
+                    assert!(matches!(app.setup, Some(SetupStep::Provider { .. })))
+                }
                 StatusAction::OpenModel => {
                     assert!(matches!(app.setup, Some(SetupStep::PickListedModel { .. })));
                 }

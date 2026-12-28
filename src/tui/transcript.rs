@@ -29,7 +29,6 @@ pub enum Author {
     Tool,
     ToolDetail,
     Stderr,
-    Sandbox,
     Diff,
     Help,
     System,
@@ -57,6 +56,7 @@ pub enum StreamKind {
 pub struct ActivityStatus {
     pub text: String,
     pub(crate) fallback: bool,
+    pub(crate) phase: super::workflow_presentation::ExecutionPhase,
 }
 
 /// Events emitted by [`crate::runtime::session::Session`] while a turn (or `!shell`
@@ -181,6 +181,9 @@ pub(crate) fn context_tokens_for_event(event: &RuntimeEvent) -> Option<u32> {
     let EventData::LlmGeneration(data) = &event.data else {
         return None;
     };
+    if crate::event_usage::is_auxiliary_generation(event) {
+        return None;
+    }
     let usage = data.metadata.usage.as_ref()?;
     Some(
         usage
@@ -343,12 +346,6 @@ fn append_bash_diagnostics(lines: &mut Vec<ChatLine>, result: &Value) {
             text: format!("stderr:\n{stderr}"),
         });
     }
-    if result.get("sandbox_denial").and_then(Value::as_str) == Some("likely") {
-        lines.push(ChatLine {
-            author: Author::Sandbox,
-            text: "native sandbox likely blocked this operation".into(),
-        });
-    }
 }
 
 pub(crate) fn lines_for_replayed_event(event: &RuntimeEvent) -> Vec<ChatLine> {
@@ -413,7 +410,8 @@ pub(crate) fn message_line(author: Author, message: &RuntimeMessage) -> Option<C
 }
 
 pub fn status_for_event(event: &RuntimeEvent) -> Option<ActivityStatus> {
-    match &event.data {
+    use super::workflow_presentation::ExecutionPhase;
+    let mut status = match &event.data {
         EventData::ReasonStarted(_) => Some(fallback_status("thinking")),
         EventData::ReasonCompleted(data) => {
             if !data.success {
@@ -442,7 +440,16 @@ pub fn status_for_event(event: &RuntimeEvent) -> Option<ActivityStatus> {
             })
             .map(activity_status),
         EventData::ToolStarted(data) => {
-            Some(activity_status(format!("→ {}", tool_started_label(data))))
+            let command = data
+                .tool_call
+                .arguments
+                .get("command")
+                .and_then(Value::as_str);
+            Some(activity_status(
+                command
+                    .map(|command| first_line(command, 120))
+                    .unwrap_or_else(|| format!("→ {}", tool_started_label(data))),
+            ))
         }
         EventData::ToolProgress(data) => Some(activity_status(format!(
             "… {}: {}",
@@ -466,17 +473,52 @@ pub fn status_for_event(event: &RuntimeEvent) -> Option<ActivityStatus> {
             "compacting context ({})…",
             data.reason
         ))),
+        EventData::TurnCreditShortfall(data) => {
+            let message = crate::runtime::credit_exhaustion::shortfall_notice(data)
+                .unwrap_or_else(|| "Waiting for credits".into());
+            Some(activity_status(if let Some(next) = data.next_check_at {
+                format!(
+                    "{message} · next check {} UTC · /background to inspect or cancel",
+                    next.format("%H:%M:%S")
+                )
+            } else {
+                message
+            }))
+        }
         EventData::TurnCancelled(_) => Some(activity_status("turn cancelled")),
         EventData::TurnFailed(data) => Some(activity_status(format!(
             "turn failed: {}",
             first_line(&data.error, 100)
         ))),
         _ => None,
-    }
+    }?;
+    status.phase = match &event.data {
+        EventData::ToolStarted(_)
+        | EventData::ToolProgress(_)
+        | EventData::ActStarted(_)
+        | EventData::ActCompleted(_) => ExecutionPhase::Running,
+        EventData::ToolCallRequested(_) => ExecutionPhase::Waiting,
+        EventData::ContextCompacting(_) => ExecutionPhase::Compacting,
+        EventData::TurnCreditShortfall(data) => {
+            use everruns_core::events::CreditShortfallAction;
+            if matches!(
+                data.action,
+                CreditShortfallAction::WaitStarted | CreditShortfallAction::StillWaiting
+            ) {
+                ExecutionPhase::WaitingForCredits
+            } else {
+                ExecutionPhase::Retrying
+            }
+        }
+        EventData::OutputMessageStarted(_) => ExecutionPhase::Responding,
+        _ => ExecutionPhase::Thinking,
+    };
+    Some(status)
 }
 
 pub(crate) fn activity_status(text: impl Into<String>) -> ActivityStatus {
     ActivityStatus {
+        phase: super::workflow_presentation::ExecutionPhase::Thinking,
         text: text.into(),
         fallback: false,
     }
@@ -484,6 +526,7 @@ pub(crate) fn activity_status(text: impl Into<String>) -> ActivityStatus {
 
 pub(crate) fn fallback_status(text: impl Into<String>) -> ActivityStatus {
     ActivityStatus {
+        phase: super::workflow_presentation::ExecutionPhase::Thinking,
         text: text.into(),
         fallback: true,
     }
@@ -499,6 +542,14 @@ pub(crate) fn result_value(data: &ToolCompletedData) -> Option<Value> {
         }
     }
     None
+}
+
+/// Exit code of a shell call. Reads the engine's `command_outcome` and falls
+/// back to the result payload only for events recorded before it existed.
+pub(crate) fn command_exit_code(data: &ToolCompletedData, result: Option<&Value>) -> Option<i64> {
+    data.command_outcome
+        .map(|outcome| i64::from(outcome.exit_code))
+        .or_else(|| result?.get("exit_code")?.as_i64())
 }
 
 pub(crate) fn extract_field(data: &ToolCompletedData, field: &str) -> Option<String> {
@@ -517,6 +568,20 @@ pub(crate) fn truncate_chars(value: &str, max_chars: usize) -> String {
     } else {
         truncated
     }
+}
+
+fn todo_summary(completed: usize, total: usize) -> String {
+    format!("{completed} of {total} todos completed")
+}
+
+/// Read completed and total back from a todo summary line (the inverse of
+/// [`todo_summary`]), so the host can report todo progress without a second
+/// copy of the tool's result parsing.
+pub(crate) fn parse_todo_summary(text: &str) -> Option<(usize, usize)> {
+    let head = text.split("  ").next()?;
+    let rest = head.strip_suffix(" todos completed")?;
+    let (completed, total) = rest.split_once(" of ")?;
+    Some((completed.parse().ok()?, total.parse().ok()?))
 }
 
 pub(crate) fn todo_lines_for_result(data: &ToolCompletedData) -> Vec<ChatLine> {
@@ -558,7 +623,7 @@ fn todo_lines_for_result_or_args(
         .iter()
         .filter(|todo| todo.get("status").and_then(Value::as_str) == Some("completed"))
         .count();
-    let summary = format!("{completed} of {total} todos completed");
+    let summary = todo_summary(completed, total);
     let mut rendered_todos = Vec::new();
     for todo in todos.iter().take(MAX_RENDERED_TODOS) {
         let status = todo
@@ -636,46 +701,30 @@ fn tool_started_label(data: &ToolStartedData) -> String {
 /// what happened is that the model sent arguments the tool's schema does not
 /// accept and will retry. Only the wording changes; the block itself is
 /// unaffected.
-fn readable_tool_block(error: &str) -> Option<String> {
+fn readable_tool_block(error: &str, tool_name: &str) -> Option<String> {
     let reason = error.strip_prefix("blocked by pre_tool_use hook: ")?;
     let diagnostic: Value = serde_json::from_str(reason.trim()).ok()?;
     if diagnostic.get("error").and_then(Value::as_str)? != "invalid_tool_arguments" {
         return None;
     }
-    let tool = diagnostic
-        .get("tool")
-        .and_then(Value::as_str)
+    let tool = Some(tool_name)
+        .filter(|name| !name.is_empty())
         .unwrap_or("the tool");
     let message = diagnostic
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("the arguments do not match the tool schema");
     let mut summary = format!("invalid arguments for `{tool}`");
-    if let Some(path) = diagnostic.get("path").and_then(Value::as_str)
-        && !path.is_empty()
-        && path != "/"
+    // Core's validator reports a path into the schema, never the arguments
+    // (TM-TOOL-070): `/properties/command/type` names the `/command` argument.
+    if let Some(path) = diagnostic
+        .get("schema_path")
+        .and_then(Value::as_str)
+        .and_then(argument_path_from_schema_path)
     {
         summary.push_str(&format!(" at `{path}`"));
     }
     summary.push_str(&format!(": {message}"));
-    let expected_text = diagnostic
-        .get("expected")
-        .map(|value| serde_json::to_string(value).unwrap_or_default())
-        .unwrap_or_default();
-    let received = diagnostic.get("received").and_then(Value::as_str);
-    if !expected_text.is_empty() {
-        let expected_text = truncate_chars(&expected_text, 300);
-        match received {
-            Some(got) => {
-                summary.push_str(&format!(" (expected {expected_text}, got {got})"));
-            }
-            None => {
-                summary.push_str(&format!(" (expected {expected_text})"));
-            }
-        }
-    } else if let Some(got) = received {
-        summary.push_str(&format!(" (got {got})"));
-    }
     summary.push_str(", rejected before running, retrying");
     if let Some(correction) = diagnostic.get("correction").and_then(Value::as_str) {
         summary.push(' ');
@@ -684,12 +733,24 @@ fn readable_tool_block(error: &str) -> Option<String> {
     Some(summary)
 }
 
+/// The argument a JSON Schema path points into: each segment after a
+/// `properties` keyword is a property name. `None` for the root.
+fn argument_path_from_schema_path(schema_path: &str) -> Option<String> {
+    let segments: Vec<&str> = schema_path.split('/').collect();
+    let names: Vec<&str> = segments
+        .windows(2)
+        .filter(|pair| pair[0] == "properties")
+        .map(|pair| pair[1])
+        .collect();
+    (!names.is_empty()).then(|| format!("/{}", names.join("/")))
+}
+
 /// One-line summary of a tool result, used in the transcript and `--print` output.
 pub fn summarize_tool_result(data: &ToolCompletedData) -> String {
     if !data.success
         && let Some(err) = &data.error
     {
-        if let Some(readable) = readable_tool_block(err) {
+        if let Some(readable) = readable_tool_block(err, &data.tool_name) {
             return readable;
         }
         return format!("error: {}", first_line(err, 120));
@@ -776,9 +837,7 @@ pub fn summarize_tool_result(data: &ToolCompletedData) -> String {
             format!("{path} ({size} bytes)")
         }
         "bash" => {
-            let code = v
-                .get("exit_code")
-                .and_then(Value::as_i64)
+            let code = command_exit_code(data, Some(&v))
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "?".into());
             // The line reads "{label}  {summary}", and the shell narration is
@@ -880,12 +939,6 @@ fn shell_success_lines(value: &Value) -> Vec<ChatLine> {
             text: notice.to_string(),
         });
     }
-    if value.get("sandbox_denial").and_then(Value::as_str) == Some("likely") {
-        out.push(ChatLine {
-            author: Author::Sandbox,
-            text: "native sandbox likely blocked this operation".into(),
-        });
-    }
     if value
         .get("truncated")
         .and_then(Value::as_bool)
@@ -919,8 +972,32 @@ fn shell_success_lines(value: &Value) -> Vec<ChatLine> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn auxiliary_calls_do_not_replace_the_coding_context_gauge() {
+        let mut event = RuntimeEvent::new(
+            everruns_contracts::typed_id::SessionId::new(),
+            Default::default(),
+            everruns_core::LlmGenerationData::success(
+                vec![],
+                vec![],
+                None,
+                vec![],
+                "model".into(),
+                None,
+                Some(everruns_core::TokenUsage::new(900, 100)),
+                None,
+                None,
+            ),
+        );
+        event.metadata =
+            Some(serde_json::json!({"completion_operation_id":uuid::Uuid::now_v7().to_string()}));
+        assert_eq!(context_tokens_for_event(&event), None);
+        event.metadata = None;
+        assert_eq!(context_tokens_for_event(&event), Some(900));
+    }
+
     /// "blocked by pre_tool_use hook" is engine wording for every pre-tool
-    /// block; for yolop's own argument validation it reads as a user hook
+    /// block; for core's argument validation it reads as a user hook
     /// misfiring, which sent a user hunting through `list_hooks`.
     #[test]
     fn argument_validation_block_reads_as_an_argument_problem() {
@@ -928,8 +1005,9 @@ mod tests {
             success: false,
             error: Some(
                 "blocked by pre_tool_use hook: {\"error\":\"invalid_tool_arguments\",\
-                 \"tool\":\"bash\",\"path\":\"/\",\"message\":\"the object contains an \
-                 unsupported argument\",\"retryable\":true}"
+                 \"message\":\"An argument is unsupported.\",\
+                 \"schema_path\":\"/additionalProperties\",\"retryable\":true,\
+                 \"correction\":\"Correct the arguments using the full tool schema and call the tool again.\"}"
                     .into(),
             ),
             tool_call_id: "call-1".into(),
@@ -938,6 +1016,7 @@ mod tests {
             tool_result_fingerprint: None,
             display_name: Some("Bash".into()),
             status: "error".into(),
+            command_outcome: None,
             result: None,
             duration_ms: None,
             capability_id: None,
@@ -955,24 +1034,23 @@ mod tests {
             summary.contains("invalid arguments for `bash`"),
             "{summary}"
         );
-        assert!(summary.contains("unsupported argument"), "{summary}");
+        assert!(summary.contains("unsupported"), "{summary}");
+        assert!(!summary.contains(" at `"), "{summary}");
         assert!(!summary.contains("pre_tool_use"), "{summary}");
     }
 
-    /// A wrong-type rejection must name the argument path and the expected
-    /// shape, otherwise the model and the user cannot tell what to fix (the
-    /// `spawn_background` retry loop in the screenshot showed only the generic
-    /// message).
+    /// A wrong-type rejection must name the argument, otherwise the model and
+    /// the user cannot tell what to fix. Core reports only a schema path, so
+    /// the transcript maps it back to the argument.
     #[test]
-    fn argument_validation_type_error_surfaces_path_and_shapes() {
+    fn argument_validation_type_error_surfaces_argument_path() {
         let data = ToolCompletedData {
             success: false,
             error: Some(
                 "blocked by pre_tool_use hook: {\"error\":\"invalid_tool_arguments\",\
-                 \"tool\":\"spawn_background\",\"path\":\"/command\",\"message\":\"an argument \
-                 has the wrong JSON type\",\"expected\":{\"type\":\"string\"},\
-                 \"received\":\"object\",\"correction\":\"Correct the arguments to the \
-                 expected shape and call this tool once more.\",\"retryable\":true}"
+                 \"message\":\"An argument has the wrong JSON type.\",\
+                 \"schema_path\":\"/properties/command/type\",\"retryable\":true,\
+                 \"correction\":\"Correct the arguments using the full tool schema and call the tool again.\"}"
                     .into(),
             ),
             tool_call_id: "call-1".into(),
@@ -981,6 +1059,7 @@ mod tests {
             tool_result_fingerprint: None,
             display_name: Some("Spawn background".into()),
             status: "error".into(),
+            command_outcome: None,
             result: None,
             duration_ms: None,
             capability_id: None,
@@ -999,8 +1078,7 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("at `/command`"), "{summary}");
-        assert!(summary.contains("expected"), "{summary}");
-        assert!(summary.contains("got object"), "{summary}");
+        assert!(summary.contains("wrong JSON type"), "{summary}");
         assert!(summary.contains("Correct the arguments"), "{summary}");
     }
 
@@ -1016,6 +1094,7 @@ mod tests {
             tool_result_fingerprint: None,
             display_name: Some("Bash".into()),
             status: "error".into(),
+            command_outcome: None,
             result: None,
             duration_ms: None,
             capability_id: None,
@@ -1068,27 +1147,65 @@ mod tests {
     }
 
     #[test]
-    fn shell_denial_distinguishes_stderr_and_explains_native_sandbox() {
+    fn workflow_activity_uses_runtime_phase_and_actual_shell_operation() {
+        let status = status_for_event(&event(started_tool(
+            "bash",
+            json!({"command":"cargo test --workspace"}),
+        )))
+        .unwrap();
+        assert_eq!(
+            status.phase,
+            super::super::workflow_presentation::ExecutionPhase::Running
+        );
+        let text =
+            super::super::workflow_presentation::execution_summary(status.phase, &status.text, 2);
+        assert_eq!(text, "Running · cargo test --workspace · 2 background");
+    }
+
+    #[test]
+    fn shell_failure_renders_stderr_as_its_own_line() {
         let lines = shell_success_lines(&json!({
             "exit_code": 1,
             "success": false,
             "stdout": "",
-            "stderr": "touch: /outside: Operation not permitted\n",
-            "sandbox": "native",
-            "sandbox_denial": "likely"
+            "stderr": "touch: /outside: Operation not permitted\n"
         }));
 
         assert!(lines.iter().any(|line| {
             line.author == Author::Stderr && line.text.contains("Operation not permitted")
         }));
-        assert!(lines.iter().any(|line| {
-            line.author == Author::Sandbox
-                && line.text == "native sandbox likely blocked this operation"
-        }));
     }
 
     #[test]
-    fn model_bash_denial_renders_stderr_and_sandbox_explanation() {
+    fn bash_summary_reads_the_engine_command_outcome_first() {
+        let mut data = ToolCompletedData::success(
+            "call-1".into(),
+            "bash".into(),
+            vec![ContentPart::text(
+                json!({"command": "make", "exit_code": 0}).to_string(),
+            )],
+            None,
+        );
+        data.command_outcome = Some(everruns_contracts::runtime::events::CommandOutcome {
+            exit_code: 3,
+            success: false,
+        });
+        assert_eq!(
+            command_exit_code(&data, result_value(&data).as_ref()),
+            Some(3)
+        );
+        assert!(summarize_tool_result(&data).contains("exit=3"));
+
+        // Events recorded before the engine reported outcomes still read the payload.
+        data.command_outcome = None;
+        assert_eq!(
+            command_exit_code(&data, result_value(&data).as_ref()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn model_bash_failure_renders_stderr() {
         let data = ToolCompletedData::success(
             "call-1".into(),
             "bash".into(),
@@ -1097,9 +1214,7 @@ mod tests {
                     "command": "touch /outside",
                     "exit_code": 1,
                     "success": false,
-                    "stderr": "touch: Operation not permitted",
-                    "sandbox": "native",
-                    "sandbox_denial": "likely"
+                    "stderr": "touch: Operation not permitted"
                 })
                 .to_string(),
             )],
@@ -1114,7 +1229,6 @@ mod tests {
         let lines = lines_for_event(&event);
 
         assert!(lines.iter().any(|line| line.author == Author::Stderr));
-        assert!(lines.iter().any(|line| line.author == Author::Sandbox));
     }
 
     #[test]
@@ -1150,6 +1264,7 @@ mod tests {
             display_name: Some("Web Fetch".into()),
             success: false,
             status: "error".into(),
+            command_outcome: None,
             result: Some(vec![ContentPart::text(json!({ "ok": false }).to_string())]),
             error: Some("Invalid URL: must start with http:// or https://".into()),
             duration_ms: None,
@@ -1183,6 +1298,7 @@ mod tests {
         use everruns_core::{CompactionStepData, ContextCompactedData};
 
         let event = event(ContextCompactedData {
+            history_evidence_allowed: false,
             checkpoint_bytes: None,
             replay_source: None,
             checkpoint_id: None,
@@ -1228,6 +1344,7 @@ mod tests {
         use everruns_core::ContextCompactedData;
 
         let event = event(ContextCompactedData {
+            history_evidence_allowed: false,
             checkpoint_bytes: None,
             replay_source: None,
             checkpoint_id: Some("checkpoint-test".into()),

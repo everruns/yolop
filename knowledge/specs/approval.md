@@ -8,15 +8,17 @@ description: Defines when Yolop requests confirmation before consequential actio
 
 Status: v2 implemented.
 
-Yolop also has a hard shell `approval_policy`. It composes with
-`sandbox_mode`, gates untrusted commands or full-access escalation in the TUI,
-and fails closed in non-interactive hosts. This specification remains focused
-on the separate soft-approval layer.
+Soft approval is Yolop's only approval layer, in the TUI and in ACP alike.
+Nothing blocks a tool call behind a prompt: no tool-permission gate, no
+memory gate, no session grants, and ACP never sends
+`session/request_permission` for a tool. Shell commands are not contained
+either (see [shell execution](./sandboxing.md)).
 
-ACP also composes this guidance with the upstream `everruns-core` interactive
-tool-approval capability. Yolop supplies the central `approval_mode` live on
-each call, while upstream owns tool-risk classification, permission decisions,
-and remembered allow/reject answers.
+Decision (owner, 2026-12-15): Yolop is "anti-approve". Hard gates interrupt
+safe work and train reflexive yes; consent belongs in the conversation, with a
+`record_approval` entry for each grant. Earlier gates (memory writes, the ACP
+tool gate built on upstream `tool_approval`, the shell escalation prompt) are
+removed, and sessions that retained their capability ids resume without them.
 
 ## Why
 
@@ -139,7 +141,7 @@ Three seams carry the difference:
   `settings.toml`, not per-agent config, so `SettingsApprovalModes` implements
   the upstream `ApprovalModeStore` over `ConfigService` and `SettingsStore`:
   reads go through the config service on every call, so `/setup approval`,
-  `set_approval_mode`, and `set_config approval_mode` all take effect on the
+  `set_approval_mode`, and `yolop config set approval_mode` all take effect on the
   next turn, and writes land in settings.toml so the level outlives the
   session. Because the answer is central, the store always answers `Some` and
   capability config never gets a say.
@@ -164,12 +166,12 @@ surfaces rather than capability behavior.
 ## Non-goals
 
 - **Not a hard sandbox.** Soft approval cannot *prevent* a tool call; it asks
-  the model to. The hard shell approval policy and deterministic hooks can
-  reject known operations, while the
-  implemented [`sandboxing`](./sandboxing.md) boundary contains arbitrary shell
-  execution. These controls compose with soft approval; they do not replace it.
-- **No bespoke approval UI.** Consent is spoken in chat; there is deliberately
-  no modal or button.
+  the model to. User hooks and the process-control guard (which refuses a
+  command that visibly signals the Yolop process) can stop known operations;
+  nothing contains arbitrary shell execution (see
+  [shell execution](./sandboxing.md)).
+- **No hard gates and no approval UI.** Consent is spoken in chat; there is
+  deliberately no modal, button, or editor permission request.
 
 ## Git history changes
 

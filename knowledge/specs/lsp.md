@@ -53,7 +53,7 @@ harness, because it spawns external server processes. Enable it per user in
 ref = "lsp"
 ```
 
-or by asking yolop to update config (`set_config key=capabilities`). A
+or by asking yolop to update config (`yolop config set capabilities --json`). A
 runtime test (`coding_harness_does_not_enable_lsp_by_default`) guards the
 opt-in contract.
 

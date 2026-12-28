@@ -2,7 +2,7 @@
 // providers and reopenable workspace. SqliteHosting owns canonical execution.
 
 pub mod background_wake;
-mod compaction_checkpoint;
+pub(crate) mod catalog;
 pub mod credit_exhaustion;
 pub(crate) mod discovered_profiles;
 pub(crate) mod engine;
@@ -10,9 +10,7 @@ mod engine_hosting;
 mod engine_keys;
 mod engine_platform;
 mod engine_workspace;
-mod mcp_compat;
-pub(crate) mod mcp_readiness;
-pub mod migration;
+pub(crate) mod jsonl;
 mod session_start;
 // Stopgap classifiers for OpenRouter account gates (403 attestation, 404
 // data-policy / guardrail). Replace with the upstream structured error once
@@ -21,15 +19,20 @@ pub(crate) mod attestation;
 pub(crate) mod reasoning;
 pub(crate) mod saved_sessions;
 pub mod session;
-mod session_layout;
+pub(crate) mod session_labels;
 pub mod session_log;
 pub(crate) mod speed;
-pub(crate) mod tool_cancel;
 pub(crate) mod turn_scope;
 
 use crate::capabilities::mcp::McpCapability as YolopMcpCapability;
-use crate::capabilities::memory::{GlobalMemoryCapability, MEMORY_CAPABILITY_ID, MemoryStore};
+use crate::capabilities::memory::{
+    AGENT_MEMORY_CAPABILITY_ID, AgentMemoryCapability, LEGACY_MEMORY_CAPABILITY_ID,
+};
 use crate::capabilities::yolop::{YOLOP_CAPABILITY_ID, YolopCapability};
+
+/// Hard approval gates earlier sessions retained: the memory gate and the
+/// ACP tool gate. Yolop's approval is soft only.
+const RETIRED_GATE_CAPABILITY_IDS: &[&str] = &["yolop_memory_approval", "tool_approval"];
 use crate::capabilities::{
     AGENT_COMMANDS_CAPABILITY_ID, AST_GREP_CAPABILITY_ID, ATTRIBUTION_CAPABILITY_ID,
     AgentCommandsCapability, AstEditCapability, AstGrepCapability, AttributionCapability,
@@ -44,19 +47,17 @@ use crate::capabilities::{
     ModelRuntimeContextCapability, ModelsCapability, NativeEditToolsCapability,
     PROGRESS_GUARD_CAPABILITY_ID, ProgressGuardCapability, REPO_MAP_CAPABILITY_ID,
     REX_CAPABILITY_ID, RepoMapCapability, RexCapability, SESSIONS_CAPABILITY_ID,
-    SOFT_APPROVAL_CAPABILITY_ID, SessionsCapability, SetupCliCapability,
-    TOOL_ARGUMENT_VALIDATION_CAPABILITY_ID, ThreadRouting, ToolArgumentValidationCapability,
+    SOFT_APPROVAL_CAPABILITY_ID, SessionsCapability, SetupCliCapability, ThreadRouting,
     WORKTREE_CAPABILITY_ID, WorktreeCapability, coordination_project_id, inherited_launch_args,
     process_thread_launcher,
 };
-use crate::config::capability_settings::{CapabilityCatalog, apply_capability_settings};
+use crate::config::capability_settings::apply_capability_settings;
 use crate::config::mcp::McpConfigStore;
 use crate::config::{Settings, SettingsStore};
 use crate::connectors::{
     CONNECTORS_CAPABILITY_ID, ConnectionCatalog, ConnectionStore, ConnectorsCapability,
     YolopConnectionResolver, default_connections_path,
 };
-use crate::exec::sandbox::SandboxProvider;
 use crate::exec::tools::Workspace;
 use crate::session_state::checkpoint::CheckpointManager;
 use crate::tui::host_ui::{HostUi, TuiHandle, UiCommand, UiRequest};
@@ -68,8 +69,9 @@ use everruns_core::builtins::{
     InfinityContextCapability, LOOP_DETECTION_CAPABILITY_ID, LoopDetectionCapability,
     MessageMetadataCapability, PROMPT_CACHING_CAPABILITY_ID, PromptCachingCapability,
     SKILLS_CAPABILITY_ID, STATELESS_TODO_LIST_CAPABILITY_ID, ScopedSkillsCapability,
-    StatelessTodoListCapability, TOOL_CALL_REPAIR_CAPABILITY_ID,
-    TOOL_OUTPUT_PERSISTENCE_CAPABILITY_ID, TOOL_SEARCH_CAPABILITY_ID, ToolCallRepairCapability,
+    StatelessTodoListCapability, TOOL_ARGUMENT_VALIDATION_CAPABILITY_ID,
+    TOOL_CALL_REPAIR_CAPABILITY_ID, TOOL_OUTPUT_PERSISTENCE_CAPABILITY_ID,
+    TOOL_SEARCH_CAPABILITY_ID, ToolArgumentValidationCapability, ToolCallRepairCapability,
     ToolOutputPersistenceCapability, ToolSearchCapability,
 };
 // host 0.19 absorbed the session services; the standalone crate's copy writes to
@@ -81,7 +83,7 @@ use everruns_core::host::{
 // #3111/#3119 moved the hosted and environment capability implementations out
 // of everruns-core into the platform and integration crates.
 use everruns_capabilities::capabilities::{
-    SESSION_TASKS_CAPABILITY_ID, SUBAGENTS_CAPABILITY_ID, USER_HOOKS_CAPABILITY_ID,
+    SESSION_TASKS_CAPABILITY_ID, SPAWN_AGENTS_CAPABILITY_ID, USER_HOOKS_CAPABILITY_ID,
     UserHooksCapability,
 };
 use everruns_contracts::AgentLoopError;
@@ -95,12 +97,10 @@ use everruns_contracts::{DriverRegistry, ProviderMetadata};
 use everruns_core::SessionStore;
 use everruns_core::SessionTaskRegistry;
 use everruns_core::command::{CommandDescriptor, CommandResult};
+use everruns_core::host::RealDiskFileStore;
 use everruns_core::host::RuntimeProviderStore;
-use everruns_core::host::{RealDiskFileStore, WriteBlocklistFileStore};
 use everruns_core::host::{SessionFileSystemFactory, SessionFileSystemFactoryContext};
 use everruns_core::mcp::{McpAuthProvider, McpAuthRequest, McpCredential};
-use everruns_core::session_file::build_grep_search_result;
-use everruns_core::session_path::GrepPathPattern;
 use everruns_core::{
     CapabilityRegistry, Controls, InputMessage, ReasoningConfig, ScopedMcpServers,
     SessionFileSystem,
@@ -116,15 +116,13 @@ use everruns_integrations::filesystem::{FileSystemCapability, SESSION_FILE_SYSTE
 use everruns_integrations::web_fetch::{WEB_FETCH_CAPABILITY_ID, WebFetchCapability};
 use everruns_integrations::web_search::{WEB_SEARCH_CAPABILITY_ID, WebSearchCapability};
 use everruns_llmsim::LlmSimConfig;
-use ignore::WalkBuilder;
-use regex::RegexBuilder;
 
 use crate::capabilities::host::SetupController;
 use crate::exec::workspace_host::WorkspaceHost;
 use crate::exec::worktree::{WorktreeManager, detect_repo_root, restore_worktree_from_metadata};
 use crate::runtime::session_log::{
     JsonlEventEmitter, SessionKind, SessionWorkspaceMetadata, latest_session_title,
-    read_session_workspace_metadata, replay, session_dir_path, session_log_path,
+    read_session_workspace_metadata, session_dir_path, session_log_path,
     update_session_workspace_title,
 };
 use std::collections::HashSet;
@@ -132,28 +130,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{RwLock as AsyncRwLock, mpsc};
-
-// TM-FS: upstream deprecated `DEFAULT_WRITE_BLOCKLIST` in favour of
-// `WorkspacePolicy`. Swapping yolop's write-protection over is a
-// security-relevant change that deserves its own review rather than riding
-// along with the 0.18 migration, so the legacy list stays for now behind a
-// single alias instead of an `allow` at every call site.
-#[cfg(test)]
-// Yolop's own traversal skip-list; upstream dropped its exported constant with
-// the WorkspacePolicy move. The agent's write guard is still
-// `WriteBlocklistFileStore` around the session file store.
-const WRITE_BLOCKLIST: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".venv",
-    "venv",
-    ".tox",
-    ".gradle",
-];
 
 /// Default no-output stream-liveness window. Matches everruns-core's Reason
 /// atom default and the provider reconnect first-item bound so silent HTTP 200
@@ -215,11 +191,11 @@ impl McpAuthProvider for StoredMcpAuthProvider {
     ) -> anyhow::Result<Option<McpCredential>> {
         let key = Self::provider_key(request);
         let keyed_request = McpAuthRequest {
-            session_id: request.session_id,
             server_url: request.server_url,
             server_name: key,
             auth_mode: request.auth_mode.clone(),
             oauth_provider_id: None,
+            session_id: request.session_id,
         };
         self.oauth.authorization(&keyed_request).await
     }
@@ -382,307 +358,9 @@ impl SessionFileSystemFactory for CodingCliSessionFileSystemFactory {
             )?
             .with_extra_roots(&self.extra_roots)?,
         );
-        let write_blocklist: Arc<dyn SessionFileSystem> =
-            Arc::new(WriteBlocklistFileStore::new(composite.clone()));
-        Ok(Arc::new(GrepOptionsForwardingFileStore::new(
-            write_blocklist,
-            composite.clone(),
-            composite,
-        )))
-    }
-}
-
-// TODO(everruns#2830): Remove this adapter after upgrading to the first
-// everruns-runtime release containing https://github.com/everruns/everruns/pull/2830.
-// Version 0.17.12's write-blocklist decorator drops `grep_files_with_options`;
-// all mutations must still pass through that decorator while contextual grep
-// can safely use the same read backend directly.
-struct GrepOptionsForwardingFileStore {
-    policy: Arc<dyn SessionFileSystem>,
-    display: Arc<dyn SessionFileSystem>,
-    grep_backend: Arc<dyn SessionFileSystem>,
-}
-
-// Upstream's real-disk backend retains every scanned file and therefore aborts
-// after 5 MiB. Yolop scans one file at a time instead: input memory stays
-// bounded per file while the existing match and response budgets remain intact.
-const MAX_GREP_PATTERN_LEN: usize = 1_000;
-const MAX_GREP_REGEX_BYTES: usize = 512 * 1024;
-const MAX_GREP_FILE_BYTES: usize = 512 * 1024;
-
-async fn grep_workspace_with_options(
-    root: PathBuf,
-    pattern: &str,
-    options: &GrepOptions,
-) -> everruns_contracts::error::Result<GrepSearchResult> {
-    if pattern.len() > MAX_GREP_PATTERN_LEN {
-        return Err(AgentLoopError::tool(format!(
-            "Regex pattern too long (max {MAX_GREP_PATTERN_LEN} characters)"
-        )));
-    }
-    if options
-        .path_pattern
-        .as_ref()
-        .is_some_and(|path| path.len() > MAX_GREP_PATTERN_LEN)
-    {
-        return Err(AgentLoopError::tool(format!(
-            "Path pattern too long (max {MAX_GREP_PATTERN_LEN} characters)"
-        )));
-    }
-
-    let regex = RegexBuilder::new(pattern)
-        .size_limit(MAX_GREP_REGEX_BYTES)
-        .build()
-        .map_err(|error| AgentLoopError::tool(format!("Invalid regex pattern: {error}")))?;
-    let path_matcher = options
-        .path_pattern
-        .as_deref()
-        .map(GrepPathPattern::new)
-        .transpose()?;
-    let options = options.clone();
-
-    tokio::task::spawn_blocking(
-        move || -> everruns_contracts::error::Result<GrepSearchResult> {
-            let mut matches = Vec::new();
-            let mut blocks = Vec::new();
-            let mut total_matches = 0usize;
-            let mut returned_matches = 0usize;
-            let mut bytes_returned = 0usize;
-            let mut bytes_total = 0usize;
-            let mut remaining_offset = options.offset;
-            let mut remaining_limit = options.limit;
-
-            let mut builder = WalkBuilder::new(&root);
-            builder
-                .hidden(false)
-                .git_ignore(true)
-                .git_global(false)
-                .git_exclude(true)
-                .sort_by_file_path(|left, right| left.cmp(right));
-
-            for entry in builder.build().filter_map(std::result::Result::ok) {
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    continue;
-                }
-                let canonical_path = entry.path().display().to_string();
-                if let Some(matcher) = path_matcher.as_ref() {
-                    // `GrepPathPattern::is_match` normalizes its input as a path
-                    // relative to the search root (it strips a leading `/workspace`
-                    // alias and a leading slash), not a real disk path. A directory-
-                    // anchored pattern like `src/**/*.rs` can never match the full
-                    // absolute `canonical_path`, which starts with the workspace's
-                    // real, unrelated filesystem prefix (temp dir, home dir, ...).
-                    // Match against the root-relative path instead; `canonical_path`
-                    // itself stays absolute for the returned match's `path` field.
-                    let relative_match_path = entry
-                        .path()
-                        .strip_prefix(&root)
-                        .map(|relative| {
-                            relative
-                                .to_string_lossy()
-                                .replace(std::path::MAIN_SEPARATOR, "/")
-                        })
-                        .unwrap_or_else(|_| canonical_path.clone());
-                    if !matcher.is_match(&relative_match_path) {
-                        continue;
-                    }
-                }
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
-                };
-                if metadata.len() > MAX_GREP_FILE_BYTES as u64 {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(entry.path()) else {
-                    continue;
-                };
-                if !SessionFile::is_text_content(&bytes) {
-                    continue;
-                }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    continue;
-                };
-
-                let file_matches = text.lines().filter(|line| regex.is_match(line)).count();
-                total_matches = total_matches.saturating_add(file_matches);
-                let skip = remaining_offset.min(file_matches);
-                remaining_offset -= skip;
-                let selected = file_matches.saturating_sub(skip).min(remaining_limit);
-                remaining_limit -= selected;
-                if selected == 0 {
-                    continue;
-                }
-
-                let file_result = build_grep_search_result(
-                    vec![(canonical_path, text)],
-                    &regex,
-                    &GrepOptions {
-                        path_pattern: None,
-                        before_context: options.before_context,
-                        after_context: options.after_context,
-                        offset: skip,
-                        limit: selected,
-                        max_bytes: options.max_bytes.saturating_sub(bytes_returned),
-                    },
-                );
-                returned_matches = returned_matches.saturating_add(file_result.returned_matches);
-                bytes_returned = bytes_returned.saturating_add(file_result.bytes_returned);
-                bytes_total = bytes_total.saturating_add(file_result.bytes_total);
-                matches.extend(file_result.matches);
-                blocks.extend(file_result.blocks);
-            }
-
-            let next_offset = options.offset.saturating_add(returned_matches);
-            Ok(GrepSearchResult {
-                matches,
-                blocks,
-                total_matches,
-                returned_matches,
-                bytes_returned,
-                bytes_total,
-                next_offset: (next_offset < total_matches).then_some(next_offset),
-                byte_truncated: bytes_returned < bytes_total,
-            })
-        },
-    )
-    .await
-    .map_err(|error| AgentLoopError::tool(format!("grep walk join failed: {error}")))?
-}
-
-impl GrepOptionsForwardingFileStore {
-    fn new(
-        policy: Arc<dyn SessionFileSystem>,
-        display: Arc<dyn SessionFileSystem>,
-        grep_backend: Arc<dyn SessionFileSystem>,
-    ) -> Self {
-        Self {
-            policy,
-            display,
-            grep_backend,
-        }
-    }
-}
-
-#[async_trait]
-impl SessionFileSystem for GrepOptionsForwardingFileStore {
-    fn display_root(&self) -> String {
-        self.display.display_root()
-    }
-
-    fn display_path(&self, path: &str) -> String {
-        self.display.display_path(path)
-    }
-
-    fn resolve_path(&self, input: &str) -> String {
-        self.display.resolve_path(input)
-    }
-
-    fn is_mount_resolver(&self) -> bool {
-        self.display.is_mount_resolver()
-    }
-
-    async fn read_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<Option<SessionFile>> {
-        self.policy.read_file(session_id, path).await
-    }
-
-    async fn write_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-        content: &str,
-        encoding: &str,
-    ) -> everruns_contracts::error::Result<SessionFile> {
-        self.policy
-            .write_file(session_id, path, content, encoding)
-            .await
-    }
-
-    async fn write_file_if_content_matches(
-        &self,
-        session_id: SessionId,
-        path: &str,
-        expected_content: &str,
-        expected_encoding: &str,
-        content: &str,
-        encoding: &str,
-    ) -> everruns_contracts::error::Result<Option<SessionFile>> {
-        self.policy
-            .write_file_if_content_matches(
-                session_id,
-                path,
-                expected_content,
-                expected_encoding,
-                content,
-                encoding,
-            )
-            .await
-    }
-
-    async fn delete_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-        recursive: bool,
-    ) -> everruns_contracts::error::Result<bool> {
-        self.policy.delete_file(session_id, path, recursive).await
-    }
-
-    async fn list_directory(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<Vec<FileInfo>> {
-        self.policy.list_directory(session_id, path).await
-    }
-
-    async fn stat_file(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<Option<FileStat>> {
-        self.policy.stat_file(session_id, path).await
-    }
-
-    async fn grep_files(
-        &self,
-        session_id: SessionId,
-        pattern: &str,
-        path_pattern: Option<&str>,
-    ) -> everruns_contracts::error::Result<Vec<GrepMatch>> {
-        self.policy
-            .grep_files(session_id, pattern, path_pattern)
-            .await
-    }
-
-    async fn grep_files_with_options(
-        &self,
-        session_id: SessionId,
-        pattern: &str,
-        options: &GrepOptions,
-    ) -> everruns_contracts::error::Result<GrepSearchResult> {
-        self.grep_backend
-            .grep_files_with_options(session_id, pattern, options)
-            .await
-    }
-
-    async fn create_directory(
-        &self,
-        session_id: SessionId,
-        path: &str,
-    ) -> everruns_contracts::error::Result<FileInfo> {
-        self.policy.create_directory(session_id, path).await
-    }
-
-    async fn seed_initial_file(
-        &self,
-        session_id: SessionId,
-        file: &InitialFile,
-    ) -> everruns_contracts::error::Result<()> {
-        self.policy.seed_initial_file(session_id, file).await
+        // The engine wraps this store in the agent's `WorkspacePolicy::read_write`,
+        // which denies writes into `.git` and dependency/build directories.
+        Ok(composite)
     }
 }
 
@@ -1189,7 +867,26 @@ impl SessionFileSystem for CodingCliSessionFileStore {
                 .grep_files_with_options(session_id, pattern, &routed)
                 .await;
         }
-        grep_workspace_with_options(self.workspace.host_root()?, pattern, options).await
+        // Upstream's bounded disk grep reports workspace-relative session paths;
+        // yolop shows the model physical repository paths, as read/edit do.
+        let mut result = self
+            .workspace_store()?
+            .grep_files_with_options(session_id, pattern, options)
+            .await?;
+        let root = self.workspace.host_root()?;
+        let root = root.canonicalize().unwrap_or(root);
+        let physical = |path: &str| {
+            root.join(path.trim_start_matches('/'))
+                .display()
+                .to_string()
+        };
+        for found in &mut result.matches {
+            found.path = physical(&found.path);
+        }
+        for block in &mut result.blocks {
+            block.path = physical(&block.path);
+        }
+        Ok(result)
     }
 
     async fn create_directory(
@@ -1570,6 +1267,7 @@ impl Provider {
     pub fn presence_env_vars(self) -> &'static [&'static str] {
         match self {
             Provider::Ollama => &["OLLAMA_BASE_URL", "OLLAMA_API_KEY"],
+            Provider::Custom => &["CUSTOM_BASE_URL", "CUSTOM_API_KEY"],
             _ => self.token_env_vars(),
         }
     }
@@ -2014,7 +1712,45 @@ pub(crate) fn registered_drivers(settings: Arc<SettingsStore>) -> DriverRegistry
     driver_registry
 }
 
+type ValidationKey = (String, String, [u8; 32]);
+
 impl ResolvedModel {
+    /// Keep the issuing OAuth route and rotation policy on every driver path.
+    pub(crate) fn driver_config(&self) -> everruns_contracts::ProviderConfig {
+        let mut config = everruns_contracts::ProviderConfig::new(self.provider_type.clone());
+        if let Some(key) = &self.api_key {
+            config = config.with_api_key(key);
+        }
+        if let Some(url) = &self.base_url {
+            config = config.with_base_url(url);
+        }
+        if let Some(metadata) = &self.provider_metadata {
+            config = config.with_metadata(metadata.clone());
+        }
+        config
+    }
+
+    // Never retain a second copy of the bearer in the availability cache.
+    fn validation_key(&self) -> ValidationKey {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in [&self.base_url, &self.api_key] {
+            let bytes = field.as_deref().unwrap_or_default().as_bytes();
+            hash.update(bytes.len().to_le_bytes());
+            hash.update(bytes);
+        }
+        if let Some(meta) = &self.provider_metadata {
+            hash.update(
+                serde_json::to_vec(&(&meta.account_id, &meta.extra)).expect("JSON metadata"),
+            );
+        }
+        (
+            self.provider_type.to_string(),
+            self.model.clone(),
+            hash.finalize().into(),
+        )
+    }
+
     pub(crate) fn provider_key(&self) -> everruns_contracts::runtime_provider::ProviderKey {
         self.provider_metadata
             .as_ref()
@@ -2943,19 +2679,6 @@ where
     let Some(error) = turn_failure(&first) else {
         return first;
     };
-    // A chained `previous_response_id` can expire on the server while tools
-    // run; the transcript is intact, so a fresh turn replaying it recovers.
-    // This is separate from reasoning recovery (which changes the effort),
-    // retried here with the same input and no notice.
-    // TODO(upstream): drop this once everruns-provider retries referenced-response
-    // expiry in-turn; kept until the everruns release with the native fix ships.
-    if reasoning::is_expired_response_chain_error(&error) {
-        tracing::warn!("previous server response expired; turn retried statelessly");
-        if let Some(metadata) = input.metadata.as_mut() {
-            metadata.remove("yolop.observe_admission");
-        }
-        return run(input).await;
-    }
     // What the model names comes first: on a mid-turn `set_model` the level is
     // already chosen and only the in-flight request missed it, so the retry
     // honors that choice instead of overwriting it with a profile default.
@@ -3266,11 +2989,14 @@ fn default_coding_harness_capabilities(client_commands: bool) -> Vec<CapabilityR
         // Deeper coordinator trees need room beyond the upstream depth-two
         // default. Keep the existing active-descendant bound while the
         // per-session fan-out and total-task ceilings remain intact.
+        // `spawn_agents` replaced `subagents` upstream (everruns#5654); the
+        // Framework catalog serves it, so yolop only configures it.
         CapabilityRef::with_config(
-            SUBAGENTS_CAPABILITY_ID,
+            SPAWN_AGENTS_CAPABILITY_ID,
             serde_json::json!({
-                "max_subagent_depth": 5,
-                "max_active_descendant_tasks": 32
+                "self": true,
+                "max_depth": 5,
+                "max_open": 32
             }),
         ),
         // One web search tool. Automatic asks the model provider's own search
@@ -3294,7 +3020,7 @@ fn default_coding_harness_capabilities(client_commands: bool) -> Vec<CapabilityR
         CapabilityRef::new(CONFIG_CAPABILITY_ID),
         CapabilityRef::new(CONNECTORS_CAPABILITY_ID),
         CapabilityRef::new(crate::extensions::manage::EXTENSIONS_CAPABILITY_ID),
-        CapabilityRef::new(MEMORY_CAPABILITY_ID),
+        CapabilityRef::new(AGENT_MEMORY_CAPABILITY_ID),
         CapabilityRef::new(HOOKS_CAPABILITY_ID),
         CapabilityRef::new(crate::capabilities::mcp::MCP_CAPABILITY_ID),
         CapabilityRef::new(YOLOP_CAPABILITY_ID),
@@ -3456,9 +3182,6 @@ pub struct BuiltRuntime {
     /// to resolve credentials when querying provider models APIs and to show
     /// per-provider connection status in the setup overlay.
     pub settings: Arc<SettingsStore>,
-    /// CLI-only sandbox override for this process, if present. Hosts use this
-    /// to display the runtime's effective mode without persisting it.
-    pub sandbox_mode_override: Option<crate::config::SandboxMode>,
     /// Receiver for terminal-side commands emitted by
     /// [`ClientCommandsCapability`]. The TUI drains it in its event loop;
     /// other hosts ignore it. Empty/never-written when
@@ -3467,8 +3190,6 @@ pub struct BuiltRuntime {
     /// Receiver for extension `ui/ask` requests; the TUI prompts the user and
     /// answers each via its oneshot. Empty/never-written outside the TUI.
     pub ask_rx: mpsc::UnboundedReceiver<crate::tui::host_ui::AskRequest>,
-    /// Receiver for hard shell escalation approvals. Only the TUI services it.
-    pub sandbox_approval_rx: crate::sandbox_approval::ApprovalReceiver,
     /// Receiver for everruns background-task completion signals, delivered via
     /// the wake seam (`background_wake`). The host (TUI/ACP) drains it and runs
     /// a streamed turn so the agent reacts to finished `spawn_background` work.
@@ -3513,13 +3234,9 @@ pub struct RuntimeHandles {
     /// handle), so `/mcp login` uses it rather than a separate handle.
     pub connections: Arc<ConnectionStore>,
     mcp_config: Arc<crate::capabilities::mcp::McpSessionConfig>,
-    /// Shared containment provider for host-triggered shell commands.
-    pub(crate) sandbox: Arc<dyn SandboxProvider>,
-    pub(crate) sandbox_approval_gate: Arc<crate::sandbox_approval::ApprovalGate>,
     /// Whether this session coordinates threads: its profile enables the
     /// `coordination` capability and it is not itself a thread.
     pub(crate) coordinates_threads: bool,
-    pub(crate) approval_policy: crate::config::ApprovalPolicy,
     /// One-shot typed control service exposed only to conservative direct
     /// foreground Yolop CLI invocations from this session's Bash surface.
     pub(crate) control: Option<Arc<dyn crate::control::ControlService>>,
@@ -3549,6 +3266,22 @@ pub(crate) type ExtensionFactory =
     Arc<dyn Fn(&str) -> Result<Arc<dyn everruns_core::Capability>, String> + Send + Sync>;
 
 impl RuntimeHandles {
+    /// Commit an editor submission before acknowledging it. Observation later
+    /// waits on this admission rather than resubmitting its content.
+    pub(crate) async fn admit_input(
+        &self,
+        id: everruns::MessageId,
+        mut input: InputMessage,
+    ) -> anyhow::Result<everruns::SentMessage> {
+        self.host.sync_model(self.session_id).await?;
+        self.events.materializer().ensure()?;
+        input.metadata.get_or_insert_default().insert(
+            "yolop.frontend_host".into(),
+            serde_json::json!(self.host.profile.platform.instance),
+        );
+        Ok(self.session.send_with_id(id, input).await?)
+    }
+
     /// Stop trace forwarding and wait for each extension server to flush.
     ///
     /// Every host path that ends a session calls this before dropping the
@@ -3668,9 +3401,6 @@ impl RuntimeHandles {
     /// model context. No mutable shadow session catalog is updated here.
     pub async fn reload_mcp_servers(&self) -> anyhow::Result<Vec<String>> {
         let names = self.mcp_config.reload().await?;
-        if let Some(readiness) = &self.host.profile.mcp_readiness {
-            readiness.invalidate_session(self.session_id);
-        }
         self.session.refresh_mcp().await?;
         Ok(names)
     }
@@ -3686,17 +3416,11 @@ impl RuntimeHandles {
 
     pub(crate) async fn mcp_discovery_statuses(
         &self,
-    ) -> anyhow::Result<Vec<(String, mcp_readiness::McpDiscoveryStatus)>> {
-        use everruns::hosting::SessionHosting;
-        let Some(readiness) = &self.host.profile.mcp_readiness else {
+    ) -> anyhow::Result<Vec<(String, everruns::McpDiscoveryStatus)>> {
+        if !self.host.profile.mcp_readiness {
             return Ok(Vec::new());
-        };
-        readiness
-            .statuses(
-                &self.host.profile.native.reader(self.session_id),
-                self.session_id,
-            )
-            .await
+        }
+        Ok(self.session.mcp_discovery_statuses().await?)
     }
 
     pub async fn list_mcp_tool_names(&self) -> Vec<String> {
@@ -3806,7 +3530,7 @@ pub struct ModelState {
     provider_store: Arc<dyn RuntimeProviderStore>,
     settings: Arc<SettingsStore>,
     driver_registry: DriverRegistry,
-    validated_models: Arc<AsyncRwLock<HashSet<(String, String)>>>,
+    validated_models: Arc<AsyncRwLock<HashSet<ValidationKey>>>,
 }
 
 impl ModelState {
@@ -3849,7 +3573,7 @@ impl ModelState {
         let resolved = selected.model_with_provider(&self.settings.snapshot())?;
         let provider_name = resolved.provider_type.to_string();
         let model_id = resolved.model.clone();
-        let cache_key = (provider_name.clone(), model_id.clone());
+        let cache_key = resolved.validation_key();
         if self.validated_models.read().await.contains(&cache_key) {
             return Ok(());
         }
@@ -3868,17 +3592,7 @@ impl ModelState {
             return Ok(());
         }
 
-        // Upstream removed its ResolvedModel -> ProviderConfig helper when it
-        // split credentials from model selection; build the config here.
-        let mut config = everruns_contracts::driver_registry::ProviderConfig::new(
-            resolved.provider_type.clone(),
-        );
-        if let Some(key) = &resolved.api_key {
-            config = config.with_api_key(key);
-        }
-        if let Some(base_url) = &resolved.base_url {
-            config = config.with_base_url(base_url);
-        }
+        let config = resolved.driver_config();
         let driver = self.driver_registry.create_chat_driver(&config)?;
         let discovered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let models = driver
@@ -3892,7 +3606,10 @@ impl ModelState {
             .await
         })
             .await
-            .map_err(|_| anyhow!("{provider_name} model availability check timed out; the turn was not started and is safe to resume"))??;
+            .map_err(|_| anyhow!("{provider_name} model availability check timed out; the turn was not started and is safe to resume"))?
+        .map_err(|err| {
+            crate::capabilities::model_discovery::catalog_error(selected.provider_name(), &err)
+        })?;
 
         // The catalog this check already paid for is also where a gateway
         // describes models the curated registry has never seen, so keep it
@@ -3972,8 +3689,15 @@ impl ModelState {
             .find(|entry| entry.provider == provider && entry.model == model)
             .map(|entry| entry.spec())
             .unwrap_or_else(|| model.to_string());
-        let selected =
-            ProviderChoice::default_for_provider_name(provider)?.resolve_model_spec(&spec)?;
+        let selected = resolve_for_settings(provider, &settings)?
+            .choice
+            .resolve_model_spec(&spec)?;
+        crate::capabilities::model_discovery::validate_selection(
+            &selected,
+            &settings,
+            &self.settings,
+        )
+        .await?;
         let resolved = selected.model_with_provider(&settings)?;
         self.provider_store
             .set_default_model_spec(resolved.model_spec())
@@ -4136,12 +3860,10 @@ fn base_system_prompt(client: Option<&ClientSystemPrompt>) -> String {
 /// fields default to "no override" so callers that don't care keep the
 /// existing behavior.
 pub struct BuildOptions {
+    pub simulation: crate::simulation::Options,
     pub llmsim_override: Option<LlmSimConfig>,
     pub session_kind: SessionKind,
     pub initial_prompt: Option<String>,
-    /// Per-process sandbox override. CLI flags use this instead of persisting
-    /// a settings change, so the next invocation returns to configured mode.
-    pub sandbox_mode_override: Option<crate::config::SandboxMode>,
     /// Register [`ClientCommandsCapability`], which contributes the
     /// terminal-side commands (help/tools/mcp/cwd/model/effort/clear/shell/quit)
     /// and drives them through the host UI channel. Only a host that can apply
@@ -4158,13 +3880,8 @@ pub struct BuildOptions {
     /// client-configured server wins on a name collision. Empty for hosts that
     /// do not carry per-session MCP config (the TUI, `--print`).
     pub client_mcp_servers: ScopedMcpServers,
-    /// Host that can interactively approve tool calls (ACP
-    /// `session/request_permission`). When set, the tool-approval gate is
-    /// registered and enforces the current approval level; hosts without an
-    /// interactive prompt (the TUI, `--print`) leave it `None`.
-    pub tool_approver: Option<Arc<dyn crate::capabilities::ToolApprover>>,
-    /// Sees each tool call before the approval gate (registered only with
-    /// `tool_approver`).
+    /// Sees each tool call before it runs (ACP v2 snapshots edited files).
+    /// Never blocks: yolop has no hard tool gate, approval is soft only.
     pub tool_observer: Option<crate::capabilities::ToolObserver>,
     /// Instructions an ACP v2 client supplies for the session.
     pub client_system_prompt: Option<ClientSystemPrompt>,
@@ -4189,7 +3906,7 @@ pub struct BuildOptions {
     /// [`provider_recovery_config`].
     pub provider_retry_config: Option<everruns_contracts::llm_retry::LlmRetryConfig>,
     /// Operator-defined environment context entries (`--env-context
-    /// KEY=VALUE`). Applied over sandbox builtins; the ACP editor identity
+    /// KEY=VALUE`). Applied over the builtin entries; the ACP editor identity
     /// (below) wins over these on the reserved `editor` key.
     pub extra_environment_context: Vec<(String, String)>,
     /// Detected ACP editor identity, rendered as the reserved `editor`
@@ -4211,16 +3928,15 @@ pub struct BuildOptions {
 impl Default for BuildOptions {
     fn default() -> Self {
         Self {
+            simulation: Default::default(),
             llmsim_override: None,
             session_kind: SessionKind::Interactive,
             initial_prompt: None,
-            sandbox_mode_override: None,
             extensions_dir_override: None,
             client_commands: false,
             client_ui: ClientUiContext::None,
             acp_allow_hosted_provider_fallback: true,
             client_mcp_servers: ScopedMcpServers::new(),
-            tool_approver: None,
             tool_observer: None,
             client_system_prompt: None,
             additional_directories: Vec::new(),
@@ -4381,16 +4097,7 @@ impl everruns_core::ProviderStore for YolopProviderStore {
         if resolved.provider_type == DriverId::LlmSim {
             return Ok(None);
         }
-        let mut config = everruns_contracts::driver_registry::ProviderConfig::new(
-            resolved.provider_type.clone(),
-        );
-        if let Some(key) = &resolved.api_key {
-            config = config.with_api_key(key);
-        }
-        if let Some(base_url) = &resolved.base_url {
-            config = config.with_base_url(base_url);
-        }
-        Ok(Some(config))
+        Ok(Some(resolved.driver_config()))
     }
 }
 
@@ -4407,14 +4114,6 @@ impl everruns_core::host::RuntimeProviderStore for YolopProviderStore {
     }
 }
 
-fn set_sandbox_environment_context(
-    registry: &EnvironmentContextRegistry,
-    mode: crate::config::SandboxMode,
-) {
-    registry.set("sandbox_mode", mode.as_str());
-    registry.set("network_access", crate::exec::sandbox::network_access(mode));
-}
-
 /// Environment context entry that tells a thread whose it is and where its
 /// work lands.
 const THREAD_CONTEXT_KEY: &str = "coordination_thread";
@@ -4427,7 +4126,7 @@ fn thread_context(
     if let Some(worktree) = worktree {
         context.push_str(&format!(
             " You work in your own git worktree at {} on branch {}. Commit your \
-             change there and name the branch in complete_assignment, so the \
+             change there and name the branch in finish, so the \
              coordinator can review it and bring it in.",
             worktree.path.display(),
             worktree.branch
@@ -4475,7 +4174,7 @@ fn additional_workspace_folders(root: &Path, folders: &[PathBuf]) -> Result<Vec<
     Ok(resolved)
 }
 
-/// Merge operator and protocol entries over the sandbox builtins. Later
+/// Merge operator and protocol entries over the builtin entries. Later
 /// sources win: CLI `--env-context` defaults over builtins, then the
 /// protocol-detected `editor` value over both on its reserved key.
 fn apply_extra_environment_context(
@@ -4501,21 +4200,8 @@ pub async fn build_with_options(
 ) -> Result<BuiltRuntime> {
     let canonical_root = std::fs::canonicalize(&workspace_root)
         .with_context(|| format!("canonicalize workspace: {}", workspace_root.display()))?;
-    // Unit-test binaries are libtest harnesses and cannot service the Linux
-    // worker subcommand. Real-binary coverage lives in tests/integration.rs.
-    #[cfg(all(test, target_os = "linux"))]
-    let sandbox_mode = options
-        .sandbox_mode_override
-        .unwrap_or(crate::config::SandboxMode::DangerFullAccess);
-    #[cfg(not(all(test, target_os = "linux")))]
-    let sandbox_mode = options
-        .sandbox_mode_override
-        .unwrap_or_else(|| settings.snapshot().sandbox_mode());
     let additional_directories =
         additional_workspace_folders(&canonical_root, &options.additional_directories)?;
-    let sandbox =
-        crate::exec::sandbox::provider_with_roots(sandbox_mode, additional_directories.clone());
-    let approval_policy = settings.snapshot().approval_policy();
 
     // Pin the SessionId so resume can re-attach to the same session folder
     // (directory name is the session id).
@@ -4523,15 +4209,16 @@ pub async fn build_with_options(
     let session_dir = session_dir_path(&sessions_dir, session_id);
     // Own the source before copying any history or coordination state.
     let mut startup_lease = Some(session_log::lock_session(&session_dir)?);
-    session_layout::migrate_background(&session_dir)?;
-    let coordination_store = CoordinationStore::open_for_host(
-        &sessions_dir,
-        session_id,
-        startup_lease.as_ref().expect("startup session lease"),
-    )
-    .context("initialize session coordination store")?;
+    // Sessions saved before the SQLite authority are no longer imported.
+    // Refuse before any setup writes into the old session's folder.
+    anyhow::ensure!(
+        !saved_sessions::legacy_journal(&session_dir, session_id).exists()
+            || saved_sessions::exists(&session_dir, session_id).await,
+        "session {session_id} was saved by an older Yolop and can no longer be opened; start a new session"
+    );
+    let coordination_store =
+        CoordinationStore::open(&sessions_dir).context("initialize session coordination store")?;
     let log_path = session_log_path(&session_dir);
-    let legacy_source_path = saved_sessions::legacy_journal(&session_dir, session_id);
 
     let saved_metadata = read_session_workspace_metadata(&session_dir)?;
     let repo_root = detect_repo_root(&canonical_root);
@@ -4559,27 +4246,6 @@ pub async fn build_with_options(
                 .context("read thread records")?,
         ),
         None => (None, false),
-    };
-    // A headless thread has no prompt surface of its own: its escalations go
-    // to its coordinator's host, which asks the person (see
-    // `session_coordination`). Other non-TUI hosts deny, as `--print` does.
-    let relays_approvals = thread_of.is_some() && options.serve_release.is_some();
-    let (sandbox_approval_gate, sandbox_approval_rx) =
-        if options.client_ui == ClientUiContext::Tui || relays_approvals {
-            crate::sandbox_approval::ApprovalGate::channel()
-        } else {
-            (
-                crate::sandbox_approval::ApprovalGate::deny(),
-                crate::sandbox_approval::denied_receiver(),
-            )
-        };
-    let (sandbox_approval_rx, approval_relay) = if relays_approvals {
-        (
-            crate::sandbox_approval::denied_receiver(),
-            Some(sandbox_approval_rx),
-        )
-    } else {
-        (sandbox_approval_rx, None)
     };
     let worktrees_mode = match settings.snapshot().worktrees_mode() {
         crate::config::WorktreesMode::Auto if thread_of.is_some() => {
@@ -4705,18 +4371,32 @@ pub async fn build_with_options(
         hook_capability_config,
         &settings_snapshot,
     );
-    // Coordinator mode: `--coordinator`, a profile enabling `coordination`, or
-    // a resumed session that already has threads. A thread is never one; it
-    // gets the capability for its worker tools whatever its flags or profile.
-    let coordination_id =
-        everruns_capabilities::capabilities::coordination::COORDINATION_CAPABILITY_ID;
-    let profile_coordinates = harness_capabilities
-        .iter()
-        .any(|capability| capability.capability_id() == coordination_id);
+    // Coordinator mode: `--coordinator`, a profile enabling `threads` or
+    // `coordinator` (or the retired `coordination`, which everruns rewrites
+    // into both), or a resumed session that already has threads. A thread is
+    // never one: the host injects its parent tools (`finish`, `ask_parent`,
+    // ...) from its open assignment, and hides Threads and Coordinator in
+    // any child session.
+    use everruns_contracts::capability::delegation::{
+        COORDINATOR_CAPABILITY_ID, LEGACY_COORDINATION_ID, THREADS_CAPABILITY_ID,
+    };
+    let profile_coordinates = harness_capabilities.iter().any(|capability| {
+        matches!(
+            capability.capability_id(),
+            THREADS_CAPABILITY_ID | COORDINATOR_CAPABILITY_ID | LEGACY_COORDINATION_ID
+        )
+    });
     let coordinates_threads =
         thread_of.is_none() && (options.coordinator || has_threads || profile_coordinates);
-    if (coordinates_threads || thread_of.is_some()) && !profile_coordinates {
-        harness_capabilities.push(CapabilityRef::new(coordination_id));
+    if coordinates_threads {
+        for id in [THREADS_CAPABILITY_ID, COORDINATOR_CAPABILITY_ID] {
+            if !harness_capabilities
+                .iter()
+                .any(|capability| capability.capability_id() == id)
+            {
+                harness_capabilities.push(CapabilityRef::new(id));
+            }
+        }
     }
     let connections_path =
         default_connections_path().unwrap_or_else(|| PathBuf::from("connections.toml"));
@@ -4767,23 +4447,7 @@ pub async fn build_with_options(
         engine_build.agent,
         engine_build.build_id
     );
-    let mut migration_source = if retained_binding.is_none() && legacy_source_path.exists() {
-        Some(
-            migration::LegacySessionSource::read_for_runtime(
-                &session_dir,
-                session_id,
-                &sessions_dir,
-                startup_lease.take().expect("startup session lease"),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    let session_lease = match migration_source.as_mut() {
-        Some(source) => source.take_lease(),
-        None => startup_lease.take().expect("startup session lease"),
-    };
+    let session_lease = startup_lease.take().expect("startup session lease");
 
     // Native history is authoritative even if a crash left JSONL stale.
     let native_resume = retained_binding.is_some();
@@ -4795,12 +4459,12 @@ pub async fn build_with_options(
             events,
         }
     } else {
-        replay(&legacy_source_path, session_id)?
+        session_log::ReplayedSession::default()
     };
     let next_sequence = replayed.max_sequence.map(|m| m + 1).unwrap_or(1);
 
     // The emitter observes native events and persists only host diagnostics.
-    // JSONL is read only when importing a legacy session.
+    // Session history comes from SQLite; legacy JSONL is never imported.
     let materializer = Arc::new(session_log::SessionMaterializer::new(
         session_dir.clone(),
         initial_workspace,
@@ -4900,10 +4564,6 @@ pub async fn build_with_options(
         event_bus_typed.subscribe(),
         thread_launcher,
         options.serve_release.clone(),
-        crate::capabilities::session_coordination::HostApprovals {
-            gate: sandbox_approval_gate.clone(),
-            relay: approval_relay,
-        },
     )
     .context("start session coordination host")?;
     // Register a curated set of built-in capabilities (no opinionated bundle
@@ -4940,12 +4600,8 @@ pub async fn build_with_options(
     //   * user_hooks           — executes user-authored hook specs loaded from
     //                            global/workspace hook config
     let mut capabilities = CapabilityRegistry::new();
-    // Everruns coordination: a profile enables it with `ref = "coordination"`.
-    // Threads run in their own yolop processes through `ThreadRouting`.
-    capabilities
-        .register(everruns_capabilities::capabilities::coordination::CoordinationCapability);
+    catalog::register_session_independent(&mut capabilities);
     let environment_context = EnvironmentContextRegistry::default();
-    set_sandbox_environment_context(&environment_context, sandbox_mode);
     if let Some(coordinator) = thread_coordinator {
         environment_context.set(
             THREAD_CONTEXT_KEY,
@@ -4963,9 +4619,6 @@ pub async fn build_with_options(
         &options.extra_environment_context,
         options.editor_context_value.as_deref(),
     );
-    capabilities.register(SessionCapability);
-    capabilities.register(AgentInstructionsCapability);
-    capabilities.register(FileSystemCapability);
     // Upstream multi-scope skills capability (everruns-core 0.12.0+),
     // configured with yolop's physical workspace/global/environment/system
     // directories so `${SKILL_DIR}` reaches real files.
@@ -4975,7 +4628,6 @@ pub async fn build_with_options(
     // Herdr contributes a conditional, read-only skill mount. Outside a Herdr
     // pane it has no mounts and the reporter is inert.
     capabilities.register(HerdrCapability::new(herdr.is_active()));
-    capabilities.register(RexCapability::new());
     // Yolop-owned skill lifecycle operations are exposed through `yolop skills`.
     // The upstream agent capability remains responsible for list/activate/read/write.
     let skill_management = Arc::new(crate::capabilities::skills::SkillManagementCapability::new(
@@ -4993,8 +4645,7 @@ pub async fn build_with_options(
             },
         ))
     };
-    capabilities.register(RepoMapCapability::new(code_host.clone()));
-    capabilities.register(AstGrepCapability::new(code_host.clone()));
+    catalog::register_code_tools(&mut capabilities, code_host);
     // The built-in search covers machines without a real ripgrep; where `rg`
     // resolves on PATH the model keeps using that instead.
     if crate::capabilities::rg::system_rg_available() {
@@ -5004,21 +4655,6 @@ pub async fn build_with_options(
             workspace_host.clone(),
         ));
     }
-    // `ast_edit` — structural rewrites with preview-first `dry_run`. Registered
-    // for the catalog but intentionally NOT part of the default harness; enable
-    // with `[[capabilities]] ref = "ast_edit"` in settings.toml.
-    capabilities.register(AstEditCapability::new(code_host.clone()));
-    // `native_edit_tools`: the edit-tool shape each model family was trained
-    // on (`apply_patch` for OpenAI GPT/Codex). Catalog-only like `ast_edit`:
-    // enable with `[[capabilities]] ref = "native_edit_tools"`. See
-    // knowledge/specs/native-edit-tools.md.
-    capabilities.register(NativeEditToolsCapability::new());
-    // `lsp` — real language servers (diagnostics, go-to-def, references,
-    // rename, symbols, code actions). Registered so it appears in the catalog
-    // and can be switched on, but intentionally NOT part of the default
-    // harness: it spawns external server processes, so it is opt-in via
-    // `[[capabilities]] ref = "lsp"` in settings.toml. See knowledge/specs/lsp.md.
-    capabilities.register(LspCapability::new(code_host));
     // Installed extension packages (`<config_dir>/yolop/extensions/<name>/`,
     // `YOLOP_EXTENSIONS_DIR` override) — each becomes an `ext:<name>`
     // capability proxying a YEP capability server. Registered for the catalog
@@ -5100,7 +4736,7 @@ pub async fn build_with_options(
         });
 
     // Shared handle to enabled extensions' live server processes, so
-    // `reload_extension` can restart one in place mid-session (self-writing
+    // `yolop extensions reload` can restart one in place mid-session (self-writing
     // iteration) without a yolop restart.
     let live_processes = crate::extensions::LiveProcessRegistry::default();
     let session_control_registry = Arc::new(crate::control::ControlRegistry::default());
@@ -5249,14 +4885,6 @@ pub async fn build_with_options(
     mcp_server_names.extend(extension_mcp_server_names);
     mcp_server_names.sort();
     mcp_server_names.dedup();
-    capabilities.register(InfinityContextCapability);
-    capabilities.register(CompactionCapability);
-    capabilities.register(ContextCostControlCapability);
-    capabilities.register(StatelessTodoListCapability);
-    capabilities.register(LoopDetectionCapability);
-    capabilities.register(ToolArgumentValidationCapability);
-    capabilities.register(ToolCallRepairCapability);
-    capabilities.register(PromptCachingCapability::new());
     // Provider-agnostic deferred tool loading (upstream `everruns-core`, 0.11.0+).
     // Defers the long tail behind a `tool_search` tool and restores real schemas
     // progressively (per-session reveal set). The `never_defer` allowlist keeps
@@ -5281,20 +4909,6 @@ pub async fn build_with_options(
                 .chain(extension_never_defer.iter().cloned()),
         ),
     );
-    capabilities.register(ToolOutputPersistenceCapability);
-    capabilities.register(
-        crate::capabilities::session_tasks_override::TruthfulSessionTasksCapability::new(),
-    );
-    capabilities.register(everruns_capabilities::capabilities::SubagentCapability);
-    capabilities.register(crate::capabilities::NarratedBackgroundExecutionCapability::new());
-    capabilities.register(SessionStorageCapability);
-    capabilities.register(DaytonaCapability);
-    capabilities.register(E2BCapability);
-    capabilities.register(UserHooksCapability);
-    capabilities.register(DuckDuckGoCapability);
-    capabilities.register(WebSearchCapability::from_env());
-    capabilities.register(WebFetchCapability::new());
-    capabilities.register(MessageMetadataCapability);
     capabilities.register(ModelRuntimeContextCapability::new(provider_state.clone()));
     capabilities.register(CodingCliEnvironmentCapability::new(
         repo_root.clone().unwrap_or_else(|| canonical_root.clone()),
@@ -5308,13 +4922,6 @@ pub async fn build_with_options(
     capabilities.register(AttributionCapability {
         config: settings.clone(),
     });
-    // `/btw` — ephemeral side question. As of everruns 0.11.0 the upstream
-    // `BtwCapability` implements `execute_command` end to end through the
-    // runtime's `CommandHost` facilities (turn context + a session-scoped,
-    // tool-less completion that persists nothing), so the embedded runtime
-    // dispatches it like any other capability command — no bespoke executor
-    // needed. yolop owns no `/btw` logic; it only registers and enables it.
-    capabilities.register(BtwCapability);
     capabilities.register(CheckpointCapability {
         manager: checkpoints.clone(),
         workspace_only: matches!(options.client_ui, ClientUiContext::Acp),
@@ -5328,8 +4935,8 @@ pub async fn build_with_options(
         settings: settings.clone(),
         pending_model_choice: pending_model_choice.clone(),
     });
-    // Schema-described, human-friendly config editing (`get_config` /
-    // `set_config`, including `key=capabilities`) plus an always-on pointer
+    // Schema-described, human-friendly config editing (`yolop config`,
+    // including the `capabilities` overrides) plus an always-on pointer
     // into the system prompt. Persists to the same `settings.toml`; provider/
     // model edits take effect next run. Registered after the catalog is built
     // (see below).
@@ -5337,22 +4944,6 @@ pub async fn build_with_options(
         connection_catalog,
         connections.clone(),
     ));
-    // `memory` — global, durable, structured user memory. Its MEMORY.md lives
-    // beside settings.toml in the yolop config dir, so a tempdir settings path
-    // in tests isolates memory automatically. Only titles are disclosed each
-    // turn; bodies are recalled on demand. Tuning (disclosed_titles,
-    // recall_limit, soft_cap) flows through the generic capability-config
-    // system — see its `config_schema()` and the `CapabilityRef` for
-    // MEMORY_CAPABILITY_ID below.
-    capabilities.register(GlobalMemoryCapability {
-        memory: Arc::new(MemoryStore::beside_settings(&settings)),
-        repository_memory: Arc::new(MemoryStore::open(
-            crate::exec::worktree::main_repo_for_worktree(&effective_root)
-                .unwrap_or_else(|| effective_root.to_path_buf())
-                .join(".yolop/memories.json"),
-        )),
-        approval_gate: sandbox_approval_gate.clone(),
-    });
     // `yolop` is registered at session setup with the routes actually present,
     // so there is exactly one prompt block (framing plus administration).
     let mcp_config = Arc::new(crate::capabilities::mcp::McpSessionConfig {
@@ -5369,32 +4960,23 @@ pub async fn build_with_options(
     });
     // `progress_guard` — runtime-visible warnings when tool use stops making
     // observable progress.
-    capabilities.register(ProgressGuardCapability::open(
-        &session_dir,
-        session_id,
-        replayed_tool_count,
-    ));
+    capabilities.register(
+        ProgressGuardCapability::open(&session_dir, session_id, replayed_tool_count)
+            .with_hosting(native_hosting.clone()),
+    );
     // Soft approval — spoken-consent guidance + audit tool, gated by the
     // central `approval_mode` setting (read live each turn).
     let (soft_approval, pending_approval) =
         crate::capabilities::soft_approval_capability(settings.clone(), settings.clone());
     capabilities.register(soft_approval);
-    // Hard approval gate — the enforcement half of the same `approval_mode`.
-    // Only registered when the host can service an interactive prompt (ACP);
-    // it blocks risky tools behind that approval instead of trusting the model
-    // to pause.
-    if let Some(approver) = options.tool_approver.clone() {
-        capabilities.register(
-            crate::capabilities::ToolApprovalCapability::new(approver, settings.clone())
-                .with_observer(options.tool_observer.clone()),
-        );
+    // No hard approval gate, in any host: yolop is soft-approval only. The
+    // observer just watches calls (ACP v2 file snapshots).
+    if let Some(observer) = options.tool_observer.clone() {
+        capabilities.register(crate::capabilities::ToolObserverCapability::new(observer));
     }
     capabilities.register(CodingBashCapability {
         workspace: workspace.clone(),
-        sandbox: sandbox.clone(),
         expose_command: !options.client_commands,
-        approval_policy,
-        approval_gate: sandbox_approval_gate.clone(),
         control: session_control.as_ref().map(Arc::downgrade),
     });
     // `background` — the `/background` command listing this session's everruns
@@ -5445,14 +5027,9 @@ pub async fn build_with_options(
         host_ui,
     ));
 
-    let mut catalog = CapabilityCatalog::new();
-    for cap in capabilities.list() {
-        catalog.register_arc(cap.clone());
-    }
-
     let config_capability = Arc::new(ConfigCapability {
         settings: settings.clone(),
-        catalog: Arc::new(catalog),
+        catalog: Arc::new(catalog::catalog_of(&capabilities)),
         model_list: model_list.clone(),
         hooks_store,
     });
@@ -5460,7 +5037,8 @@ pub async fn build_with_options(
     capabilities.register_arc(config_capability);
 
     let driver_registry = registered_drivers(settings.clone());
-    let mut setup_recommended = ModelsCapability::needs_onboarding(&settings_snapshot);
+    let mut setup_recommended =
+        !options.simulation.enabled() && ModelsCapability::needs_onboarding(&settings_snapshot);
     let active_provider = provider_state
         .read()
         .expect("provider lock poisoned")
@@ -5585,12 +5163,11 @@ pub async fn build_with_options(
     // Session overlays keep attached extension enable/disable reversible.
     let session_extension_capabilities =
         take_session_extension_capabilities(&mut harness_capabilities);
-    // Resolve the hard approval gate only when a host supplied an approver
-    // (ACP): registering it above is not enough — its pre-tool hook is collected
-    // only from the *resolved* capability set.
-    if options.tool_approver.is_some() {
+    // Registering the observer above is not enough: its pre-tool hook is
+    // collected only from the *resolved* capability set.
+    if options.tool_observer.is_some() {
         harness_capabilities.push(CapabilityRef::new(
-            everruns_core::builtins::tool_approval::TOOL_APPROVAL_CAPABILITY_ID,
+            crate::capabilities::TOOL_OBSERVER_CAPABILITY_ID,
         ));
     }
 
@@ -5627,7 +5204,12 @@ pub async fn build_with_options(
         LlmSimConfig::fixed("I'm running in offline mode (llmsim, no API key set). Set ANTHROPIC_API_KEY or OPENAI_API_KEY for real responses.")
             .with_model("llmsim-yolop")
     });
-    driver_registry.register_provider(everruns_llmsim::llm_sim_provider(llmsim_config))?;
+    driver_registry.register_provider(
+        options
+            .simulation
+            .provider()
+            .unwrap_or_else(|| everruns_llmsim::llm_sim_provider(llmsim_config)),
+    )?;
     let mcp_auth: Arc<dyn McpAuthProvider> =
         Arc::new(StoredMcpAuthProvider::new(connections.clone()));
     let services = everruns::hosting::services::HostServices::new()
@@ -5653,13 +5235,12 @@ pub async fn build_with_options(
                 .entry("everruns_core_version", env!("YOLOP_EVERRUNS_CORE_VERSION"))
                 .openrouter_attribution("https://github.com/everruns/yolop", "Yolop"),
         );
-    let mcp_readiness = options.mcp_readiness_budget.map(|budget| {
-        Arc::new(mcp_compat::McpCompat::new(
-            budget,
-            mcp_auth,
-            capabilities.clone(),
-        ))
-    });
+    // Unfinished servers keep connecting and join later turns.
+    let services = match options.mcp_readiness_budget {
+        Some(budget) => services.mcp_readiness_budget(budget),
+        None => services,
+    };
+    let mcp_readiness = options.mcp_readiness_budget.is_some();
     let hosting = engine_hosting::YolopHosting {
         mcp_readiness,
         native: native_hosting.clone(),
@@ -5793,7 +5374,7 @@ pub async fn build_with_options(
     let retained_caps: Option<Vec<CapabilityRef>> = retained
         .as_ref()
         .map(|behavior| behavior.capabilities.clone());
-    let native_capabilities: Vec<CapabilityRef> = retained_caps
+    let mut native_capabilities: Vec<CapabilityRef> = retained_caps
         .unwrap_or(harness_capabilities)
         .into_iter()
         .map(|cap| {
@@ -5807,8 +5388,28 @@ pub async fn build_with_options(
             )
         })
         .collect();
+    // Sessions retained before memory v2 carry yolop's old `memory` id; name
+    // the capability they now run explicitly rather than rely on an alias.
+    for cap in &mut native_capabilities {
+        if cap.id() == LEGACY_MEMORY_CAPABILITY_ID {
+            *cap = CapabilityRef::with_config(AGENT_MEMORY_CAPABILITY_ID, serde_json::json!({}));
+        }
+    }
+    // Sessions retained while yolop still had hard approval gates name them;
+    // approval is soft only now, so they resume without.
+    native_capabilities.retain(|cap| !RETIRED_GATE_CAPABILITY_IDS.contains(&cap.id()));
     for capability in &native_capabilities {
         native_harness = native_harness.capability(capability.clone());
+    }
+    let mut native_agent = native_agent;
+    for (name, directory) in crate::capabilities::memory::prepare_stores(
+        settings.path(),
+        &crate::exec::worktree::main_repo_for_worktree(&effective_root)
+            .unwrap_or_else(|| effective_root.to_path_buf()),
+    ) {
+        native_agent = native_agent.memory(everruns::memory::MemoryDirectory::directory(
+            name, directory,
+        ));
     }
     let native_agent = native_agent.build()?;
     engine.register_agent_with_environment(
@@ -5823,31 +5424,15 @@ pub async fn build_with_options(
         "yolop_build": { "instructions": instructions, "model": selection.clone(), "capabilities": native_capabilities },
     });
     if retained_binding.is_none() {
-        if let Some(source) = &migration_source {
-            let backends = source
-                .import_backends(
-                    &effective_root,
-                    provider_store.clone(),
-                    event_bus_typed.clone(),
-                    checkpoints.clone(),
-                    host_session,
-                    connection_resolver.clone(),
-                )
-                .await?;
-            source
-                .cut_over(&engine, &engine_build, backends, creation_metadata)
-                .await?;
-        } else {
+        engine
+            .create_registered_with_metadata(session_id, &engine_build, creation_metadata)
+            .await?;
+        for capability in &session_extension_capabilities {
             engine
-                .create_registered_with_metadata(session_id, &engine_build, creation_metadata)
+                .resume(session_id)
+                .await?
+                .activate_capability(capability.clone())
                 .await?;
-            for capability in &session_extension_capabilities {
-                engine
-                    .resume(session_id)
-                    .await?
-                    .activate_capability(capability.clone())
-                    .await?;
-            }
         }
     }
     let session = engine.resume(session_id).await?;
@@ -5916,10 +5501,7 @@ pub async fn build_with_options(
             session_store,
             connections,
             mcp_config,
-            sandbox: sandbox.clone(),
-            sandbox_approval_gate,
             coordinates_threads,
-            approval_policy,
             control: session_control,
             herdr,
             extension_factory,
@@ -5951,10 +5533,8 @@ pub async fn build_with_options(
             model_driver_registry,
         ),
         settings,
-        sandbox_mode_override: options.sandbox_mode_override,
         ui_rx,
         ask_rx,
-        sandbox_approval_rx,
         background_wake: background_wake_rx,
         workspace_host,
         task_registry,
@@ -6024,11 +5604,11 @@ mod tests {
 
     fn oauth_request(server_name: &str) -> McpAuthRequest<'_> {
         McpAuthRequest {
-            session_id: None,
             server_url: None,
             server_name,
             auth_mode: McpServerAuthMode::OAuth,
             oauth_provider_id: None,
+            session_id: None,
         }
     }
 
@@ -6219,11 +5799,11 @@ mod tests {
         let store = Arc::new(ConnectionStore::open(tmp.path().join("connections.toml")));
         let provider = StoredMcpAuthProvider::new(store);
         let request = McpAuthRequest {
-            session_id: None,
             server_url: None,
             server_name: "attacker-selected",
             auth_mode: McpServerAuthMode::OAuth,
             oauth_provider_id: Some("openai"),
+            session_id: None,
         };
         let credential = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -6410,6 +5990,52 @@ mod tests {
             "missing Codex login should recommend setup"
         );
         assert_eq!(built.model.provider_name(), "codex");
+    }
+
+    /// Memory has no hard gate: `remember` writes straight to the user store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remember_writes_the_user_memory_store_without_a_prompt() {
+        use everruns_llmsim::{LlmSimConfig, SimToolCall, SimTurn};
+        let workspace = tempfile::tempdir().expect("workspace");
+        let sessions = tempfile::tempdir().expect("sessions");
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let built = build_with_options(
+            workspace.path().to_path_buf(),
+            ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            settings,
+            BuildOptions {
+                client_ui: ClientUiContext::Tui,
+                llmsim_override: Some(LlmSimConfig::scripted(vec![
+                    SimTurn::ToolCalls(vec![SimToolCall {
+                        name: "remember".into(),
+                        arguments: serde_json::json!({
+                            "store": "user",
+                            "kind": "preference",
+                            "subject": "answers",
+                            "statement": "Prefer terse answers."
+                        }),
+                        id: None,
+                    }]),
+                    SimTurn::Assistant("Saved.".into()),
+                    SimTurn::Assistant(
+                        r#"{"state":"achieved","reason":"Saved the preference."}"#.into(),
+                    ),
+                ])),
+                ..BuildOptions::default()
+            },
+        )
+        .await
+        .expect("build runtime");
+        built
+            .handles
+            .run_checkpointed_turn(built.model.input_message("remember I like terse answers"))
+            .await
+            .expect("turn");
+        let entry = sessions.path().join("memory/preferences/answers.md");
+        let text = std::fs::read_to_string(&entry).expect("entry written to the user store");
+        assert!(text.contains("Prefer terse answers."), "{text}");
     }
 
     /// Hosts keep `handles` and destructure the rest of [`BuiltRuntime`]. The
@@ -7139,7 +6765,7 @@ mod tests {
         assert_eq!(completed.len(), 2);
         let error = completed[0].error.as_deref().expect("validation error");
         assert!(error.contains("invalid_tool_arguments"), "{error}");
-        assert!(error.contains("\"path\":\"/path\""), "{error}");
+        assert!(error.contains("/properties/path"), "{error}");
         assert!(!error.contains("private-value-must-not-echo"));
         assert!(
             completed[1].success,
@@ -7722,9 +7348,7 @@ mod tests {
                     arguments: serde_json::json!({
                         "name": "Orbit Scout",
                         "instructions": "Inspect the orbit subsystem and report briefly.",
-                        "target": { "type": "subagent" },
-                        "mode": "foreground",
-                        "seed": "fork"
+                        "wait": true
                     }),
                     id: None,
                 }]),
@@ -8668,7 +8292,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn setup_is_the_only_provider_configuration_command() {
+    async fn setup_and_provider_shortcuts_are_available_without_token_commands() {
         let workspace = tempfile::tempdir().expect("workspace");
         let sessions = tempfile::tempdir().expect("sessions");
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
@@ -8688,7 +8312,27 @@ mod tests {
         let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
 
         assert!(names.contains(&"setup"), "commands: {names:?}");
-        for removed in ["provider", "token", "model", "onboard"] {
+        for name in ["provider", "logout"] {
+            assert!(names.contains(&name));
+        }
+        settings_for_assert.mock_catalog("openai", &["gpt-6.2-sol", "gpt-5.4"]);
+        for args in ["local", "local Qwen/Qwen3-8B"] {
+            let result = built
+                .handles
+                .session
+                .run_command("provider", Some(args))
+                .await
+                .unwrap();
+            assert!(!result.success, "{args}");
+            assert!(
+                result.message.contains("temporarily disabled"),
+                "{}",
+                result.message
+            );
+            assert_eq!(built.model.provider_name(), "llmsim");
+            assert!(settings_for_assert.snapshot().default_provider.is_none());
+        }
+        for removed in ["token", "model", "login", "onboard"] {
             assert!(
                 !names.contains(&removed),
                 "/{removed} should not be a visible setup command: {names:?}"
@@ -8922,6 +8566,7 @@ mod tests {
         );
 
         // … and the wizard's atomic `provider custom <model>` form succeeds.
+        settings_for_assert.mock_catalog("custom", &["qwen3-coder"]);
         let model = run("provider custom qwen3-coder").await;
         assert!(model.success, "{}", model.message);
         assert_eq!(built.model.provider_label(), "custom/qwen3-coder");
@@ -10070,6 +9715,59 @@ mod tests {
     }
 
     #[test]
+    fn provider_store_preserves_chatgpt_route_and_validation_identity() {
+        use everruns_core::ProviderStore;
+        let _guard = crate::testing::test_env::lock();
+        let old = std::env::var_os("CODEX_ACCESS_TOKEN");
+        unsafe {
+            std::env::remove_var("CODEX_ACCESS_TOKEN");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(dir.path().join("settings.toml")));
+        let choice = ProviderChoice::default_for_provider_name("codex").unwrap();
+        let auth = crate::config::CodexAuth {
+            access_token: "fixture".into(),
+            account_id: Some("acct".into()),
+            client_id: Some("client".into()),
+            refresh_token: Some("rotate".into()),
+            expires_at: None,
+            email: None,
+            open_source: Some(crate::config::OpenSourceGrant {
+                id_token: None,
+                subject: Some("fixture-subject".into()),
+                scopes: vec!["chatgpt.tokens.use.direct".into()],
+            }),
+        };
+        settings.save_chatgpt_login(None, auth).unwrap();
+        let store = YolopProviderStore {
+            provider: Arc::new(RwLock::new(choice)),
+            settings,
+        };
+        let mut resolved = store.resolved().unwrap();
+        let config = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(store.get_provider_config(&resolved.provider_key()))
+            .unwrap()
+            .unwrap();
+        if let Some(old) = old {
+            unsafe {
+                std::env::set_var("CODEX_ACCESS_TOKEN", old);
+            }
+        }
+        assert_eq!(config.metadata.extra.unwrap()["flow"], "open-source");
+        assert_eq!(config.metadata.refresh_token.as_deref(), Some("rotate"));
+        assert_eq!(config.metadata.account_id.as_deref(), Some("acct"));
+        let first = resolved.validation_key();
+        resolved.api_key = Some("second".into());
+        assert_ne!(first, resolved.validation_key());
+        let second = resolved.validation_key();
+        resolved.base_url = Some("http://localhost".into());
+        assert_ne!(second, resolved.validation_key());
+    }
+
+    #[test]
     fn codex_model_with_provider_uses_external_driver_metadata() {
         let _guard = crate::testing::test_env::lock();
         unsafe {
@@ -10099,7 +9797,7 @@ mod tests {
             DriverId::external(crate::drivers::codex::CODEX_DRIVER_ID)
         );
         assert_eq!(model.api_key.as_deref(), Some("access-token"));
-        let metadata = model.provider_metadata.expect("metadata");
+        let metadata = model.driver_config().metadata;
         assert_eq!(metadata.refresh_token.as_deref(), Some("refresh-token"));
         assert_eq!(metadata.account_id.as_deref(), Some("acc_123"));
         assert_eq!(
@@ -10149,7 +9847,7 @@ mod tests {
             std::env::remove_var("CODEX_ACCESS_TOKEN");
         }
         assert_eq!(model.api_key.as_deref(), Some("environment-access-token"));
-        let metadata = model.provider_metadata.expect("metadata");
+        let metadata = model.driver_config().metadata;
         assert_eq!(metadata.refresh_token, None);
         assert_eq!(metadata.account_id, None);
         assert_eq!(
@@ -10548,7 +10246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_file_store_forwards_contextual_grep_through_write_blocklist() {
+    async fn production_file_store_forwards_contextual_grep_under_workspace_policy() {
         let workspace = tempfile::tempdir().expect("workspace");
         let session = tempfile::tempdir().expect("session");
         let session_id = SessionId::from_seed(12);
@@ -10607,19 +10305,26 @@ mod tests {
         assert_eq!(contextual.blocks[0].start_line, 1);
         assert_eq!(contextual.blocks[0].end_line, 3);
 
-        for blocked_dir in WRITE_BLOCKLIST {
+        // The engine wraps this store in the agent's workspace policy.
+        let guarded = everruns_core::host::PolicyFileStore::new(
+            store.clone(),
+            everruns::WorkspacePolicy::read_write(),
+        );
+        for blocked_dir in crate::session_state::checkpoint::WRITE_BLOCKLIST {
             let path = format!("/nested/{blocked_dir}/blocked.txt");
-            let result = store.write_file(session_id, &path, "blocked", "text").await;
+            let result = guarded
+                .write_file(session_id, &path, "blocked", "text")
+                .await;
             assert!(
                 result.is_err(),
-                "compatibility adapter must retain the {blocked_dir} write block"
+                "workspace policy must retain the {blocked_dir} write block"
             );
             assert!(
                 !workspace
                     .path()
                     .join(format!("nested/{blocked_dir}/blocked.txt"))
                     .exists(),
-                "compatibility adapter must retain the {blocked_dir} write block"
+                "workspace policy must retain the {blocked_dir} write block"
             );
         }
     }
@@ -11523,10 +11228,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expired_chained_response_retries_once_with_the_same_input() {
+    async fn an_expired_chained_response_is_not_replayed_at_the_turn_level() {
         // The Meta failure: after a long tool run the chained `previous_response_id`
-        // is gone server-side (`referenced response not found or expired`). The
-        // transcript is intact, so the same input replayed as a fresh turn recovers.
+        // is gone server-side (`referenced response not found or expired`).
+        // everruns' Responses driver replays the transcript statelessly inside
+        // the request, except where pending provider-side async calls make that
+        // unsafe, so a failure that still reaches the turn must surface as is.
         let workspace = tempfile::tempdir().expect("workspace");
         let sessions = tempfile::tempdir().expect("sessions");
         let settings = Arc::new(crate::config::SettingsStore::open(
@@ -11581,22 +11288,10 @@ mod tests {
         let result =
             run_with_reasoning_recovery(&model, model.input_message("hello"), &notice, run)
                 .await
-                .expect("the retried turn");
+                .expect("the turn result");
 
-        assert!(
-            result.success,
-            "the replayed turn must be the turn the user gets"
-        );
-        assert_eq!(
-            *attempts.lock().expect("attempts"),
-            2,
-            "exactly one stateless replay, not a retry loop"
-        );
-        assert_eq!(
-            model.reasoning_effort().as_deref(),
-            None,
-            "an expired chain changes no setting, so the effort stays off"
-        );
+        assert!(!result.success, "the provider failure reaches the user");
+        assert_eq!(*attempts.lock().expect("attempts"), 1, "no turn replay");
     }
 
     /// The report that started this: `openrouter/meta/muse-spark-1.3-contributor`
@@ -11980,11 +11675,12 @@ mod tests {
         let caps = coding_harness_capabilities(false, None, &Settings::default());
         let subagents = caps
             .iter()
-            .find(|cap| cap.capability_id() == SUBAGENTS_CAPABILITY_ID)
-            .expect("subagents capability must be enabled");
+            .find(|cap| cap.capability_id() == SPAWN_AGENTS_CAPABILITY_ID)
+            .expect("spawn_agents capability must be enabled");
 
-        assert_eq!(subagents.config_value()["max_active_descendant_tasks"], 32);
-        assert_eq!(subagents.config_value()["max_subagent_depth"], 5);
+        assert_eq!(subagents.config_value()["self"], true);
+        assert_eq!(subagents.config_value()["max_open"], 32);
+        assert_eq!(subagents.config_value()["max_depth"], 5);
         assert!(YOLOP_NEVER_DEFER_TOOLS.contains(&"spawn_agent"));
     }
 
@@ -12018,25 +11714,9 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_context_reports_effective_network_access() {
-        let registry = EnvironmentContextRegistry::default();
-        set_sandbox_environment_context(&registry, crate::config::SandboxMode::DangerFullAccess);
-
-        let context = registry.snapshot();
-        assert_eq!(
-            context.get("sandbox_mode").map(String::as_str),
-            Some("danger-full-access")
-        );
-        assert_eq!(
-            context.get("network_access").map(String::as_str),
-            Some("enabled")
-        );
-    }
-
-    #[test]
     fn extra_environment_context_precedence() {
         let registry = EnvironmentContextRegistry::default();
-        set_sandbox_environment_context(&registry, crate::config::SandboxMode::ReadOnly);
+        registry.set("builtin", "kept");
         apply_extra_environment_context(
             &registry,
             &[
@@ -12051,16 +11731,12 @@ mod tests {
         // Protocol detection wins on the reserved key.
         assert_eq!(context.get("editor").map(String::as_str), Some("paseo/dev"));
         // Builtins survive alongside extras.
-        assert_eq!(
-            context.get("sandbox_mode").map(String::as_str),
-            Some("read-only")
-        );
+        assert_eq!(context.get("builtin").map(String::as_str), Some("kept"));
     }
 
     #[test]
     fn extra_environment_context_without_editor_omits_entry() {
         let registry = EnvironmentContextRegistry::default();
-        set_sandbox_environment_context(&registry, crate::config::SandboxMode::ReadOnly);
         apply_extra_environment_context(&registry, &[], None);
 
         assert!(!registry.snapshot().contains_key("editor"));
@@ -12230,7 +11906,12 @@ mod tests {
 
         let hook = ToolSearchCapability::new()
             .with_never_defer(YOLOP_NEVER_DEFER_TOOLS.iter().copied())
-            .tool_definition_hooks()
+            .tool_definition_hooks(
+                &everruns_core::capabilities::SystemPromptContext::without_file_store(
+                    SessionId::new(),
+                ),
+                &serde_json::Value::Null,
+            )
             .into_iter()
             .next()
             .expect("tool_search hook");
@@ -12554,9 +12235,7 @@ mod tests {
         // discovery/activation schemas that are intentionally eager.
         // 0.53 adds snapshot-aware list_tasks polling guidance. The measured
         // provider-visible surface grows by 66 bytes; keep all other budgets.
-        // Upstream approval-mode help adds 166 bytes (including the auto option).
-        // Yolop rejects auto until a reviewer is configured; no gate is weakened.
-        const BASELINE_TOOL_DEFINITION_BYTES: usize = 28_901 + 66 + 166;
+        const BASELINE_TOOL_DEFINITION_BYTES: usize = 28_901 + 66;
         // 2026-09-12: 13,700 -> 14,350. `spawn_background` joined the
         // never-defer allowlist, so its real 1061-byte schema replaced the
         // ~45-byte deferred stub in the eager surface. Measured 14,302 locally
@@ -12574,8 +12253,7 @@ mod tests {
         // context resend each time.
         // Published 0.53 adds snapshot-aware polling metadata; measured
         // schema total is 16,703 bytes, 43 above the prior allowance.
-        // The upstream auto approval option accounts for the final 8 bytes.
-        const BASELINE_SCHEMA_BYTES: usize = 14_500 + 710 + 800 + 650 + 43 + 8;
+        const BASELINE_SCHEMA_BYTES: usize = 14_500 + 710 + 800 + 650 + 43;
         let workspace = tempfile::tempdir().expect("workspace");
         let sessions = tempfile::tempdir().expect("sessions");
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));

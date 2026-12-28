@@ -17,8 +17,6 @@
 //! - `apply_patch` writes through the session file store, the same mount table,
 //!   blocklist, and read-only enforcement `edit_file` uses, and the per-turn
 //!   checkpoint snapshots the worktree regardless of which tool wrote it.
-//!   Deletions escalate to the destructive approval tier in
-//!   `tool_approval`, matching `delete_file`.
 //! - The whole patch is parsed and planned against one snapshot before any
 //!   write, so a bad envelope, a missing context line, or a missing file leaves
 //!   the workspace untouched. Updates commit with compare-and-swap.
@@ -176,15 +174,6 @@ pub(crate) struct UpdateChunk {
     /// whitespace matching never rewrites lines the patch did not change.
     context_of: Vec<Option<usize>>,
     end_of_file: bool,
-}
-
-/// Whether the patch text deletes a file. Used by the approval gate, so it is
-/// deliberately a textual check that also fires on a patch that would fail to
-/// parse: asking once too often is the safe direction.
-pub(crate) fn patch_deletes_files(patch: &str) -> bool {
-    patch
-        .lines()
-        .any(|line| line.trim_start().starts_with(DELETE_FILE.trim_end()))
 }
 
 /// Strip a heredoc wrapper models sometimes copy from Codex's shell form
@@ -549,7 +538,7 @@ impl Tool for ApplyPatchTool {
 
     fn hints(&self) -> ToolHints {
         // Same scheduling as edit_file: serialized against other workspace
-        // writes and bash. Deletes escalate per call in `tool_approval`.
+        // writes and bash.
         ToolHints::default().with_concurrency_class("session_workspace")
     }
 
@@ -1149,15 +1138,5 @@ mod tests {
                 .await,
         );
         assert!(error.contains("input"), "{error}");
-    }
-
-    #[test]
-    fn delete_detection_is_textual_and_conservative() {
-        assert!(patch_deletes_files(
-            "*** Begin Patch\n*** Delete File: a\n*** End Patch"
-        ));
-        assert!(!patch_deletes_files(
-            "*** Begin Patch\n*** Update File: a\n-x\n+y\n*** End Patch"
-        ));
     }
 }

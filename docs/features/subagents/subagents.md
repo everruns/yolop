@@ -26,18 +26,21 @@ You can tighten those limits in `settings.toml`, for example:
 
 ```toml
 [[capabilities]]
-ref = "subagents"
-max_subagent_depth = 3
-max_active_descendant_tasks = 12
-max_total_descendant_tasks = 100
+ref = "spawn_agents"
+max_depth = 3
+max_open = 12
+max_total = 100
 ```
+
+The older `ref = "subagents"` with `max_subagent_depth`,
+`max_active_descendant_tasks` and `max_total_descendant_tasks` still works.
 
 Background agents consume provider requests and tokens concurrently. Start with
 a small fan-out, use explicit task boundaries, and keep the root responsible for
 the final full test run.
 
-For long-running work that should outlive the session that started it, use a
-coordinator profile instead: each thread runs as its own Yolop process,
+For long-running work that should outlive the session that started it, start Yolop
+with `--coordinator` instead: each thread runs as its own Yolop process,
 reports progress and results back, and can be opened like any other session.
 See [Session coordination](../../session-coordination.md).
 

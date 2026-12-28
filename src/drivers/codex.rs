@@ -56,13 +56,6 @@ pub fn register_driver(registry: &mut DriverRegistry, settings: Arc<SettingsStor
     });
 }
 
-/// Register Codex for one-shot use from already-resolved config (ephemeral
-/// grant, no settings store). Model discovery resolves tokens through
-/// `model_with_provider`, so it never needs live settings access.
-pub fn register_ephemeral(registry: &mut DriverRegistry) {
-    registry.register_external(CODEX_DRIVER_ID, move |config| build_driver(config, None));
-}
-
 fn build_driver(config: &DriverConfig, tokens: Option<Arc<SettingsStore>>) -> BoxedChatDriver {
     let plan = extra(&config.metadata, "flow").as_deref() == Some("open-source");
     let route = if plan {

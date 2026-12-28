@@ -75,8 +75,9 @@ Linux cache keys carry the ABI baseline so incompatible build-host artifacts are
 not restored across a baseline change. Source installs use the host's libc.
 
 Every target ships twice: `yolop-<target>.tar.gz` built with default features,
-and `yolop-<target>-<backend>.tar.gz` carrying the local-inference engine and
-that backend. The plain one is what the Homebrew formula points at, because it
+and `yolop-<target>-<backend>.tar.gz` enabling the corresponding backend feature.
+While inference is suspended for security, backend features enable weight
+downloads only, with no inference engine or GPU acceleration. The plain one is what the Homebrew formula points at, because it
 is the only build that runs wherever the target does; see
 [Local inference](local-inference.md#distribution) for why the split exists.
 
@@ -201,6 +202,9 @@ The agent verifies before opening the release PR:
       an unpublished `yolop-yep` are validated by CI once it is live, see
       § Agent Steps).
 - [ ] `X.Y.Z` is greater than the latest crates.io version.
+- [ ] For changes to input, session lifecycle or editor events, run affected
+      [interaction journeys](interaction-journeys.md) and report which hosts
+      were verified automatically, manually or only through the wire.
 - [ ] Terminal verification current (see below) if the TUI renderer changed,
       Tier 1 green on the release commit, Tier 2 walked by a human.
 
@@ -290,7 +294,7 @@ gh release view yolop-extension-logfire-vX.Y.Z --repo everruns/yolop
 # GitHub Release
 gh release view vX.Y.Z --repo everruns/yolop       # tarballs + checksums present
 
-# Homebrew tap — the formula has no explicit `version`; Homebrew scans it
+# Homebrew tap: the formula has no explicit `version`; Homebrew scans it
 # from the release tag in the download URL, so verify that instead.
 curl -sSfL https://raw.githubusercontent.com/everruns/homebrew-tap/main/Formula/yolop.rb \
   | grep -oE 'download/v[0-9][^/]*' | sed 's|download/||'   # shows vX.Y.Z

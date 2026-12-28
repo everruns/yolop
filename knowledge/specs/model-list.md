@@ -79,7 +79,16 @@ Codex and OpenRouter browser login, custom endpoint) funnels through one hop for
 this, so authentication lands on the model the user picked rather than dropping
 them in a catalog.
 
-### Administration is a CLI, not a tool
+### Local management
+
+The TUI and ACP expose `/model list|add|remove|move|search|test` through the
+same menu operations as the CLI and loopback form. No working model is
+required. Only an explicit test sends a potentially paid inference request.
+The terminal provider field opens setup. Browsing another provider leaves
+the live model alone until confirmation. A model missing from a supported
+catalog fails selection and leaves the previous selection intact.
+
+### CLI administration
 
 `yolop config` is a `CliCapability` available both detached and through the
 attached control plane. This lets the agent edit configuration on request without

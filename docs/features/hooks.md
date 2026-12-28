@@ -42,8 +42,11 @@ also disable a lower-precedence global hook by listing the id in `disabled`.
 
 ```bash
 yolop config hooks list
-yolop config hooks set hook.json --scope workspace
+yolop config hooks set block-git pre_tool_use --command ./scripts/block-git.sh --scope workspace
 ```
+
+`set` takes an id, an event and a command. For a matcher, a timeout or
+`on_error`, edit the file as shown under [Configure by file](#configure-by-file).
 
 Use `get` to inspect one effective hook and `remove` to delete or disable a hook
 in a selected scope.
@@ -142,7 +145,7 @@ stderr as the reason. Non-JSON stdout is treated as a hook error.
 ## Trust model
 
 Hooks are code execution: `session_start` hooks run as soon as Yolop starts,
-with your environment and outside the shell sandbox. Global hooks are personal
+with your environment and your account's permissions. Global hooks are personal
 config. Workspace hooks are project policy, so they run only after you trust
 the file (see [Trust workspace hooks](#trust-workspace-hooks)). Review them
 before trusting an unfamiliar repository.
@@ -154,4 +157,4 @@ does not add a second hook engine.
 ## Related
 
 - [Approvals](./approvals.md)
-- [Shell sandboxing](./sandboxing/sandboxing.md)
+- [Shell isolation](./sandboxing/sandboxing.md)

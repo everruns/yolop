@@ -63,7 +63,7 @@ cost rollups. See [Parallel sub-agents](subagents/subagents.md).
 
 ## Session coordination
 
-A coordinator profile (`ref = "coordination"`) starts threads with
+A coordinator (`--coordinator`, or a profile with `ref = "threads"` and `ref = "coordinator"`) starts threads with
 `start_thread`, each running as its own Yolop process, and follows their
 checklists, decisions and results. `yolop sessions send` messages any session.
 Presence and delivery are local and restart-safe. See
@@ -100,6 +100,11 @@ allowlist of well-known public resources.
   progress guard requests it. An unneeded or unchanged checkpoint returns a
   completed result with `accepted: false`, a `status`, and an actionable
   `message`, so the agent can continue without retrying a failed tool call.
+- Recent validation command outcomes and the last accepted investigation
+  checkpoint remain available after context compaction or session resume.
+  Later possible edits mark earlier checks stale. These records describe what
+  ran, not whether the tests cover the requested behavior; changes made by
+  external editors or services still need fresh verification.
 - Unfinished work receives bounded automatic continuation in terminal, ACP, and
   print sessions. Defaults are five automatic turns, 256000 tokens, and 600 seconds
   from the first continuation. The first reached limit pauses and asks you to
@@ -145,7 +150,7 @@ approvals (`/setup approval <protective|normal|off>`), providers (`/setup`,
 
 ## Further reading
 
-- [Approvals](approvals.md) and [Sandboxing](sandboxing/sandboxing.md)
+- [Approvals](approvals.md) and [Shell isolation](sandboxing/sandboxing.md)
 - [Repo map](repo-map/repo-map.md)
 - [Parallel sub-agents](subagents/subagents.md)
 - [Hooks](hooks.md)

@@ -534,16 +534,18 @@ async fn short_mcp_readiness_budget_preserves_later_turn_tools() {
         .await
         .expect("pending discovery must not hold the first turn");
     let statuses = runtime.handles.mcp_discovery_statuses().await.unwrap();
-    assert!(statuses.iter().any(|(name, status)| name == "echo"
-        && *status == crate::runtime::mcp_readiness::McpDiscoveryStatus::Pending));
+    assert!(
+        statuses.iter().any(
+            |(name, status)| name == "echo" && *status == everruns::McpDiscoveryStatus::Pending
+        )
+    );
     assert!(!workspace.path().join("peek.called").exists());
     std::fs::write(workspace.path().join("release-discovery"), "ready").unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let statuses = runtime.handles.mcp_discovery_statuses().await.unwrap();
             if statuses.iter().any(|(name, status)| {
-                name == "echo"
-                    && *status == crate::runtime::mcp_readiness::McpDiscoveryStatus::Ready
+                name == "echo" && *status == everruns::McpDiscoveryStatus::Ready
             }) {
                 break;
             }

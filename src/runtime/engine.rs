@@ -236,6 +236,7 @@ impl SessionHost {
         let effective = configuration
             .model
             .flatten()
+            .map(|binding| binding.spec)
             .unwrap_or_else(|| self.default_model.clone());
         if effective != desired {
             self.engine
@@ -272,9 +273,6 @@ impl SessionHost {
         self.engine
             .register_shared_capability(capability.clone())
             .context("register Engine capability")?;
-        if let Some(readiness) = &self.profile.mcp_readiness {
-            readiness.register_capability(capability);
-        }
         self.registered
             .write()
             .expect("capability registry lock")
@@ -355,7 +353,11 @@ pub struct FrontendObserver {
 impl everruns_core::EventListener for FrontendObserver {
     async fn on_event(&self, event: &Event) {
         if event.session_id == self.root {
-            if let everruns_core::EventData::InputMessage(input) = &event.data {
+            // Admissions are turnless. Inputs emitted inside a turn, such as
+            // completion continuations, have no receipt for a frontend to wait on.
+            if event.context.turn_id.is_none()
+                && let everruns_core::EventData::InputMessage(input) = &event.data
+            {
                 self.platform.observe_input(&input.message);
             }
             if let Some(sequence) = event.sequence {
@@ -548,6 +550,112 @@ mod tests {
     use crate::config::SettingsStore;
     use crate::session_state::checkpoint::RestoreMode;
 
+    #[tokio::test]
+    async fn completion_continuations_do_not_create_phantom_background_wakes() {
+        use everruns_llmsim::SimTurn;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(data.path().join("settings.toml")));
+        let mut built = build_with_options(
+            workspace.path().into(),
+            ProviderChoice::Sim,
+            None,
+            data.path().into(),
+            settings,
+            BuildOptions {
+                llmsim_override: Some(everruns_llmsim::LlmSimConfig::scripted(vec![
+                    SimTurn::Assistant("I will finish the work now.".into()),
+                    SimTurn::Assistant(
+                        r#"{"state":"in_progress","reason":"The promised work remains."}"#.into(),
+                    ),
+                    SimTurn::Assistant("Finished the requested work.".into()),
+                    SimTurn::Assistant(
+                        r#"{"state":"achieved","reason":"The requested work is complete."}"#.into(),
+                    ),
+                ])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let turn = built
+            .handles
+            .run_checkpointed_turn(built.model.input_message("Finish the work"))
+            .await
+            .unwrap();
+        assert!(turn.success, "{turn:?}");
+        let events = built.handles.host.events().await.unwrap();
+        let continuation = events
+            .iter()
+            .find_map(|event| match &event.data {
+                everruns_core::EventData::InputMessage(input)
+                    if input.message.is_turn_continuation() =>
+                {
+                    Some(&input.message)
+                }
+                _ => None,
+            })
+            .expect("the Engine must continue the unfinished turn");
+        assert!(
+            built
+                .handles
+                .session
+                .admission(continuation.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "internal continuations belong to the current turn, not a new admission"
+        );
+        // Exercise the same observer again after execution, so delivery timing
+        // cannot hide a spurious wake queued by the real turn.
+        let observer = FrontendObserver {
+            root: built.handles.session_id,
+            platform: built.handles.host.profile.platform.clone(),
+            events: built.handles.events.clone(),
+        };
+        for event in &events {
+            everruns_core::EventListener::on_event(&observer, event).await;
+        }
+        if let Ok(wake) = built.background_wake.try_recv() {
+            let error = built
+                .handles
+                .execute_input(
+                    super::super::background_wake::input_for_wake(&wake),
+                    everruns::CancellationToken::new(),
+                )
+                .await;
+            panic!("phantom background wake: {error:?}");
+        }
+
+        let sent = built
+            .handles
+            .session
+            .send("A real automatic input")
+            .await
+            .unwrap();
+        let input_id = sent.message_id.parse().unwrap();
+        let automatic = built.handles.host.events().await.unwrap();
+        let event = automatic.iter().find(|event| matches!(
+            &event.data, everruns_core::EventData::InputMessage(input) if input.message.id == input_id
+        )).unwrap();
+        everruns_core::EventListener::on_event(&observer, event).await;
+        let wake = built
+            .background_wake
+            .try_recv()
+            .expect("real admissions still wake the frontend");
+        assert_eq!(wake.admission(), Some(input_id));
+        let result = built
+            .handles
+            .execute_input(
+                super::super::background_wake::input_for_wake(&wake),
+                everruns::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_unrelated_session_can_run_while_another_database_is_write_locked() {
         let workspace = tempfile::tempdir().unwrap();
@@ -703,77 +811,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_observed_failed_admission_can_recover_in_a_new_scoped_engine_turn() {
-        let workspace = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let settings = Arc::new(SettingsStore::open(data.path().join("settings.toml")));
-        let built = build_with_options(
-            workspace.path().into(),
-            ProviderChoice::Sim,
-            None,
-            data.path().into(),
-            settings,
-            BuildOptions {
-                llmsim_override: Some(everruns_llmsim::LlmSimConfig::scripted(vec![
-                    everruns_llmsim::SimTurn::Error(everruns_llmsim::SimError::Other(
-                        "previous_response_id not found".into(),
-                    )),
-                    everruns_llmsim::SimTurn::Assistant("recovered automatic input".into()),
-                ])),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let runtime = &built.handles.host;
-        runtime.events.materializer().ensure().unwrap();
-        let admission = runtime
-            .engine
-            .resume(built.handles.session_id)
-            .await
-            .unwrap()
-            .send("automatic recovery ask")
-            .await
-            .unwrap();
-        let mut input = super::super::background_wake::input_for_wake(
-            &super::super::background_wake::WakeMessage::admitted(
-                admission.message_id.parse().unwrap(),
-                "automatic recovery ask".into(),
-            ),
-        );
-        let mut scope = super::super::turn_scope::TurnScope::new(&mut input);
-        let result = built
-            .handles
-            .run_turn_with_reasoning_recovery(
-                &built.model,
-                input,
-                everruns::CancellationToken::new(),
-                &|_| {},
-            )
-            .await
-            .unwrap();
-        assert!(result.success, "{result:?}");
-        assert_eq!(result.response, "recovered automatic input");
-        let events = runtime.events().await.unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event.data, everruns_core::EventData::InputMessage(_)))
-                .count(),
-            2
-        );
-        let mut recovered_output = false;
-        for event in &events {
-            let accepted = scope.accepts(&built.handles.session, event).await;
-            if event.context.turn_id == Some(result.turn_id.parse().unwrap()) {
-                assert!(accepted, "recovery output escaped its frontend scope");
-                recovered_output = true;
-            }
-        }
-        assert!(recovered_output);
-    }
-
-    #[tokio::test]
     async fn automatic_and_child_sessions_retain_the_selected_reasoning_effort() {
         use everruns_contracts::ReasoningEffort;
         let workspace = tempfile::tempdir().unwrap();
@@ -870,6 +907,7 @@ mod tests {
                 forked_from_session_id: None,
                 budget_root_session_id: None,
                 seed: everruns_core::session::SessionSeedMode::Fresh,
+                helper_model: None,
                 reason: "delegated test".into(),
             })
             .await
@@ -1409,7 +1447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_runtime_resume_continues_without_waiting_on_historical_inputs() {
+    async fn session_saved_before_the_authority_refuses_to_open() {
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let id = SessionId::new();
@@ -1421,71 +1459,36 @@ mod tests {
             everruns_core::InputMessageData::new(RuntimeMessage::user("saved legacy ask")),
         )
         .into_event(everruns_contracts::typed_id::EventId::new(), 1);
-        std::fs::write(
-            directory.join("events.jsonl"),
-            format!("{}\n", serde_json::to_string(&original).unwrap()),
-        )
-        .unwrap();
+        let journal = format!("{}\n", serde_json::to_string(&original).unwrap());
+        std::fs::write(directory.join("events.jsonl"), &journal).unwrap();
         let settings = Arc::new(SettingsStore::open(data.path().join("settings.toml")));
-        let built = build_with_options(
+        let error = match build_with_options(
             workspace.path().into(),
             ProviderChoice::Sim,
             Some(id),
             data.path().into(),
             settings,
-            BuildOptions {
-                llmsim_override: Some(everruns_llmsim::LlmSimConfig::fixed("reply")),
-                ..Default::default()
-            },
+            BuildOptions::default(),
         )
         .await
-        .unwrap();
-        let result = built
-            .handles
-            .run_checkpointed_turn(built.model.input_message("next"))
-            .await
-            .unwrap();
-        assert!(result.success);
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a JSONL-only session must not open"),
+        };
         assert!(
-            !built
-                .handles
-                .host
-                .has_owed_work(result.turn_id.parse().unwrap())
-                .await
-                .unwrap()
+            error.to_string().contains("older Yolop"),
+            "unexpected error: {error:#}"
         );
-        let history = built.handles.host.events().await.unwrap();
-        assert!(
-            history
-                .iter()
-                .any(|event| event.id == original.id && event.sequence == original.sequence)
-        );
-        let asks: Vec<_> = messages_from_events(&history)
-            .into_iter()
-            .filter(|message| message.role == everruns_core::RuntimeMessageRole::User)
-            .map(|message| message.text().unwrap_or_default().to_string())
-            .collect();
-        assert_eq!(asks, ["saved legacy ask", "next"]);
-        let undo = built
-            .handles
-            .checkpoints
-            .prepare_undo(RestoreMode::Conversation)
-            .unwrap();
-        built
-            .handles
-            .checkpoints
-            .confirm(&undo.token)
-            .await
-            .unwrap();
-        let history = built.handles.host.events().await.unwrap();
-        assert!(history.iter().any(|event| event.id == original.id));
+        // The old journal is left untouched and nothing is added beside it.
         assert_eq!(
-            messages_from_events(&history)
-                .iter()
-                .filter(|message| message.role == everruns_core::RuntimeMessageRole::User)
-                .count(),
-            1
+            std::fs::read_to_string(directory.join("events.jsonl")).unwrap(),
+            journal
         );
+        let entries: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["events.jsonl"]);
     }
 
     #[tokio::test]

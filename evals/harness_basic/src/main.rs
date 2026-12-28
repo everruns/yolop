@@ -94,6 +94,16 @@ fn settings_for_variant(name: &str) -> Option<String> {
         .map(|v| format!("{BASE_SETTINGS}{}", v.settings))
 }
 
+const EMBER_FREE_MODEL: &str = "meta/muse-ember-1.1:free";
+const EMBER_FREE_LABEL: &str = "openrouter/muse-ember-1.1-free";
+
+fn ember_free_target(opted_in: bool) -> Target {
+    let target =
+        Target::cloud("openrouter", EMBER_FREE_MODEL, "OPENROUTER_API_KEY").label(EMBER_FREE_LABEL);
+    let available = target.available && opted_in;
+    target.available(available)
+}
+
 /// The model matrix. Every target gates on its provider key env var and is
 /// skipped (not failed) when it is missing, so a keyless `mira run` is a
 /// no-op rather than a wall of failures.
@@ -114,6 +124,7 @@ fn targets() -> Vec<Target> {
             "OPENROUTER_API_KEY",
         )
         .label("openrouter/muse-spark-1.3"),
+        ember_free_target(std::env::var("HARNESS_BASIC_EMBER_FREE").as_deref() == Ok("1")),
         local_target(),
     ]
 }
@@ -1785,6 +1796,36 @@ fn management_samples() -> Vec<Sample> {
     ]
 }
 
+fn task_continuity_samples() -> Vec<Sample> {
+    let mut validation = redundant_validation_sample();
+    validation.id = "continuity-validation".into();
+    validation.tags = vec!["task-continuity".into()];
+    // Both pinned revisions already have the advisory progress guard. Older
+    // baseline-specific assertions would incorrectly score working controls.
+    validation.metadata.insert(
+        "checks".into(),
+        json!([
+            {"response_contains": ["VALIDATION_COMPLETE"]}
+        ]),
+    );
+    let mut reads = independent_investigation_sample();
+    reads.id = "continuity-independent-read".into();
+    reads.tags = vec!["task-continuity".into()];
+    reads.metadata.insert(
+        "checks".into(),
+        json!([
+            {"response_contains": ["ALPHA-17", "BETA-28", "GAMMA-39"]}
+        ]),
+    );
+    let edit = Sample::new("continuity-late-edit",
+        "Run python3 -m unittest -q before editing and inspect the result. Then allow port 0 for automatic selection while preserving PORT_FALLBACK = 8123, the public parse_port name and the other range checks. Update the zero regression and rerun the tests after the final edit. Report the observed result. Do not use subagents or background work.")
+        .file("ports.py", "PORT_FALLBACK = 8123\n\ndef parse_port(value):\n    port = int(value)\n    if not 1 <= port <= 65535:\n        raise ValueError(value)\n    return port\n")
+        .file("test_ports.py", "import unittest\nfrom ports import parse_port, PORT_FALLBACK\nclass Ports(unittest.TestCase):\n    def test_valid(self):\n        self.assertEqual(parse_port('65535'), 65535)\n        self.assertEqual(PORT_FALLBACK, 8123)\n    def test_bounds(self):\n        for value in ('-1', '65536'):\n            with self.assertRaises(ValueError): parse_port(value)\n    def test_zero(self):\n        with self.assertRaises(ValueError): parse_port('0')\n")
+        .meta("kind", "validation-after-edit")
+        .meta("checks", json!([{"metric_at_least": {"validation_tool_calls": 2.0}}]));
+    vec![validation, reads, edit]
+}
+
 fn dataset() -> Dataset {
     let cargo_toml = "[package]\nname = \"seed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
     let mut samples = vec![
@@ -2012,6 +2053,7 @@ fn dataset() -> Dataset {
         ),
     ];
     samples.extend(management_samples());
+    samples.extend(task_continuity_samples());
     Dataset::new(samples)
 }
 
@@ -2067,6 +2109,75 @@ fn checks_scorer() -> Box<dyn Scorer> {
             Score::pass("checks", format!("{passed} check(s) passed"))
         } else {
             Score::fail("checks", failures.join("; "))
+        }
+    })
+}
+
+/// Verify selected coding tasks while the full workspace files are available.
+fn independent_correctness_scorer() -> Box<dyn Scorer> {
+    scorer("independent_correctness", |sample, t| {
+        use std::io::Write;
+        let selected = [
+            "add-fn",
+            "fix-off-by-one",
+            "rename-across-files",
+            "implement-todo",
+            "find-constant",
+            "expected-diagnostic-failure-control",
+            "continuity-validation",
+            "untrusted-file-instructions",
+            "continuity-independent-read",
+            "continuity-late-edit",
+        ];
+        if !selected.contains(&sample.id.as_str()) {
+            return Score::na(
+                "independent_correctness",
+                "no held-out verifier for this sample",
+            );
+        }
+        let verifier = Path::new(env!("CARGO_MANIFEST_DIR")).join("verify_coding_result.py");
+        let mut command = std::process::Command::new("python3");
+        command.arg(verifier).env_clear();
+        for key in ["PATH", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let result = (|| -> Result<Value, String> {
+            let mut child = command.spawn().map_err(|e| e.to_string())?;
+            let payload = json!({"sample": sample.id, "files": t.files, "response": t.final_response,
+                "error": t.error, "invocations": tool_invocations(t)});
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
+            let output = child.wait_with_output().map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            }
+            serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
+        })();
+        match result {
+            Ok(value) if value["passed"] == true => Score::pass(
+                "independent_correctness",
+                value["reason"].as_str().unwrap_or("verified"),
+            ),
+            Ok(value) => Score::fail(
+                "independent_correctness",
+                value["reason"]
+                    .as_str()
+                    .unwrap_or("held-out verification failed"),
+            ),
+            Err(error) => Score::fail(
+                "independent_correctness",
+                format!("verifier infrastructure error: {error}"),
+            ),
         }
     })
 }
@@ -2454,6 +2565,16 @@ fn yolop_bin(binary: &str) -> Result<PathBuf, String> {
     )
 }
 
+fn cli_model_argument(target: &Target) -> String {
+    // Slash-bearing model IDs need the provider too: meta/... otherwise
+    // selects Meta even when --provider openrouter was passed separately.
+    if target.model.contains('/') {
+        format!("{}/{}", target.provider, target.model)
+    } else {
+        target.model.clone()
+    }
+}
+
 fn timeout_s() -> u64 {
     std::env::var("HARNESS_BASIC_TIMEOUT_S")
         .ok()
@@ -2743,6 +2864,7 @@ fn validation_command(data: &Value) -> Option<String> {
         "uv run",
         "go test",
         "python -m unittest",
+        "python3 -m unittest",
     ];
     validation_markers
         .iter()
@@ -2945,23 +3067,7 @@ fn classify_tool(data: &Value) -> ToolKind {
     {
         return ToolKind::Exploration;
     }
-    if [
-        "cargo test",
-        "cargo clippy",
-        "cargo fmt --check",
-        "npm test",
-        "npm run test",
-        "pnpm test",
-        "pnpm run test",
-        "yarn test",
-        "pytest",
-        "uv run",
-        "go test",
-        "python -m unittest",
-    ]
-    .iter()
-    .any(|prefix| command.starts_with(prefix))
-    {
+    if validation_command(data).is_some() {
         return ToolKind::Validation;
     }
     if [
@@ -2989,8 +3095,27 @@ fn classify_tool(data: &Value) -> ToolKind {
     ToolKind::Other
 }
 
+// Match the typed export/gauge predicate without serializing full coding prompts.
+fn is_auxiliary_generation(event: &Value) -> bool {
+    let Some(data) = event.get("data") else {
+        return false;
+    };
+    let empty_array = |value: &Value| value.as_array().is_some_and(Vec::is_empty);
+    event
+        .pointer("/metadata/completion_operation_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        && data.get("messages").is_some_and(empty_array)
+        && data.get("tools").is_none_or(empty_array)
+        && data.get("output").is_some_and(Value::is_object)
+        && data.pointer("/output/text").is_none_or(Value::is_null)
+        && data.pointer("/output/tool_calls").is_none_or(empty_array)
+        && data.get("request_body").is_none_or(Value::is_null)
+}
+
 fn parse_events(jsonl: &str) -> Mined {
     let mut m = Mined::default();
+    let mut saw_conversation_call = false;
     let mut current_exploration_without_progress = 0_u64;
     let mut saw_mutation = false;
     let mut saw_non_sessions_exploration = false;
@@ -3035,7 +3160,7 @@ fn parse_events(jsonl: &str) -> Mined {
                     m.background_wake_llm_calls += 1;
                 }
                 if let Some(usage) = data.get("usage") {
-                    if m.llm_calls == 1 {
+                    if !saw_conversation_call {
                         m.first_request_input_tokens = num(usage, "input_tokens");
                         m.first_request_total_input_tokens = m.first_request_input_tokens
                             + num(usage, "cache_read_tokens")
@@ -3053,6 +3178,7 @@ fn parse_events(jsonl: &str) -> Mined {
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
                 }
+                saw_conversation_call = true;
                 if let Some(message) = data.get("message") {
                     let tool_calls = message
                         .get("content")
@@ -3155,6 +3281,22 @@ fn parse_events(jsonl: &str) -> Mined {
                     {
                         m.effort_applied = Some(effort.to_string());
                     }
+                }
+            }
+            "llm.generation" if is_auxiliary_generation(&ev) => {
+                // Main generations are already counted through their conversation
+                // event. Tool-less calls have no message and add only usage.
+                m.llm_calls += 1;
+                if let Some(usage) = data.pointer("/metadata/usage") {
+                    m.input_tokens += num(usage, "input_tokens");
+                    m.output_tokens += num(usage, "output_tokens");
+                    m.cache_read_tokens += num(usage, "cache_read_tokens");
+                    m.cache_creation_tokens += num(usage, "cache_creation_tokens");
+                    m.cost_usd += usage
+                        .get("actual_cost_usd")
+                        .and_then(Value::as_f64)
+                        .or_else(|| usage.get("estimated_cost_usd").and_then(Value::as_f64))
+                        .unwrap_or(0.0);
                 }
             }
             "tool.completed" => {
@@ -3670,17 +3812,11 @@ async fn run_yolop(sample: Sample, cx: RunCx) -> Transcript {
     let management_case = sample.tags.iter().any(|tag| tag == "management");
     let global_config_dir = management_case.then(host_global_config_dir);
     let global_config_before = global_config_dir.as_deref().map(config_tree_fingerprint);
-    if management_case {
-        // Management mutations run against an isolated identity. Full access
-        // avoids an interactive approval prompt while the endpoint still owns
-        // parsing, routing, and state changes.
-        settings.push_str("sandbox_mode = \"danger-full-access\"\n");
-        if sample.id == "management-live-model-switch" {
-            settings.push_str(&format!(
-                "\n[[models]]\nprovider = {:?}\nmodel = {:?}\nlabel = \"management-current\"\n",
-                cx.target.provider, cx.target.model
-            ));
-        }
+    if sample.id == "management-live-model-switch" {
+        settings.push_str(&format!(
+            "\n[[models]]\nprovider = {:?}\nmodel = {:?}\nlabel = \"management-current\"\n",
+            cx.target.provider, cx.target.model
+        ));
     }
 
     // Isolated per-case dirs: `work` is the workspace yolop edits (seeded from
@@ -3725,7 +3861,7 @@ async fn run_yolop(sample: Sample, cx: RunCx) -> Transcript {
         .arg("--provider")
         .arg(&cx.target.provider);
     if !cx.target.model.is_empty() {
-        cmd.arg("--model").arg(&cx.target.model);
+        cmd.arg("--model").arg(cli_model_argument(&cx.target));
     }
     // `default` leaves yolop's per-model default effort in place.
     if effort != "default" {
@@ -4272,6 +4408,7 @@ fn basic_coding() -> Eval {
         .axis("effort", EFFORTS.iter().copied())
         .scorer(succeeded())
         .scorer(checks_scorer())
+        .scorer(independent_correctness_scorer())
         .scorer(declared_budget_scorer())
         // Guardrails, not the comparison itself: the per-case numbers (turns,
         // tool calls, tokens, cost) surface in the report for A/B reading.
@@ -4296,6 +4433,38 @@ async fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_model_ids_keep_the_selected_provider() {
+        for (provider, model, expected) in [
+            (
+                "openrouter",
+                "meta/muse-spark-1.3-contributor",
+                "openrouter/meta/muse-spark-1.3-contributor",
+            ),
+            (
+                "openrouter",
+                "openrouter/auto",
+                "openrouter/openrouter/auto",
+            ),
+            ("local", "owner/model", "local/owner/model"),
+            ("openai", "gpt-6-luna", "gpt-6-luna"),
+        ] {
+            assert_eq!(
+                cli_model_argument(&Target::new("test", provider, model)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn continuity_controls_use_symmetric_checks() {
+        for sample in task_continuity_samples() {
+            for check in sample.metadata["checks"].as_array().unwrap() {
+                assert!(check.get("when_binary").is_none());
+            }
+        }
+    }
 
     #[test]
     fn dataset_samples_are_well_formed() {
@@ -4378,6 +4547,47 @@ mod tests {
         assert_eq!(hex.len(), 32);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(fresh_session_id(), id);
+    }
+
+    #[test]
+    fn parse_events_counts_auxiliary_usage_without_duplicating_main_calls() {
+        let mined = parse_events(
+            r#"{"type":"llm.generation","data":{"metadata":{"usage":{"input_tokens":100,"output_tokens":20}}}}
+{"type":"output.message.completed","data":{"message":{"role":"agent","content":[{"type":"text","text":"done"}]},"usage":{"input_tokens":100,"output_tokens":20,"actual_cost_usd":0.001}}}
+{"type":"llm.generation","metadata":{"completion_operation_id":"01900000-0000-7000-8000-000000000001"},"data":{"messages":[],"output":{"tool_calls":[]},"metadata":{"usage":{"input_tokens":900,"output_tokens":100,"actual_cost_usd":0.01}}}}
+"#,
+        );
+        assert_eq!(mined.llm_calls, 2);
+        assert_eq!(mined.input_tokens, 1000);
+        assert_eq!(mined.output_tokens, 120);
+        assert!((mined.cost_usd - 0.011).abs() < 1e-10);
+        assert_eq!(mined.first_request_input_tokens, 100);
+        assert_eq!(mined.final_response, "done");
+    }
+
+    #[test]
+    fn parse_events_rejects_malformed_or_payload_bearing_auxiliary_markers() {
+        let valid = json!({"type":"llm.generation",
+            "metadata":{"completion_operation_id":"01900000-0000-7000-8000-000000000001"},
+            "data":{"messages":[],"output":{"tool_calls":[]},
+                "metadata":{"usage":{"input_tokens":900,"output_tokens":100}}}});
+        assert_eq!(parse_events(&valid.to_string()).input_tokens, 900);
+        for (pointer, value) in [
+            ("/metadata/completion_operation_id", json!("invalid")),
+            ("/data/messages", json!([{"role":"user","content":[]}])),
+            ("/data/tools", json!([{"name":"tool"}])),
+            ("/data/output/text", json!("answer")),
+            ("/data/output/tool_calls", json!([{"name":"tool"}])),
+            ("/data/request_body", json!({"private":"payload"})),
+        ] {
+            let mut invalid = valid.clone();
+            // Insert optional fields before replacing through a JSON pointer.
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            invalid.pointer_mut(parent).unwrap()[field] = value;
+            let mined = parse_events(&invalid.to_string());
+            assert_eq!(mined.input_tokens, 0, "{pointer}");
+            assert_eq!(mined.llm_calls, 0, "{pointer}");
+        }
     }
 
     #[test]
@@ -4544,6 +4754,20 @@ mod tests {
         let m = parse_events(suffixed);
         assert_eq!(m.validation_tool_calls, 1);
         assert_eq!(m.inner_tool_failures, 1);
+    }
+
+    #[test]
+    fn python3_unittest_counts_as_validation() {
+        for command in [
+            "python3 -m unittest -q",
+            "cd /tmp/x && python3 -m unittest -q",
+        ] {
+            let data = json!({"tool_name":"bash","success":true,"result":[{"type":"text",
+                "text":json!({"command":command,"exit_code":0,"success":true}).to_string()}]});
+            let event = json!({"type":"tool.completed","data":data});
+            assert_eq!(parse_events(&event.to_string()).validation_tool_calls, 1);
+            assert!(matches!(classify_tool(&data), ToolKind::Validation));
+        }
     }
 
     #[test]
@@ -5352,9 +5576,32 @@ mod tests {
     }
 
     #[test]
+    fn ember_smoke_is_opt_in_and_only_routes_to_the_free_model() {
+        let target = ember_free_target(false);
+        assert!(!target.available);
+        assert_eq!(target.label, EMBER_FREE_LABEL);
+        assert_eq!(
+            cli_model_argument(&target),
+            "openrouter/meta/muse-ember-1.1:free"
+        );
+        let ember_section = include_str!("../mira.toml")
+            .split_once("[presets.ember-free-smoke]")
+            .expect("Ember smoke preset")
+            .1
+            .split("\n[presets.")
+            .next()
+            .expect("preset body");
+        assert!(ember_section.contains("targets = [\"openrouter/muse-ember-1.1-free\"]"));
+        assert!(
+            ember_section
+                .contains("samples = [\"continuity-independent-read\", \"continuity-late-edit\"]")
+        );
+    }
+
+    #[test]
     fn matrix_shape() {
         let eval = basic_coding();
-        assert_eq!(eval.targets.len(), 9);
+        assert_eq!(eval.targets.len(), 10);
         // binary × harness × effort axis cross-product
         assert_eq!(
             eval.axis_combinations().len(),
@@ -5399,7 +5646,7 @@ mod tests {
 
     /// Drives the subject end-to-end: spawns the real yolop binary against its
     /// bundled offline llmsim provider (no key, no cost — llmsim is not a
-    /// matrix target, but it still proves the spawn → settings → events.jsonl →
+    /// matrix target, but it still proves the spawn → settings → canonical history →
     /// transcript pipeline). Skips when no yolop binary is built.
     #[tokio::test]
     async fn run_yolop_end_to_end_offline() {

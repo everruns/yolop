@@ -28,16 +28,17 @@ cargo test --workspace --features yolop-yep/schema
 ```
 
 Heuristics: review the whole `everruns-*` family, not only the crates named
-in the root manifest (`everruns-host`, `everruns-core`,
-`everruns-anthropic`, `everruns-openai`,
-`everruns-integrations-duckduckgo`, `everruns-platform`). Patch releases
-less than one day old are too fresh, but minor and major Everruns releases can
+in the root manifest (the facade, contracts, core, drivers, capabilities, coding,
+integrations and LLMSim crates). Patch releases
+less than one day old are too fresh, and `cargo update` takes them anyway, so
+check publish times and pin those back with `--precise`, but minor and major Everruns releases can
 be adopted after compatibility review. Re-resolve from scratch to prove
 manifest pins are sufficient before
 restoring the lockfile on failure. End state is `cargo metadata --locked`
-clean, no yanked crates, no audit findings where the tool runs, no duplicate
-versions, no unused dependencies, and `rust-toolchain.toml`, CI, and docs in
-agreement. Major upgrades and protocol bumps ship as their own PRs. Go deep
+clean, no yanked crates, no known audit vulnerabilities, no avoidable duplicate
+versions, no unused dependencies, and `rust-toolchain.toml`, CI, evals, and
+docs in agreement. Audit the two study lockfiles under `evals/` too: they sit
+outside the workspace, so nothing else updates them. Major upgrades and protocol bumps ship as their own PRs. Go deep
 on majors in scope: read the breaking notes, weigh migration cost against the
 gain, and land the upgrade or record why the pin stays with a re-check
 trigger. When a library introduces a new thing or a new paradigm, evaluate
@@ -59,10 +60,10 @@ published on crates.io wins.
 ## Tuika boundary
 
 ```bash
-cargo update --dry-run -p tuika -p tuika-codeformatters -p tuika-mermaid
+cargo update --dry-run -p tuika -p tuika-codeformatters -p tuika-mermaid -p tuika-html
 ```
 
-Heuristics: the three versions move together where they are companion
+Heuristics: all four crates, including `tuika-html`, move together where they are companion
 releases, `Cargo.toml` and `Cargo.lock` agree, and no path or git dependency
 exists. Read the upstream changelog for rendering, input, and escape changes
 that compile clean. Prove TUI changes with unit coverage and the tuika
@@ -76,12 +77,12 @@ cargo test --workspace --features yolop-yep/schema
 ```
 
 Heuristics: the schema drift guard is the first witness. A schema change
-without a regenerated artifact is a finding. The protocol version, the
-`yolop-yep` crate version, and the first-party extension manifests agree,
-proven by the manifest pin test asserting `plugin.json` matches `Cargo.toml`.
-Exercise the extension server matrix (enumerate, start, tools, resources, UI
-affordances) when the wire moved. Publish order holds: `yolop-yep` first,
-then the binary, then the extensions.
+without a regenerated artifact is a finding. Package versions are independent;
+the manifest pin test compares each extension with its own Cargo package.
+Protocol compatibility is a separate host contract. Exercise the extension
+server matrix (enumerate, start, tools, resources, UI affordances) when the
+wire moves. Derive publish order from `scripts/publish_order.py`, with
+supporting packages before the root binary.
 
 ## Local inference, metal, CUDA matrix
 
@@ -96,8 +97,10 @@ CARGO_TARGET_DIR=target-cuda CUDA_COMPUTE_CAP=80 \
   cargo check -p yolop --locked --features cuda
 ```
 
-`cuda` needs `nvcc` installed. Distribution stays split: the default portable
-build never absorbs the engine, accelerated builds stay per target.
+While inference is suspended, `metal` and `cuda` enable downloads only.
+Restoring a CUDA engine requires `nvcc` and backend qualification again; see
+[local inference](../../../knowledge/specs/local-inference.md). The portable
+build must remain independent of an inference engine.
 
 ## Knowledge and docs alignment
 
@@ -111,7 +114,7 @@ covered surface: a contradiction is a bug in exactly one side, fix the wrong
 side and say which changed. `README.md` and `docs/` never link into
 `knowledge/` or `.agents/`. Verify the README scope claim, install path, and
 quickstart by running the commands; stale pages describing removed flags or
-past architecture are findings with owners. Provider and model lists match `runtime.rs`,
+past architecture are findings with owners. Provider and model lists match `runtime/mod.rs`,
 flag tables match the CLI definition, manifest fields match the extensions
 spec. Prose avoids em-dashes. Update `knowledge/index.md` when concepts are
 added, removed, renamed, or reclassified, and `knowledge/log.md` for
@@ -146,9 +149,10 @@ native libraries.
 
 ## Security posture
 
-Re-check the sandbox trust boundary: filesystem broker and command execution
-mounts, deny by default, sandbox logic behind the provider trait. Shell
-provider changes run the provider tests on both macOS and Linux. Session logs
+Re-check the trust boundary in the
+[shell execution spec](../../../knowledge/specs/sandboxing.md): shell commands
+run uncontained, no doc or prompt claims otherwise, and file tools stay inside
+the workspace. Shell launch changes run the tests on both macOS and Linux. Session logs
 stay owner read write only, API keys stay environment only, link rendering
 stays opt-in. Scopes touching execution, filesystem access, secrets, or
 untrusted rendering get the structured security review from the ship skill,

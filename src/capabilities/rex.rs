@@ -109,7 +109,7 @@ impl Capability for RexCapability {
         "Runs the rex session-start handshake when rex is on PATH."
     }
 
-    fn user_hooks(&self) -> Vec<UserHookSpec> {
+    fn user_hooks(&self, _config: &serde_json::Value) -> Vec<UserHookSpec> {
         Self::session_start_hooks(self.available)
     }
 }
@@ -132,6 +132,7 @@ mod tests {
     fn hook_command(hook: &UserHookSpec) -> &str {
         match &hook.executor {
             ExecutorSpec::Bash { command, .. } => command,
+            ExecutorSpec::Portable(handler) => &handler.command,
         }
     }
 

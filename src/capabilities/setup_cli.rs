@@ -21,6 +21,7 @@ pub(crate) const SETUP_CONTROL_ROUTE: &str = "setup";
 #[serde(tag = "action", rename_all = "snake_case")]
 enum SetupAction {
     Guided,
+    Web,
     Status,
     Login {
         provider: String,
@@ -68,6 +69,7 @@ impl SetupCliCapability {
     fn command() -> Command {
         Command::new(SETUP_CONTROL_ROUTE)
             .about("Set up provider authentication")
+            .subcommand(Command::new("web").about("Open local provider and model settings in a browser").after_help("Examples:\n  Open the setup page:\n    yolop setup web"))
             .after_help("Examples:\n  Replace an expired OpenAI credential:\n    yolop setup reauthenticate openai\n\n  Authenticate Codex using its device-code flow:\n    yolop setup login codex --device")
             .subcommand(
                 Command::new("status")
@@ -125,6 +127,7 @@ impl SetupCliCapability {
     fn action(matches: &ArgMatches) -> anyhow::Result<SetupAction> {
         Ok(match matches.subcommand() {
             None => SetupAction::Guided,
+            Some(("web", _)) => SetupAction::Web,
             Some(("status", _)) => SetupAction::Status,
             Some(("login", matches)) => SetupAction::Login {
                 provider: matches
@@ -447,7 +450,7 @@ impl SetupCliCapability {
     fn logout_env_name(provider: &str) -> Option<String> {
         let runtime_provider = crate::runtime::Provider::from_name(provider)?;
         runtime_provider
-            .token_env_vars()
+            .presence_env_vars()
             .iter()
             .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
             .map(|name| name.to_string())
@@ -465,88 +468,51 @@ impl SetupCliCapability {
             Ok(settings) => settings,
             Err(error) => return error,
         };
-        if crate::runtime::Provider::from_name(provider).is_none() {
-            return ToolExecutionResult::tool_error(format!(
-                "unknown provider '{provider}'; run `yolop setup status` to list providers"
-            ));
+        match Self::logout(settings, provider).await {
+            Ok(message) => ToolExecutionResult::Success(json!({"message":message})),
+            Err(message) => ToolExecutionResult::tool_error(message),
         }
+    }
+
+    pub(crate) async fn logout(settings: &SettingsStore, provider: &str) -> Result<String, String> {
+        let provider = Provider::from_name(provider)
+            .ok_or_else(|| {
+                format!("unknown provider '{provider}'; run `yolop setup status` to list providers")
+            })?
+            .as_str();
         if matches!(provider, "llmsim" | "ollama" | "local") {
-            return ToolExecutionResult::Success(json!({
-                "message": "setup: needs no login, nothing to clear"
-            }));
+            return Ok("setup: needs no login, nothing to clear".into());
         }
-        if provider == "codex" {
-            let cleared = match crate::auth::siwc::clear_login(settings).await {
-                Ok(cleared) => cleared,
-                Err(error) => {
-                    return ToolExecutionResult::tool_error(format!(
-                        "setup: logout failed: {error}"
-                    ));
-                }
-            };
-            if cleared {
-                Self::reset_default_provider(settings, provider);
+        let failure = |err: anyhow::Error| format!("setup: logout failed: {err}");
+        let cleared = match provider {
+            "codex" => crate::auth::siwc::clear_login(settings)
+                .await
+                .map_err(failure)?,
+            "custom" => {
+                let token = settings.clear_token(provider).map_err(failure)?;
+                settings.clear_base_url(provider).map_err(failure)? || token
             }
-            let message = match (cleared, Self::logout_env_name(provider)) {
-                (true, Some(env)) => format!(
-                    "setup: logged out of Codex (cleared login) \u{b7} still signed in via {env} (unset it to fully sign out)"
-                ),
-                (true, None) => "setup: logged out of Codex".to_string(),
-                (false, Some(env)) => format!(
-                    "setup: Codex is signed in via {env} (no saved login to clear, unset it to sign out)"
-                ),
-                (false, None) => "setup: Codex is not logged in".to_string(),
-            };
-            return ToolExecutionResult::Success(json!({ "message": message }));
-        }
-        if provider == "custom" {
-            let snapshot = settings.snapshot();
-            let had_saved = snapshot.has_token(provider)
-                || crate::runtime::custom_base_url(&snapshot).is_some();
-            if !had_saved {
-                let message = match Self::logout_env_name(provider) {
-                    Some(env) => format!(
-                        "setup: custom endpoint is set via {env} (nothing saved to clear, unset it to sign out)"
-                    ),
-                    None => "setup: custom endpoint is not configured".to_string(),
-                };
-                return ToolExecutionResult::Success(json!({ "message": message }));
-            }
-            if let Err(error) = settings.clear_token(provider) {
-                return ToolExecutionResult::tool_error(format!("setup: logout failed: {error}"));
-            }
-            if let Err(error) = settings.clear_base_url(provider) {
-                return ToolExecutionResult::tool_error(format!("setup: logout failed: {error}"));
-            }
-            Self::reset_default_provider(settings, provider);
-            let message = match Self::logout_env_name(provider) {
-                Some(env) => format!(
-                    "setup: logged out of custom (cleared endpoint) \u{b7} still signed in via {env} (unset it to fully sign out)"
-                ),
-                None => "setup: logged out of custom (cleared endpoint)".to_string(),
-            };
-            return ToolExecutionResult::Success(json!({ "message": message }));
-        }
-        let cleared = match settings.clear_token(provider) {
-            Ok(cleared) => cleared,
-            Err(error) => {
-                return ToolExecutionResult::tool_error(format!("setup: logout failed: {error}"));
-            }
+            _ => settings.clear_token(provider).map_err(failure)?,
         };
         if cleared {
             Self::reset_default_provider(settings, provider);
         }
+        let (label, item) = match provider {
+            "codex" => ("Codex", "login"),
+            "custom" => ("custom", "endpoint"),
+            _ => (provider, "saved key"),
+        };
         let message = match (cleared, Self::logout_env_name(provider)) {
             (true, Some(env)) => format!(
-                "setup: logged out of {provider} (cleared saved key) \u{b7} still signed in via {env} (unset it to fully sign out)"
+                "logged out of {label} (cleared {item}) · still signed in via {env} (unset it to fully sign out)"
             ),
-            (true, None) => format!("setup: logged out of {provider} (cleared saved key)"),
+            (true, None) => format!("logged out of {label} (cleared {item})"),
             (false, Some(env)) => format!(
-                "setup: {provider} is signed in via {env} (no saved key to clear, unset it to sign out)"
+                "{label} is signed in via {env} (no saved key to clear, unset it to sign out)"
             ),
-            (false, None) => format!("setup: {provider} is not logged in"),
+            (false, None) => format!("{label} is not logged in"),
         };
-        ToolExecutionResult::Success(json!({ "message": message }))
+        Ok(format!("setup: {message}"))
     }
 
     /// Drop the default provider when logout cleared the provider it points at.
@@ -678,7 +644,6 @@ impl ControlCapability for SetupCliCapability {
         ControlRoute {
             resource: SETUP_CONTROL_ROUTE,
             cli_subcommand: SETUP_CONTROL_ROUTE,
-            read_only_operations: &["status"],
             summary: "provider setup and authentication",
         }
     }
@@ -689,6 +654,25 @@ impl ControlCapability for SetupCliCapability {
             Err(error) => return ToolExecutionResult::tool_error(error.to_string()),
         };
         match action {
+            SetupAction::Web => {
+                let Some(settings) = &self.settings else {
+                    return ToolExecutionResult::tool_error(
+                        "Use /setup web in the running session.",
+                    );
+                };
+                let page = crate::editor::acp::setup_page::SetupPageService::new(settings.clone());
+                match page.url().await {
+                    Ok(url) => {
+                        eprintln!("Open local setup: {url}");
+                        let _ = crate::auth::oauth_flow::open_browser(&url);
+                    }
+                    Err(err) => return ToolExecutionResult::tool_error(err.to_string()),
+                }
+                match page.wait().await {
+                    Ok(message) => ToolExecutionResult::Success(json!({"message":message})),
+                    Err(err) => ToolExecutionResult::tool_error(err.to_string()),
+                }
+            }
             SetupAction::Guided => {
                 if self.ui.is_some() {
                     self.open_setup(None, false)
@@ -784,6 +768,7 @@ mod tests {
     #[test]
     fn bare_setup_opens_guided_setup_and_status_reports_status() {
         assert_eq!(parse(&["setup"]), SetupAction::Guided);
+        assert_eq!(parse(&["setup", "web"]), SetupAction::Web);
         assert_eq!(parse(&["setup", "status"]), SetupAction::Status);
     }
 
@@ -1062,6 +1047,23 @@ mod tests {
         } else {
             unsafe { std::env::remove_var("OPENROUTER_API_KEY") };
         }
+    }
+
+    #[test]
+    fn custom_logout_warns_about_an_inherited_endpoint() {
+        let _guard = crate::testing::test_env::lock();
+        let old = std::env::var_os("CUSTOM_BASE_URL");
+        unsafe {
+            std::env::set_var("CUSTOM_BASE_URL", "https://fixture.test/v1");
+        }
+        let name = SetupCliCapability::logout_env_name("custom");
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("CUSTOM_BASE_URL", value),
+                None => std::env::remove_var("CUSTOM_BASE_URL"),
+            }
+        }
+        assert_eq!(name.as_deref(), Some("CUSTOM_BASE_URL"));
     }
 
     #[tokio::test]

@@ -28,8 +28,8 @@ use everruns_core::builtins::soft_approval::{
 };
 pub use everruns_core::builtins::soft_approval::{PendingApproval, PendingApprovalStore};
 
-/// Yolop's supported levels as upstream spells them. Reviewer-driven auto
-/// approval is not configured by this host; reject it rather than claim success.
+/// Yolop's three levels as upstream spells them. Upstream also has `Auto`
+/// (a reviewer model), which [`from_upstream`] reads back as Protective.
 fn to_upstream(mode: ApprovalMode) -> UpstreamApprovalMode {
     match mode {
         ApprovalMode::Protective => UpstreamApprovalMode::Protective,
@@ -38,14 +38,14 @@ fn to_upstream(mode: ApprovalMode) -> UpstreamApprovalMode {
     }
 }
 
-fn from_upstream(mode: UpstreamApprovalMode) -> Result<ApprovalMode, String> {
+fn from_upstream(mode: UpstreamApprovalMode) -> ApprovalMode {
     match mode {
-        UpstreamApprovalMode::Protective => Ok(ApprovalMode::Protective),
-        UpstreamApprovalMode::Normal => Ok(ApprovalMode::Normal),
-        UpstreamApprovalMode::Off => Ok(ApprovalMode::Off),
-        UpstreamApprovalMode::Auto => {
-            Err("auto approval is not supported by Yolop; choose protective, normal, or off".into())
-        }
+        UpstreamApprovalMode::Protective => ApprovalMode::Protective,
+        UpstreamApprovalMode::Normal => ApprovalMode::Normal,
+        UpstreamApprovalMode::Off => ApprovalMode::Off,
+        // Upstream's reviewer-model level (everruns#5464). Yolop does not
+        // offer it yet; without a reviewer it asks a person like Protective.
+        UpstreamApprovalMode::Auto => ApprovalMode::Protective,
     }
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn render_approval_block(mode: ApprovalMode) -> Option<String> {
 ///
 /// Reads go through `ConfigService` on every call rather than capturing a
 /// session-start value, so `/setup approval`, `set_approval_mode`, and
-/// `set_config approval_mode` all take effect on the next turn. Writes go to
+/// `yolop config set approval_mode` all take effect on the next turn. Writes go to
 /// `SettingsStore`, which is what makes the level outlive the session.
 pub(crate) struct SettingsApprovalModes {
     config: Arc<dyn ConfigService>,
@@ -82,7 +82,7 @@ impl ApprovalModeStore for SettingsApprovalModes {
 
     fn set_mode(&self, _session_id: &SessionId, mode: UpstreamApprovalMode) -> Result<(), String> {
         self.settings
-            .set_approval_mode(from_upstream(mode)?)
+            .set_approval_mode(from_upstream(mode))
             .map_err(|e| format!("could not save approval level: {e}"))
     }
 }
@@ -123,31 +123,11 @@ mod tests {
             ApprovalMode::Normal,
             ApprovalMode::Off,
         ] {
-            assert_eq!(from_upstream(to_upstream(mode)).unwrap(), mode);
+            assert_eq!(from_upstream(to_upstream(mode)), mode);
             // The two enums agree on the wire name, which is what settings.toml
             // and the status bar show.
             assert_eq!(to_upstream(mode).as_str(), mode.as_str());
         }
-    }
-
-    #[tokio::test]
-    async fn unsupported_auto_mode_is_rejected_without_changing_settings() {
-        use everruns_core::{Capability as _, ToolContext};
-        let (_tmp, settings) = store();
-        let (capability, _pending) = soft_approval_capability(settings.clone(), settings.clone());
-        let tool = capability
-            .tools()
-            .into_iter()
-            .find(|tool| tool.name() == "set_approval_mode")
-            .expect("approval mode tool");
-        let result = tool
-            .execute_with_context(
-                serde_json::json!({"mode": "auto"}),
-                &ToolContext::new(SessionId::new()),
-            )
-            .await;
-        assert!(result.is_error());
-        assert_eq!(settings.approval_mode(), ApprovalMode::Normal);
     }
 
     #[test]
@@ -186,7 +166,7 @@ mod tests {
             everruns_core::capabilities::SystemPromptContext::without_file_store(SessionId::new());
 
         let prompt = capability
-            .system_prompt_contribution(&ctx)
+            .system_prompt_contribution(&ctx, &serde_json::Value::Null)
             .await
             .expect("protective contributes a block");
         assert!(prompt.contains("<soft_approval>"));
@@ -200,7 +180,10 @@ mod tests {
             .set_approval_mode(ApprovalMode::Off)
             .expect("set level");
         assert!(
-            capability.system_prompt_contribution(&ctx).await.is_none(),
+            capability
+                .system_prompt_contribution(&ctx, &serde_json::Value::Null)
+                .await
+                .is_none(),
             "off must contribute no block"
         );
     }

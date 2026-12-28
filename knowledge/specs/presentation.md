@@ -124,7 +124,7 @@ the turn finishes. Host-owned runtime, safety, session, and workspace values
 remain authoritative and cannot be replaced by the agent contribution.
 
 When a named configuration profile is active, the safety status identifies it
-before the soft approval, sandbox, and hard approval-policy values. This keeps
+before the soft approval mode. This keeps
 the selected execution bundle visible in compact and expanded layouts without
 conflating it with the provider or model name.
 
@@ -222,3 +222,6 @@ Timed-out or cancelled prompts are dismissed when their reply channel closes.
 `--print` applies core unattended defaults immediately: declared defaults,
 or the first option when none is declared. Batches containing text or secret
 questions are declined. No stdin read or client-result wait is introduced.
+
+The context-window gauge follows the latest conversation generation. Auxiliary
+completion reviews contribute usage totals but cannot replace that context size.

@@ -23,7 +23,7 @@ structural-rewrite tasks:
 | Axis | Values | Where |
 |------|--------|-------|
 | **binary** | `candidate` · `baseline` · `parallel-only` · `policy-only` · `dependency-baseline` | `BINARIES`; configured by the matching `HARNESS_BASIC_*_BIN` variable |
-| **target** (model) | Anthropic Sonnet 5.5, Opus 4.8, Sonnet 5; OpenAI GPT-5.5 and GPT-5.6 Terra; OpenRouter GLM 5.2 and Muse 1.3 Contributor; optional local model | `targets()` in `src/main.rs` |
+| **target** (model) | Anthropic Sonnet 5.5, Opus 4.8, Sonnet 5; OpenAI GPT-5.5 and GPT-5.6 Terra; OpenRouter GLM 5.2 and Muse 1.3 Contributor; manual Muse Ember 1.1 free smoke; optional local model | `targets()` in `src/main.rs` |
 | **effort** | `default` (yolop's per-model default; no flag) · `low` · `high` | `EFFORTS` |
 | **harness** | `default` (out-of-the-box yolop) · `with-ast-edit` (opt-in `ast_edit` capability) · `no-progress-guard` · `no-ast-grep` · `native-edit-tools` (opt-in model-native edit tools) | `HARNESS_VARIANTS` |
 
@@ -236,6 +236,27 @@ legacy `HARNESS_BASIC_YOLOP_BIN` also works, then the study falls back to
 `target/release/yolop` / `target/debug/yolop`). Baseline cases require an
 explicit `HARNESS_BASIC_BASELINE_BIN`; this prevents comparing the candidate
 to itself by accident.
+
+## Manual Muse Ember 1.1 smoke
+
+Run one serial trial of each of the two synthetic continuity cases:
+independent file reads and a code edit with verification before and after.
+Use a current Yolop binary and supply an existing development
+`OPENROUTER_API_KEY` through your secret manager, not a command or log.
+
+```sh
+cd evals/harness_basic
+HARNESS_BASIC_EMBER_FREE=1 mira run --preset ember-free-smoke --trials 1 --max-concurrent 1
+```
+
+The preset uses exactly `openrouter/meta/muse-ember-1.1:free`. It has no paid fallback; a missing key or opt-in skips the target,
+and an unavailable route or exhausted quota does not switch to a different
+model. Verify the [free route](https://openrouter.ai/meta/muse-ember-1.1%3Afree)
+and [quota](https://openrouter.ai/docs/api_reference/limits) before running:
+the promotional route can disappear and rate limits vary by account.
+Check that both cases actually passed and the report shows measured zero cost.
+A skipped or unpriced case is not a passing zero-cost result.
+This does not change the historical Spark preset or CI.
 
 ## Usage
 
@@ -569,6 +590,52 @@ evals/harness_basic/
 Tests: `cargo test` from this directory (event mining, settings variants,
 checks scorer, matrix shape). Also `cargo fmt --check` and
 `cargo clippy --all-targets -- -D warnings` apply, as everywhere in the repo.
+
+### Matched task-continuity pilot
+
+The `task-continuity` preset compares explicit baseline and candidate binaries
+on ten synthetic tasks with Muse 1.3 Contributor. The three `continuity-*`
+controls use symmetric checks because both pinned revisions already include
+the progress guard. The independent scorer compiles or executes held-out
+functional checks before Mira drops workspace files from its saved summary.
+Agent-authored tests and lexical checks alone do not establish correctness.
+
+Use the counterbalanced runner for three fresh sessions per task and arm:
+
+```bash
+python3 run_task_continuity.py \
+  --client-date 2026-11-24 \
+  --mira /absolute/path/to/mira-0.5 \
+  --study /absolute/path/to/harness_basic \
+  --baseline /absolute/path/to/baseline-yolop \
+  --candidate /absolute/path/to/candidate-yolop \
+  --baseline-source /absolute/path/to/baseline-checkout \
+  --candidate-source /absolute/path/to/candidate-checkout \
+  --out /absolute/path/to/new-results
+```
+
+Supply `OPENROUTER_API_KEY` through the normal credential environment. Both
+binaries must be distinct artifacts built with identical lockfiles, toolchains
+and flags. The runner rejects changed identities or harness artifacts on resume.
+It uses two concurrent cases, alternating arm order by task, and no retries.
+The seed controls scheduling, not provider sampling. Timeouts do not impose a
+dollar cap. Do not rebuild the study or change its verifier during a run.
+
+The verifier executes generated Rust, JavaScript and Python from these synthetic
+fixtures without provider credentials. It is not an OS sandbox for arbitrary
+untrusted benchmark submissions. Rust 1.101, Node and Python 3 must be available.
+
+Replay retained evidence without paid calls:
+
+```bash
+python3 analyze_task_continuity.py reports/task-continuity-2026-11-24
+```
+
+The [pilot report](reports/task-continuity-2026-11-24/README.md) includes all 60
+cases, exact identities, corrections, limitations and evidence-gated next steps.
+Cost here is recorded generation cost, not complete provider billing. The
+loopback `probe_completion_accounting.py` independently measures auxiliary-call
+accounting without paid requests.
 
 ### Run-level cost attribution
 

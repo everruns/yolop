@@ -6,11 +6,13 @@
 //! `everruns_core` event/message model from leaking across the UI surface and
 //! makes the turn lifecycle independently testable.
 
+mod inspection;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
-use everruns_contracts::typed_id::SessionId;
+use everruns_contracts::typed_id::{MessageId, SessionId, TurnId};
 use everruns_core::ContentPart;
 #[cfg(test)]
 use everruns_core::Event;
@@ -46,6 +48,13 @@ pub(crate) struct CommandOutcome {
 pub(crate) struct TurnHandle {
     pub events: mpsc::UnboundedReceiver<TurnEvent>,
     pub cancel: oneshot::Sender<()>,
+    pub steering: Option<super::turn_scope::SteeringTarget>,
+}
+
+pub(crate) enum QueuedInputState {
+    Missing,
+    Pending,
+    Assigned(everruns::hosting::TurnAssignment),
 }
 
 /// Facade over the runtime for a single session. Cheap to construct; holds
@@ -66,6 +75,56 @@ impl Session {
         &self.handles
     }
 
+    pub async fn active_turn_for(
+        &self,
+        target: &super::turn_scope::SteeringTarget,
+    ) -> Result<Option<TurnId>> {
+        use everruns::hosting::SessionHosting;
+        let events = self.handles.host.events().await?;
+        let assigned = target.assigned_turn(&self.handles.session, &events).await?;
+        let status = self
+            .handles
+            .host
+            .profile
+            .native
+            .status(self.session_id())
+            .await?;
+        Ok(assigned.filter(|turn| status.open_turn == Some(*turn)))
+    }
+
+    pub async fn queued_input_state(&self, id: MessageId) -> Result<QueuedInputState> {
+        let Some(admission) = self.handles.session.admission(id).await? else {
+            return Ok(QueuedInputState::Missing);
+        };
+        Ok(match admission.assignment().await? {
+            Some(assignment) => QueuedInputState::Assigned(assignment),
+            None => QueuedInputState::Pending,
+        })
+    }
+
+    /// The identity survives uncertain replies and is reused when observing
+    /// a queued follow-up. Engine alone decides whether input joins a turn.
+    pub fn queued_input(&self, prompt: String, images: Vec<ContentPart>) -> InputMessage {
+        let mut input = self.model.input_message_with_images(prompt, images);
+        input.metadata.get_or_insert_default().insert(
+            "yolop.frontend_host".into(),
+            serde_json::json!(self.handles.host.profile.platform.instance),
+        );
+        input
+    }
+
+    pub async fn prepare_queued_turn(&self) -> Result<()> {
+        self.model.validate_model_available().await?;
+        self.handles.host.sync_model(self.session_id()).await?;
+        self.handles.events.materializer().ensure()?;
+        Ok(())
+    }
+
+    pub async fn admit_queued_input(&self, id: MessageId, input: InputMessage) -> Result<()> {
+        self.handles.session.send_with_id(id, input).await?;
+        Ok(())
+    }
+
     pub fn session_id(&self) -> SessionId {
         self.handles.session_id
     }
@@ -83,9 +142,7 @@ impl Session {
     }
 
     /// Read discovery state without making a connection-check request.
-    pub async fn mcp_readiness(
-        &self,
-    ) -> Result<Vec<(String, super::mcp_readiness::McpDiscoveryStatus)>> {
+    pub async fn mcp_readiness(&self) -> Result<Vec<(String, everruns::McpDiscoveryStatus)>> {
         self.handles.mcp_discovery_statuses().await
     }
 
@@ -233,6 +290,7 @@ impl Session {
                 .insert("yolop.observe_admission".into(), serde_json::json!(id));
         }
         let mut scope = super::turn_scope::TurnScope::new(&mut input);
+        let steering = scope.steering_target();
         let handles = self.handles.clone();
         let model = self.model.clone();
         let (tx, rx) = mpsc::unbounded_channel::<TurnEvent>();
@@ -458,6 +516,7 @@ impl Session {
         TurnHandle {
             events: rx,
             cancel: cancel_tx,
+            steering: Some(steering),
         }
     }
 
@@ -470,19 +529,10 @@ impl Session {
     ) -> TurnHandle {
         let (tx, rx) = mpsc::unbounded_channel::<TurnEvent>();
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        let sandbox = self.handles.sandbox.clone();
-        let approval_gate = self.handles.sandbox_approval_gate.clone();
-        let approval_policy = self.handles.approval_policy;
         let control = self.handles.control.clone();
 
         tokio::spawn(async move {
-            let tool = BashTool::with_policy(
-                Workspace::new(workspace),
-                sandbox,
-                approval_policy,
-                approval_gate,
-            )
-            .with_control(control);
+            let tool = BashTool::new(Workspace::new(workspace)).with_control(control);
             let run = tool.execute(serde_json::json!({
                 "command": command,
                 // Direct shell output is not persisted through a tool-call
@@ -512,6 +562,7 @@ impl Session {
         TurnHandle {
             events: rx,
             cancel: cancel_tx,
+            steering: None,
         }
     }
 }
@@ -531,6 +582,20 @@ pub(crate) fn turn_failure_hints(error: &str, current_effort: Option<&str>) -> V
     if let Some(hint) = codex_auth_error_hint(error) {
         hints.push(hint);
     }
+    if hints.is_empty() && error.contains("provider '") {
+        let advice = if error.contains("401 ") || error.contains("403 ") {
+            "Check account access with /login or use /setup web."
+        } else if error.contains("429 ") {
+            "Rate limited. Retry later or switch with /model."
+        } else if error.contains("402 ") {
+            "Check provider credits or switch with /model."
+        } else if error.contains("400 ") || error.contains("404 ") {
+            "Check model and parameter support with /model or switch with /provider."
+        } else {
+            "Check connectivity and /provider, then retry."
+        };
+        hints.push(advice.into());
+    }
     hints
 }
 
@@ -546,7 +611,8 @@ fn codex_auth_error_hint(error: &str) -> Option<String> {
         // call Codex-only models and vice versa.
         Some(
             "This Codex login cannot call that model (access enforcement rejected it): \
-            re-login with `yolop setup login codex --device` for Codex OAuth, \
+            sign in again with the Codex device code (`/setup login codex --device`, \
+            or `yolop setup login codex --device` in a terminal), \
             or switch to a model your current login can call."
                 .to_string(),
         )
@@ -573,7 +639,35 @@ pub fn turn_failure_message(error: &str) -> String {
     let message = deepest_provider_error_message(error)
         .filter(|message| !is_generic_provider_message(message))
         .unwrap_or_else(|| error.to_string());
-    let message = message.trim();
+    // Gateways may echo credentials and entire request bodies in an error.
+    let lower = message.to_ascii_lowercase();
+    if [
+        "bearer ",
+        "sk-",
+        "api_key",
+        "api-key",
+        "access_token",
+        "refresh_token",
+        "authorization:",
+        "?key=",
+        "&key=",
+        "auth_token",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || (context.is_some() && message.contains('{'))
+    {
+        return format!(
+            "{}: provider rejected the request (sensitive details hidden)",
+            context.as_deref().unwrap_or("Provider")
+        );
+    }
+    let clean: String = message
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n')
+        .take(1024)
+        .collect();
+    let message = clean.trim();
 
     match context {
         Some(context) if message.starts_with(&context) => message.to_string(),
@@ -707,8 +801,8 @@ fn failed_turn_transcript(
     }
     let hints = turn_failure_hints(error, current_effort);
     let mut lines = assistant;
+    lines.retain(|line| !attestation::is_generic_provider_apology(&line.text));
     if !hints.is_empty() {
-        lines.retain(|line| !attestation::is_generic_provider_apology(&line.text));
         lines.extend(hints.into_iter().map(|text| ChatLine {
             author: Author::Assistant,
             text,
@@ -967,6 +1061,63 @@ mod tests {
             turn_failure_message(&error),
             "OpenRouter (503 Service Unavailable): The backend is temporarily overloaded. Please retry."
         );
+    }
+
+    #[test]
+    fn extracted_gateway_errors_hide_query_credentials_and_bearers() {
+        let render = |message: &str| {
+            turn_failure_message(&format!(
+                "LLM error: provider 'openrouter': API error (400 Bad Request): {}",
+                serde_json::json!({"error":{"message":message}})
+            ))
+        };
+        for message in [
+            "https://example.test/?alt=json&key=secret",
+            "?key=secret",
+            "auth_token=secret",
+            "Bearer secret",
+        ] {
+            let text = render(message);
+            assert!(text.contains("sensitive details hidden"), "{text}");
+            assert!(!text.contains("secret"));
+        }
+        assert!(render("unsupported parameter").contains("unsupported parameter"));
+    }
+
+    #[test]
+    fn provider_rejections_replace_the_apology_and_hide_keys() {
+        for (status, hint) in [
+            (400, "/model"),
+            (401, "/login"),
+            (402, "credits"),
+            (403, "/login"),
+            (429, "Retry"),
+        ] {
+            let error = format!(
+                "LLM error: provider 'openrouter': API error ({status} rejected): Bearer sk-fixture"
+            );
+            let lines = failed_turn_transcript(
+                vec![ChatLine {
+                    author: Author::Assistant,
+                    text: "I encountered an error while processing your request.".into(),
+                }],
+                &error,
+                None,
+            );
+            assert!(
+                lines.iter().any(|line| line.text.contains(hint)),
+                "{lines:?}"
+            );
+            assert!(
+                lines.iter().all(|line| !line.text.contains("sk-fixture")
+                    && !line.text.contains("I encountered"))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.text.contains(&status.to_string()))
+            );
+        }
     }
 
     /// The transcript a mandated-reasoning failure leaves behind when the host

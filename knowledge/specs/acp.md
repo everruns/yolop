@@ -6,7 +6,12 @@ description: Defines the acp, agent client protocol support contract for Yolop.
 
 # ACP, Agent Client Protocol support
 
-Status: v1 and draft v2 implemented (agent side, stdio transport).
+Status: v1 and v2 Preview agent adapters (stdio transport). Keyed prompts use
+native durable admission receipts. The key-to-message mapping matches the
+companion Everruns `IdempotencyKey` contract; replace the compatibility mapping
+with that type when the aligned published dependency family includes it.
+Local-command receipt retention is bounded per live session; reaching the bound
+rejects new keyed commands rather than forgetting earlier keys and rerunning retries.
 
 ## Why
 
@@ -41,14 +46,13 @@ v1; [Protocol v2](#protocol-v2) lists what differs.
 | `initialize` | client → agent | Negotiates protocol version and advertises agent capabilities. Echoes the client's version when supported, else advertises v1. Detects the editor identity from `client_info.name` (Paseo sends `Paseo`), then `_meta` vendor keys, then `YOLOP_ACP_CLIENT`; stored per connection and rendered as the reserved `editor` context entry (`paseo/dev`, or `unknown`) in every later session. |
 | `authenticate` | client → agent | Runs an advertised agent-handled login. Yolop currently advertises browser-based ChatGPT/Codex OAuth and OpenRouter PKCE login; other API-key providers continue to use inherited environment variables or `/setup token`. |
 | `session/new` | client → agent | Builds a fresh runtime rooted at the client-supplied `cwd`; returns the everruns session id as the ACP `sessionId`. CLI `--env-context KEY=VALUE` entries apply as session defaults; the detected `editor` entry wins on its reserved key. |
-| `session/load` | client → agent | Rehydrates an existing yolop JSONL session for the supplied `sessionId` and `cwd`, replays persisted conversation history as `session/update` notifications, and then returns success. |
+| `session/load` | client → agent | Rehydrates an existing Yolop session for the supplied `sessionId` and `cwd`, replays persisted conversation history as `session/update` notifications, and then returns success. |
 | `session/prompt` | client → agent | Runs one turn, or executes a recognised `/command`; streams `session/update`s, and resolves a `stopReason`. |
 | `session/cancel` | client → agent | Notification. Abandons the in-flight turn for that session and resolves the prompt with `stopReason: "cancelled"`. |
 | `session/set_mode` | client → agent | Sets the approval level (session mode). See below. |
-| `session/request_permission` | agent → client | Issued before a tool the current level gates; the turn suspends on the answer. See Permissions. |
 | `session/update` | agent → client | Notification. Streams the turn (see below), including `current_mode_update` when the level changes out of band. |
 
-`loadSession` is advertised as `true`. `session/load` uses the same JSONL
+`loadSession` is advertised as `true`. `session/load` uses the same canonical-history
 replay path as CLI `--session`: prior user and assistant messages are streamed
 back to the editor before the response, and the loaded runtime then continues
 appending to the same session folder.
@@ -95,26 +99,51 @@ the supplied value. Plain `/setup` and `/setup login` run the active provider's
 advertised login, or ask the user to choose a method when the active provider
 has none. This gives failed Codex and OpenRouter sessions an in-conversation
 recovery path even when the client does not expose its own authentication
-control. Codex authentication failures point to that command instead of generic
+control. `/setup login <provider>` accepts the provider name (`codex`,
+`openrouter`) for its browser method. `/setup login codex --device` runs the
+Codex device-code sign-in and posts the verification URL and code into the
+chat; it is the only ACP path to the Codex client route when the default
+browser sign-in uses the open-source route ([ChatGPT sign-in](chatgpt-sign-in.md)),
+so the "access enforcement rejected" hint names it. It is a slash command, not
+an advertised `authenticate` method, because `authenticate` has nowhere to show
+a code. Codex authentication failures point to that command instead of generic
 support copy, while other API-key failures explain ACP's secure-input boundary
 and the environment/restart path. Invalid Codex credentials are cleared before
 reauthentication.
 
-### Local setup page (opt-in, off by default)
+### Local setup page (on by default)
+
+Use `/setup web` to request the loopback page explicitly. The editor gets the
+link before the browser launch. The protocol still accepts `local_setup_page`.
+The terminal and `yolop setup web` share the page. An invalid form must not
+persist a partial credential, endpoint or selection. Saving credentials alone
+does not test inference.
+
+`/provider`, `/login`, `/logout` and `/model` are local commands in both
+protocol versions. A named logout clears only that provider. The protocol's
+global logout covers both browser logins. Environment credentials remain.
+
+With `--simulate`, the server advertises no authentication methods, never
+starts setup, and rejects provider and model commands so a rehearsal cannot
+change stored credentials through ACP authentication or chat shortcuts.
 
 Stable ACP has no secure input surface: the client owns every field, and the
-only agent-initiated ask is `session/request_permission`, a fixed option list.
+only agent-initiated ask is a permission request, a fixed option list that
+Yolop does not use.
 Providers that need an API key, a base URL, or a custom model spec therefore
 have no in-conversation path. What ACP does have is agent-handled
 authentication, where `authenticate` hands control to the agent for an
 out-of-band flow. The `acp-setup-page` feature generalises that past OAuth.
 
-Turn it on with `yolop --acp --acp-setup-page` for one run, or with the
-`acp_setup_page` setting (through `set_config`, see
+It is on by default (owner decision, 2026-12-16): without it an editor user
+with no key in the agent's environment cannot connect an API-key provider at
+all. Turn it off with `yolop --acp --no-acp-setup-page` for one run, or with
+`acp_setup_page = false` (through `yolop config set`, see
 `knowledge/specs/configuration.md`) for every launch. The setting is what matters
 in practice: the editor owns the spawn arguments, so a flag means editing the
-client's agent config. With the page off, nothing binds
-a listener and the method is never advertised.
+client's agent config. The listener binds only when the page is opened or
+offered; with the page off, nothing binds a listener and the method is never
+advertised.
 
 - `initialize.authMethods` gains `local_setup_page`, "Open the yolop setup
   page". `authenticate` binds a loopback listener, opens the browser at
@@ -203,10 +232,9 @@ vocabulary across every front end instead of an ACP-only taxonomy.
   to prefer them over `modes`, and v2 removed modes, so this is the one surface
   that works for both.
 
-The level drives both the soft-approval prompt block
-(`src/capabilities/approval.rs`) and the hard permission gate (see Permissions
-below): it selects which tools require an interactive
-`session/request_permission`.
+The level drives only the soft-approval prompt block
+(`src/capabilities/approval.rs`). There is no permission gate (see Permissions
+below).
 
 ### Streaming a turn
 
@@ -271,7 +299,7 @@ ACP keeps model-facing tools when their native protocol counterpart is an
 output or UI projection. `write_session_title` therefore remains available and
 drives `session_info_update`; `write_todos` similarly drives `plan`. Filesystem
 and shell tools also remain model-facing because ACP does not replace the
-runtime's sandboxed execution boundary.
+runtime's execution path.
 
 Secret-entry tools are different. The connector `connect` tool is omitted in
 ACP because its arguments carry credentials through the transcript. Connector
@@ -303,33 +331,18 @@ The runtime does not expose token-limit or refusal outcomes distinctly, so
 
 ### Permissions
 
-The session mode (approval level) drives a hard gate. Before a tool runs, the
-upstream `everruns-core` tool-approval capability checks whether the current
-level requires approval for that tool, classified by the runtime's own
-`ToolHints`. Yolop's thin adapter supplies the live central setting on every
-call so `session/set_mode`, `/setup approval`, and `set_approval_mode` take
-effect without rebuilding the session:
-
-- `off`, never asks; tools run autonomously (unchanged behaviour).
-- `normal`, asks before `destructive` or `open_world` (outward-facing) tools.
-- `protective`, asks before any tool that is not `readonly`.
-
-When approval is required, yolop issues `session/request_permission` with four
-options (allow once / always, reject once / always) and the turn genuinely
-suspends until the client answers, this is safe because the turn already runs
-in its own task, off the SDK event loop. "Always" answers are remembered per
-tool for the session; a rejection blocks the tool with an error the model sees.
-
-The gate only runs when the host can service an interactive prompt: the ACP
-server wires a client-backed approver, while the TUI and `--print` keep the
-soft-approval guidance alone. If the client cannot answer (no permission UI, or
-the connection is closing), the gate falls back to allowing so an editor without
-`session/request_permission` keeps working, the write blocklist on filesystem
-writes (see `knowledge/specs/maintenance.md`) remains the standing guardrail either way.
+Yolop never sends `session/request_permission`. Approval is soft only, as in
+the TUI: the level shapes the `<soft_approval>` prompt block, the agent asks
+in conversation when it should, and grants are recorded with
+`record_approval` (see [approval](./approval.md)). Decision (owner,
+2026-12-15): Yolop is "anti-approve", so the earlier hard gate built on the
+upstream `tool_approval` capability is removed. A non-blocking pre-tool
+observer remains so v2 can snapshot the files an edit touches and report a
+diff.
 
 ## Protocol v2
 
-ACP v2 is a draft. It is what Zed's Delta requires of external agents, and the
+ACP v2 is in Preview. It is what Zed's Delta requires of external agents, and the
 reason yolop speaks it before it is stable. Everything is in
 `src/editor/acp/server/v2.rs` (activity reporting in `v2/activity.rs`), as a translation layer over the v1 session core:
 the same runtime, turn loop, approvals, and slash commands, with v2 handlers
@@ -342,18 +355,18 @@ mapping requests onto the shared helpers and a `Link` translating each v1
 | `auth/login`, `auth/logout` | Login runs the same browser flows as v1 `authenticate`. Logout forgets the Codex grant and the stored OpenRouter key; keys from the environment stay. |
 | `session/new` | Returns the session id, `configOptions` (model, reasoning effort, `mode`) and `availableCommands`. No `modes`. An optional `systemPrompt` (text only) is appended to yolop's prompt as "Client instructions", or replaces it in `override` mode; profile instructions, tools, approvals and workspace context stay either way. |
 | `session/list` | Saved sessions with a recorded absolute workspace, newest first, filtered by `cwd` when given. No paging. |
-| `session/resume` | Rehydrates like v1 `session/load`. `replayFrom: {type: "start"}` replays history first; any other cursor is `-32602`. A current-state `state_update` precedes the response, which carries `configOptions` and `availableCommands`. `systemPrompt` applies as on `session/new`; yolop does not store it, so a client resends it. |
+| `session/resume` | Rehydrates like v1 `session/load`. `replayFrom: {type: "start"}` replays history first; any other cursor is `-32602`. Replay ends with `replay_complete`, followed by a current-state `state_update` before the response, which carries `configOptions` and `availableCommands`. `systemPrompt` applies as on `session/new`; yolop does not store it, so a client resends it. |
 | `session/close` | Cancels running work, waits for its final updates, then forgets the session. Later requests for it get `-32002`. |
 | `session/delete` | Closes the session if it is active, then removes its saved directory, so it leaves `session/list` and cannot be resumed. An unknown id is `-32002`. |
-| `session/prompt` | Validates, then answers `{messageId}` at once: the message is inserted, not finished. A `user_message` echo with that id follows, then the turn. Prompts for a busy session queue in order. An error response means nothing was inserted. |
-| `session/cancel` | Cancels the running turn, which ends in `idle` with `stopReason: cancelled`. |
+| `session/prompt` | Validates and holds busy-session input in receive order. Answers `{messageId}` only after native admission commits, without waiting for completion. The user echo and replay share that native ID. `idempotencyKey` uses Everruns' session-scoped first-insertion receipt; concurrent held retries share one insertion. Local commands retain live-only receipts on the connection. An error response means nothing was inserted. |
+| `session/cancel` | Cancels foreground work, which ends in `idle` with `stopReason: cancelled` before another turn. Held prompts and their retries receive `-32800`. Listed background work continues; close stops it too. |
 | `session/set_config_option` | `{configId, type: "id", value}` for `model`, `reasoning_effort`, and `mode`; returns every option. |
 
 Session state is reported with `state_update`: `running` when foreground work
 starts (a client prompt or a background wake turn), `requires_action` while a
-permission request or form elicitation waits on the person, and `idle` with the
-stop reason and the foreground work's token `usage` once no queued work
-remains. Background wake turns therefore show up in the client as work the
+form elicitation waits on the person, and `idle` with the
+stop reason and the foreground work's token `usage` before the next held prompt
+is inserted. Failed work ends with `stopReason: error` and a JSON-RPC error object. Background wake turns therefore show up in the client as work the
 agent started on its own, which v1 could not express.
 
 Every state update lists running background tasks (subagents, background
@@ -372,9 +385,6 @@ Update translation:
 - Commands and their input gain `type` discriminators; config options use
   `configId`.
 - `current_mode_update` has no v2 form; the `mode` option carries the level.
-- `session/request_permission` gets a `title`. A shell command's subject is
-  `command` (the command, the workspace as `cwd`, and its `toolCallId`, which
-  an upsert announces first); any other gated tool's subject is the tool call.
 - A guardrail replacement of the agent's text revises the message with a
   whole `agent_message` under the same id. In a `replayFrom: start` replay,
   each chunked message opens with an empty whole-message update.
@@ -388,7 +398,7 @@ Tool activity v1 had no update for:
   content leads with the terminal reference.
 - **Diffs.** `write_file`, `edit_file`, `delete_file` and `apply_patch` end
   with a `diff` content item: per-file `operation` and `fileType`, plus a
-  `git_patch`. Decision: the diff compares file snapshots, not tool
+  `git_patch` with absolute, Git-quoted paths and no `a`/`b` prefixes. Decision: the diff compares file snapshots, not tool
   arguments. The approval hook's observer runs before every tool call, so the
   link reads each named file before the tool and again on completion; a
   failed or no-op edit reports nothing, only files inside the workspace are
@@ -402,18 +412,20 @@ Tool activity v1 had no update for:
   command's process group; the model reads that the user cancelled it, with
   the output so far, and the turn goes on. The call ends `cancelled`, the
   terminal with `exitStatus.signal` `SIGKILL`, and both drop their controls.
-  An unknown, finished or non-shell call gets `-32602`. Decision: until the
-  aligned everruns release cancels any inline call in its act loop
-  (everruns#5384), only `bash` registers, through a local registry with the
-  same API (`src/runtime/tool_cancel.rs`, TODO markers name the switch).
+  An unknown, finished or non-shell call gets `-32602`. Yolop uses the
+  engine's shared cancellation registry for inline and detached bash. Bash
+  retains its own cancellation race to return bounded partial output; the
+  engine's generic cancellation path drops a tool future without those buffers.
 
 **Additional folders.** `session/new` and `session/resume` take
 `additionalDirectories`, existing absolute directories (else `-32602`). They
 are workspace beside `cwd`: file tools and search reach them by absolute path
-(policy sees `/workspace/roots/<n>`), shell commands may write them under
-`workspace-write` on every platform sandbox, and the environment context
-names them. A resume's list is the session's complete list, so a live session
-opened with another list is rebuilt. `session/list` does not report them.
+(policy sees `/workspace/roots/<n>`), shell commands can use them, and the
+environment context names them. A resume's list is the session's complete list, so a live session
+opened with another environment is rebuilt. The same replacement rule applies
+to `mcpServers`, `cwd`, and `systemPrompt`; omitted client MCP servers clear
+the earlier client set. Close joins the old wake poller before reopening its
+SQLite authority. `session/list` does not report them.
 
 Not implemented, and not advertised: replay cursors other than `start` (the
 spec defines no other).
@@ -519,11 +531,10 @@ same way.
   root, so it does not route file ops back through the client.
 - Terminals (`terminal/*`): deliberately unsupported. ACP terminals have the
   **client** execute the command in its own environment, which would bypass
-  yolop's Landlock sandbox and write blocklist, the core of its shell-safety
-  model, and split execution (shell client-side, file edits agent-side). The
-  gain over the status quo is a live-terminal widget rather than the command
-  output yolop already streams as tool-call content, which does not justify the
-  loss of the sandbox. Revisit only behind an explicit opt-in that the user
+  yolop's process-control guard and output caps and split execution (shell
+  client-side, file edits agent-side). The gain over the status quo is a
+  live-terminal widget rather than the command output yolop already streams as
+  tool-call content, which does not justify the split. Revisit only behind an explicit opt-in that the user
   accepts the trade-off for.
 - Audio prompt content (`audio: false`): low value for a coding agent, and the
   runtime's `ContentPart` has no audio variant, so there is no path to forward
@@ -546,6 +557,5 @@ not match a listed option is reported as declined, never guessed at. Decline
 and cancel map to the matching `ask_user` statuses. Without form support the
 batch declines as before, and the agent can ask in ordinary conversation.
 Coordination decisions reach an ACP person this way, since a coordinator asks
-with `ask_user`. `session/request_permission` remains an action-consent
-mechanism, not a substitute for preference or credential questions. Secret
+with `ask_user`. Secret
 questions decline the whole batch without collecting input.

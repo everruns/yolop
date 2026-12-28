@@ -1,5 +1,5 @@
 //! Terminal-independent presentation for optional MCP discovery readiness.
-use crate::runtime::mcp_readiness::McpDiscoveryStatus;
+use everruns::McpDiscoveryStatus;
 
 pub(super) fn line(name: &str, status: McpDiscoveryStatus) -> String {
     let status = match status {

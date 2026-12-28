@@ -6,19 +6,13 @@
 //! user's branch, HEAD, or index.
 
 use crate::exec::worktree::WorktreeManager;
-use crate::runtime::session_log::{JsonlEventEmitter, SessionMaterializer, replay};
+use crate::runtime::session_log::{JsonlEventEmitter, SessionMaterializer, replay_log_file};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use everruns::hosting::SequenceRange;
 use everruns_contracts::typed_id::SessionId;
 use everruns_core::Event;
 use everruns_core::SessionTaskRegistry;
-// TM-FS: upstream deprecated `WRITE_BLOCKLIST` in favour of
-// `WorkspacePolicy`. Swapping yolop's write-protection over is a
-// security-relevant change that deserves its own review rather than riding
-// along with the 0.18 migration, so the legacy list stays for now behind a
-// single alias instead of an `allow` at every call site.
-#[allow(deprecated)]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -31,9 +25,9 @@ use std::sync::{Arc, Mutex, RwLock};
 // Yolop's own traversal skip-list: which directories checkpointing and LSP
 // indexing walk past. Upstream dropped its exported constant with the
 // WorkspacePolicy move; this is deliberately a local list, not the agent's
-// write guard — that is still enforced by `WriteBlocklistFileStore` around
+// write guard, which is the engine's `WorkspacePolicy::read_write` around
 // the session file store.
-const WRITE_BLOCKLIST: &[&str] = &[
+pub(crate) const WRITE_BLOCKLIST: &[&str] = &[
     ".git",
     "node_modules",
     "target",
@@ -89,6 +83,7 @@ struct CheckpointNode {
     prompt: String,
     event_start: i32,
     event_end: Option<i32>,
+    success: Option<bool>,
     native_before: Option<Vec<SequenceRange>>,
     snapshot: Option<WorkspaceSnapshot>,
     snapshot_error: Option<String>,
@@ -110,152 +105,6 @@ struct TimelineState {
     pending: Option<String>,
     redo: Option<RedoState>,
     last_restore: Option<everruns_contracts::typed_id::MessageId>,
-}
-
-/// Yolop's conversation lineage decoded for an authority migration. Workspace
-/// snapshots remain Yolop-owned and are retained alongside their turn boundary.
-#[derive(Serialize)]
-pub struct LegacyConversation {
-    pub baseline_end: i32,
-    pub checkpoints: Vec<LegacyTurnCheckpoint>,
-    pub head: Option<String>,
-    pub pending: Option<String>,
-    pub redo: Option<LegacyRedo>,
-    pub active_ranges: Vec<(i32, i32)>,
-}
-
-#[derive(Serialize)]
-pub struct LegacyTurnCheckpoint {
-    pub id: String,
-    pub parent: Option<String>,
-    pub prompt: String,
-    pub event_start: i32,
-    pub event_end: Option<i32>,
-    pub workspace_tree: Option<String>,
-    pub workspace_ref: Option<String>,
-    pub workspace_error: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Serialize)]
-pub struct LegacyRedo {
-    pub head: Option<String>,
-    pub workspace_tree: Option<String>,
-    pub workspace_ref: Option<String>,
-}
-
-pub(crate) fn read_legacy_conversation(
-    session_dir: &Path,
-    maximum: i32,
-    digest: &mut sha2::Sha256,
-) -> Result<LegacyConversation> {
-    let records: Vec<TimelineRecord> =
-        crate::runtime::migration::read_records(&session_dir.join(TIMELINE_FILE), digest)?;
-    let mut state = TimelineState::default();
-    for record in records {
-        match &record {
-            TimelineRecord::Initialized { baseline_end, .. } => {
-                if !(0..=maximum).contains(baseline_end) || !state.nodes.is_empty() {
-                    bail!("migration timeline has an invalid baseline");
-                }
-            }
-            TimelineRecord::CheckpointCreated {
-                id,
-                parent,
-                event_start,
-                ..
-            } => {
-                if state.pending.is_some()
-                    || state.nodes.contains_key(id)
-                    || parent != &state.head
-                    || *event_start <= state.baseline_end
-                    || i64::from(*event_start) > i64::from(maximum) + 1
-                    || parent.as_ref().is_some_and(|parent| {
-                        state
-                            .nodes
-                            .get(parent)
-                            .is_none_or(|node| node.event_end.is_none_or(|end| end >= *event_start))
-                    })
-                {
-                    bail!("migration timeline has an invalid checkpoint lineage");
-                }
-            }
-            TimelineRecord::TurnCompleted {
-                checkpoint_id,
-                event_end,
-                ..
-            } => {
-                if state.pending.as_ref() != Some(checkpoint_id)
-                    || state.nodes.get(checkpoint_id).is_none_or(|node| {
-                        i64::from(*event_end) < i64::from(node.event_start) - 1
-                            || *event_end > maximum
-                    })
-                {
-                    bail!("migration timeline has an invalid turn boundary");
-                }
-            }
-            TimelineRecord::HeadMoved {
-                from,
-                to,
-                redo_head,
-                ..
-            } => {
-                if state.pending.is_some()
-                    || from != &state.head
-                    || [to, redo_head]
-                        .into_iter()
-                        .flatten()
-                        .any(|head| !state.nodes.contains_key(head))
-                {
-                    bail!("migration timeline has an invalid history head");
-                }
-            }
-            TimelineRecord::RedoCleared { .. } => {}
-        }
-        apply_record(&mut state, record);
-    }
-    // Uncheckpointed logs predate the timeline, and all their events form
-    // the baseline. This mirrors opening them without materializing a file.
-    if state.nodes.is_empty() {
-        state.baseline_end = maximum;
-    }
-    let mut active_ranges = Vec::new();
-    if state.baseline_end > 0 {
-        active_ranges.push((1, state.baseline_end));
-    }
-    for id in active_path(&state).into_iter().chain(state.pending.clone()) {
-        let node = &state.nodes[&id];
-        let end = node.event_end.unwrap_or(maximum);
-        if node.event_start <= end {
-            active_ranges.push((node.event_start, end));
-        }
-    }
-    Ok(LegacyConversation {
-        baseline_end: state.baseline_end,
-        checkpoints: state
-            .nodes
-            .into_values()
-            .map(|node| LegacyTurnCheckpoint {
-                id: node.id,
-                parent: node.parent,
-                prompt: node.prompt,
-                event_start: node.event_start,
-                event_end: node.event_end,
-                workspace_tree: node.snapshot.as_ref().map(|snapshot| snapshot.tree.clone()),
-                workspace_ref: node.snapshot.and_then(|snapshot| snapshot.reference),
-                workspace_error: node.snapshot_error,
-                created_at: node.created_at,
-            })
-            .collect(),
-        head: state.head,
-        pending: state.pending,
-        redo: state.redo.map(|redo| LegacyRedo {
-            head: redo.head,
-            workspace_tree: redo.snapshot.as_ref().map(|snapshot| snapshot.tree.clone()),
-            workspace_ref: redo.snapshot.and_then(|snapshot| snapshot.reference),
-        }),
-        active_ranges,
-    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -305,6 +154,7 @@ pub struct CheckpointSummary {
     pub workspace_available: bool,
     pub workspace_error: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub success: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -343,6 +193,12 @@ pub struct RestorePreview {
     pub prompt: Option<String>,
     pub mode: RestoreMode,
     pub changed_paths: Vec<String>,
+}
+
+pub(crate) struct RestoreComparison {
+    pub root: PathBuf,
+    pub before: String,
+    pub after: String,
 }
 
 impl RestorePreview {
@@ -447,6 +303,7 @@ impl CheckpointManager {
     ///
     /// Durable model-context checkpoints use this to ignore replacements made
     /// on an abandoned conversation branch without deleting append-only data.
+    #[cfg(test)]
     pub fn is_event_sequence_active(&self, sequence: i64) -> bool {
         let Ok(sequence) = i32::try_from(sequence) else {
             return false;
@@ -580,8 +437,48 @@ impl CheckpointManager {
                 workspace_available: node.snapshot.is_some(),
                 workspace_error: node.snapshot_error.as_deref().map(safe_display),
                 created_at: node.created_at,
+                success: node.success,
             })
             .collect()
+    }
+
+    /// Read-only comparison anchors follow the active history branch, including
+    /// an in-flight turn. Missing snapshots must never silently mean HEAD.
+    pub(crate) fn review_tree(&self, whole_session: bool) -> Option<String> {
+        let state = self.state.lock().expect("checkpoint state lock");
+        let path = active_path(&state);
+        let id = if whole_session {
+            path.first().or(state.pending.as_ref())
+        } else {
+            state.pending.as_ref().or(path.last())
+        }?;
+        state
+            .nodes
+            .get(id)?
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.tree.clone())
+    }
+
+    pub(crate) fn sessions_dir(&self) -> &Path {
+        self.session_dir.parent().unwrap_or(&self.session_dir)
+    }
+
+    pub(crate) fn cancel_preview(&self, token: &str) {
+        let prepared = {
+            let mut prepared = self.prepared.lock().expect("prepared restore lock");
+            if prepared
+                .as_ref()
+                .is_some_and(|preview| preview.token == token)
+            {
+                prepared.take()
+            } else {
+                None
+            }
+        };
+        if let Some(prepared) = prepared {
+            self.delete_snapshot_ref(prepared.recovery_snapshot.as_ref());
+        }
     }
 
     pub fn prepare_undo(&self, mode: RestoreMode) -> Result<RestorePreview> {
@@ -713,6 +610,36 @@ impl CheckpointManager {
             mode,
             changed_paths,
         })
+    }
+
+    pub(crate) fn preview_comparison(&self, token: &str) -> Result<Option<RestoreComparison>> {
+        let prepared = self.prepared.lock().expect("prepared restore lock");
+        let prepared = prepared
+            .as_ref()
+            .context("restore preview is no longer available")?;
+        anyhow::ensure!(prepared.token == token, "restore preview token changed");
+        if !prepared.mode.includes_workspace() {
+            return Ok(None);
+        }
+        Ok(Some(RestoreComparison {
+            root: self
+                .worktree
+                .owned_worktree_info()
+                .context("workspace restore requires an owned worktree")?
+                .path,
+            before: prepared
+                .recovery_snapshot
+                .as_ref()
+                .context("recovery snapshot is missing")?
+                .tree
+                .clone(),
+            after: prepared
+                .workspace_target
+                .as_ref()
+                .context("target snapshot is missing")?
+                .tree
+                .clone(),
+        }))
     }
 
     pub(crate) fn attach_engine(&self, engine: &Arc<crate::runtime::engine::SessionHost>) {
@@ -960,8 +887,7 @@ impl CheckpointManager {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let mut records: Vec<NativeRestoreIntent> =
-            crate::runtime::migration::read_records(&path, &mut sha2::Sha256::default())?;
+        let mut records: Vec<NativeRestoreIntent> = crate::runtime::jsonl::read_records(&path)?;
         anyhow::ensure!(records.len() == 1, "invalid restore intent journal");
         Ok(records.pop())
     }
@@ -1061,7 +987,7 @@ impl CheckpointManager {
     }
 
     async fn reseed_active_conversation(&self) -> Result<()> {
-        let replayed = replay(&self.log_path, self.session_id)?;
+        let replayed = replay_log_file(&self.log_path, self.session_id)?;
         let active = self.filter_active_events(replayed.events);
         self.events.replace_collected_events(active).await;
         Ok(())
@@ -1236,7 +1162,9 @@ impl CheckpointManager {
             bail!("invalid Git name-status output");
         }
         fields
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 String::from_utf8(pair[1].to_vec())
                     .context("checkpoint restore does not support non-UTF-8 paths")
@@ -1388,6 +1316,7 @@ fn apply_record(state: &mut TimelineState, record: TimelineRecord) {
                     prompt,
                     event_start,
                     event_end: None,
+                    success: None,
                     native_before,
                     snapshot,
                     snapshot_error,
@@ -1398,10 +1327,12 @@ fn apply_record(state: &mut TimelineState, record: TimelineRecord) {
         TimelineRecord::TurnCompleted {
             checkpoint_id,
             event_end,
+            success,
             ..
         } => {
             if let Some(node) = state.nodes.get_mut(&checkpoint_id) {
                 node.event_end = Some(event_end);
+                node.success = Some(success);
                 state.head = Some(checkpoint_id.clone());
             }
             if state.pending.as_deref() == Some(&checkpoint_id) {
@@ -1676,6 +1607,52 @@ mod tests {
             ))
             .await
             .expect("emit user");
+    }
+
+    #[tokio::test]
+    async fn cancelling_preview_removes_only_its_recovery_ref_without_restoring() {
+        let (root, _session, manager) = manager().await;
+        let checkpoint = manager.begin_turn("change the file").unwrap();
+        emit_user(&manager, "change the file").await;
+        std::fs::write(root.path().join("tracked.txt"), "changed\n").unwrap();
+        manager.finish_turn(&checkpoint, true).unwrap();
+        let preview = manager.prepare_undo(RestoreMode::Both).unwrap();
+        let reference = manager
+            .prepared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .recovery_snapshot
+            .as_ref()
+            .unwrap()
+            .reference
+            .clone()
+            .unwrap();
+        manager.cancel_preview("another-token");
+        assert!(
+            git_command(root.path(), None)
+                .args(["show-ref", "--verify", &reference])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        manager.cancel_preview(&preview.token);
+        assert!(
+            !git_command(root.path(), None)
+                .args(["show-ref", "--verify", &reference])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("tracked.txt")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(manager.list().len(), 1);
+        assert!(manager.confirm(&preview.token).await.is_err());
     }
 
     #[tokio::test]
