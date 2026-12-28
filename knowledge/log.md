@@ -2,6 +2,7 @@
 
 ## 2026-12-28, Direct answers, shell output and pipelines
 
+- [Model list](specs/model-list.md) covers switching away from an unconfigured provider.
 - [Presentation](specs/presentation.md) covers foreground answers and piped prompts.
 - [ACP](specs/acp.md) and [interaction journeys](specs/interaction-journeys.md)
   distinguish a live shell preview from a completed result.

@@ -8,6 +8,7 @@ import os
 import queue
 import random
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -195,6 +196,85 @@ class Editor:
             self.proc.wait()
 
 
+def choose_offline(t):
+    # Inline only shows part of the menu. Navigate from the first row,
+    # waiting for each highlight instead of guessing the demo's position.
+    t.see("Set Up Yolop")
+    t.key(*(["Up"] * 32))
+    for index in range(1, 33):
+        frame = t.see(f"› {index}.")
+        if f"› {index}. Offline demo mode" in frame:
+            t.key("Enter")
+            t.see("setup complete: offline demo mode", "Enter to send")
+            return
+        t.key("Down")
+    raise AssertionError("offline option not found")
+
+
+def logout_unreachable(binary, flags, trace, seed):
+    # Reserve a non-listening loopback port so no real service sees a request.
+    with sandbox(Path(binary), "conversation", seed) as (_, env, cwd), socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        config = cwd.parent / "config"
+        env["YOLOP_CONFIG_DIR"] = str(config)
+        config.mkdir(exist_ok=True)
+        settings = config / "settings.toml"
+        endpoint = f"http://127.0.0.1:{port.getsockname()[1]}/v1"
+        settings.write_text(
+            'default_provider = "custom"\n[tokens]\ncustom = "fixture-only"\n'
+            f'[base_urls]\ncustom = "{endpoint}"\n[default_models]\ncustom = "stuck"\n'
+        )
+        t = Terminal([binary, *flags], env, cwd, trace)
+        try:
+            t.resize(110, 32)
+            t.see("Enter to send", "custom")
+            t.key("Hello", "Enter")
+            t.see("turn failed", "Enter to send")
+            t.key("/logout custom", "Enter")
+            t.see("logged out of custom")
+            saved = settings.read_text()
+            assert all(item not in saved for item in (endpoint, "fixture-only", "default_provider"))
+            t.key("/provider", "Enter")
+            choose_offline(t)
+            t.key("Hello again", "Enter")
+            t.see("offline mode", "Enter to send")
+            t.key("C-d")
+            t.wait_exit()
+            t = Terminal([binary, *flags], env, cwd, trace)
+            t.see("Enter to send", "llmsim")
+            t.key("After restart", "Enter")
+            t.see("offline mode", "Enter to send")
+        finally:
+            t.close()
+
+
+def first_setup(binary, flags, trace, seed):
+    # A provider flag skips onboarding. Start completely unconfigured, then
+    # check the saved menu from another process, independent of the TUI echo.
+    with sandbox(Path(binary), "conversation", seed) as (_, env, cwd):
+        def menu():
+            return subprocess.check_output(
+                [binary, "config", "models", "list"], env=env, cwd=cwd,
+                text=True, timeout=TIMEOUT,
+            )
+
+        t = Terminal([binary, *flags], env, cwd, trace)
+        try:
+            t.resize(110, 32)
+            choose_offline(t)
+            entry = "openrouter/vendor/demo:free"
+            t.key("/model add " + entry, "Enter")
+            t.see("added " + entry)
+            assert entry in menu()
+            t.key("/model remove " + entry, "Enter")
+            t.see("removed " + entry)
+            assert entry not in menu()
+            t.key("Hello", "Enter")
+            t.see("offline mode", "Enter to send")
+        finally:
+            t.close()
+
+
 def terminal_case(command, env, cwd, trace, case, host, seed):
     steps = cwd.parent / "steps"
     steps.mkdir()
@@ -208,7 +288,10 @@ def terminal_case(command, env, cwd, trace, case, host, seed):
         "light": ["--theme", "light"],
         "fullscreen": [],
     }[host]
+    if case == "recover":
+        logout_unreachable(command[0], flags, trace, seed)
     if case == "first":
+        first_setup(command[0], flags, trace, seed)
         # Scripted sessions skip setup. Exercise explicit offline selection in
         # a separate fresh profile so it cannot prime the conversation test.
         with sandbox(Path(command[0]), "conversation", seed) as (_, home_env, work):

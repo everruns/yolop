@@ -16,6 +16,12 @@ and what the next input will do. The simulated model has fixed answers.
 A sentence such as "I applied the correction" is never evidence of delivery.
 Check input receipts, tool events and restored state independently.
 
+Exercise first-run and logout without a preselected simulator. A clean
+terminal must accept a provider selection, persist menu edits and complete
+the first turn. When a saved endpoint stops responding, logout and a new
+selection must work in that thread and after restart. Verify settings from
+outside the running process.
+
 ## Design references
 
 - [Codex chat widget](https://github.com/openai/codex/blob/main/codex-rs/tui/src/chatwidget.rs)

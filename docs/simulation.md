@@ -15,8 +15,13 @@ session twice. Quit to discard the session. Use `--list` to see the tasks.
 
 For a quick offline check, run `yolop --provider llmsim`. It opens the
 composer without asking for credentials and replies with a fixed greeting.
-The terminal `first` journey checks this in a fresh profile before starting
-its scripted conversation.
+The terminal `first` journey also launches without a provider in a fresh
+profile. It selects Offline demo mode, adds and removes a model, checks the
+saved menu from another process and sends the first prompt. The explicit
+offline launch and scripted conversation each use separate profiles.
+The terminal `recover` journey starts with an unreachable local endpoint.
+It checks that logout clears the saved token, endpoint and default, switches
+to the offline demo, and sends another prompt after restarting Yolop.
 
 ## Try a shell pipeline
 
