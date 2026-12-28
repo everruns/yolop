@@ -158,7 +158,10 @@ impl Translator {
                 let mut updates = recovery_message
                     .or_else(|| data.message.text())
                     .map(str::trim)
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| {
+                        !text.is_empty()
+                            && !crate::runtime::attestation::is_generic_provider_apology(text)
+                    })
                     .map(|text| {
                         vec![SessionUpdate::AgentMessageChunk(
                             protocol::text_chunk(text).message_id(

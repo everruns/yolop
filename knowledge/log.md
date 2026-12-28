@@ -1,5 +1,12 @@
 # Knowledge Log
 
+## 2026-12-28, Provider setup and model recovery
+
+- [Model list](specs/model-list.md) and [ACP](specs/acp.md) describe local
+  menu editing, per-provider logout and explicit web setup.
+- [ChatGPT sign-in](specs/chatgpt-sign-in.md) and [configuration](specs/configuration.md)
+  cover consistent driver credentials and availability checks.
+
 ## 2026-12-27, Maintenance pass
 
 - [Configuration](specs/configuration.md), [extensions](specs/extensions.md),

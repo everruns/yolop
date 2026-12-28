@@ -231,6 +231,7 @@ pub(crate) fn is_generic_provider_apology(text: &str) -> bool {
     text.eq_ignore_ascii_case(
         "There is a misconfiguration with the AI provider. Please contact support.",
     ) || text.starts_with("I encountered an error while processing your request.")
+        || text.starts_with("The AI provider is not set up correctly.")
 }
 
 fn markdown_link(label: &str, url: &str) -> String {

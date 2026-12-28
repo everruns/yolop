@@ -156,21 +156,12 @@ async fn serve_until_saved(
             .accept()
             .await
             .context("accept a yolop setup page request")?;
-        match tokio::time::timeout(
-            CONNECTION_TIMEOUT,
-            handle_connection(&mut socket, &token, &settings),
-        )
-        .await
-        {
-            Ok(Ok(Some(summary))) => return Ok(summary),
+        match handle_connection(&mut socket, &token, &settings).await {
+            Ok(Some(summary)) => return Ok(summary),
             // A rejected or re-rendered request leaves the page open.
-            Ok(Ok(None)) => continue,
-            Ok(Err(err)) => {
+            Ok(None) => continue,
+            Err(err) => {
                 tracing::debug!(%err, "acp: setup page request failed");
-                continue;
-            }
-            Err(_) => {
-                tracing::debug!("acp: setup page request timed out");
                 continue;
             }
         }
@@ -192,7 +183,7 @@ async fn handle_connection(
     token: &str,
     settings: &Arc<SettingsStore>,
 ) -> Result<Option<String>> {
-    let request = read_request(socket).await?;
+    let request = tokio::time::timeout(CONNECTION_TIMEOUT, read_request(socket)).await??;
 
     // A hostile page can make a browser POST to a known loopback port, but it
     // cannot read the token or forge the Host header, so both are checked.
@@ -223,7 +214,44 @@ async fn handle_connection(
         }
         "POST" => {
             let form = parse_form(&request.body);
-            match apply_setup(settings, &form) {
+            if form.get("operation").is_some_and(|op| op == "done") {
+                write_page(
+                    socket,
+                    "200 OK",
+                    &callback_page("200 OK", "Setup closed", "provider setup"),
+                )
+                .await?;
+                return Ok(Some("Setup closed".to_string()));
+            }
+            if let Some(operation) = form.get("operation").filter(|op| *op != "save") {
+                let provider = form.get("provider").map(String::as_str).unwrap_or_default();
+                let result = if operation == "logout" {
+                    crate::capabilities::setup_cli::SetupCliCapability::logout(settings, provider)
+                        .await
+                } else {
+                    let target = form
+                        .get("target")
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    let choice = crate::runtime::ProviderChoice::from_env_or_settings(&snapshot);
+                    let menu = crate::capabilities::model_list::ModelListCapability::new(
+                        settings.clone(),
+                        None,
+                    );
+                    match operation.as_str() {
+                        "add" | "remove" | "move" | "search" | "test" if !target.is_empty() => {
+                            menu.manage(&format!("{operation} {target}"), &choice).await
+                        }
+                        _ => Err("Enter a model reference or search query.".into()),
+                    }
+                };
+                let message = result.unwrap_or_else(|err| err);
+                let page = form_page(&settings.snapshot(), token, Some(&message));
+                write_page(socket, "200 OK", &page).await?;
+                return Ok(None);
+            }
+            match apply_setup(settings, &form).await {
                 Ok(summary) => {
                     let page = callback_page("200 OK", &summary, "provider setup");
                     write_page(socket, "200 OK", &page).await?;
@@ -250,17 +278,17 @@ async fn handle_connection(
 
 /// Persist one submission. The returned summary is safe to echo over ACP: it
 /// names the provider and model, never the credential.
-fn apply_setup(
+async fn apply_setup(
     settings: &Arc<SettingsStore>,
     form: &HashMap<String, String>,
 ) -> std::result::Result<String, String> {
-    apply_setup_with(settings, form, provider_is_usable)
+    apply_setup_with(settings, form, provider_is_usable).await
 }
 
 /// The body of [`apply_setup`], parameterised on the connectivity predicate so
 /// tests can judge it without depending on which provider keys happen to be in
 /// the process environment.
-fn apply_setup_with(
+async fn apply_setup_with(
     settings: &Arc<SettingsStore>,
     form: &HashMap<String, String>,
     is_usable: impl Fn(&crate::config::Settings, &str) -> bool,
@@ -274,35 +302,52 @@ fn apply_setup_with(
     let base_url = field("base_url");
     let model = field("model");
 
+    let mut candidate = settings.snapshot();
     if !base_url.is_empty() {
         let parsed = Url::parse(base_url).map_err(|err| format!("base URL is not a URL: {err}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("base URL must be http or https".to_string());
         }
-        settings
-            .set_base_url(provider.to_string(), base_url.to_string())
-            .map_err(|err| format!("could not save the base URL: {err}"))?;
+        if provider != "custom"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.host().is_none()
+        {
+            return Err("Use a custom endpoint URL without embedded credentials.".into());
+        }
+        if candidate.base_url_for(provider) != Some(base_url) {
+            if ["CUSTOM_API_KEY", "CUSTOM_BASE_URL"]
+                .iter()
+                .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+            {
+                return Err("Unset CUSTOM_API_KEY and CUSTOM_BASE_URL and restart Yolop before changing endpoints.".into());
+            }
+            if token.is_empty() && candidate.has_token(provider) {
+                return Err("Enter the key for the new endpoint, or log out first.".into());
+            }
+        }
+        candidate.base_urls.insert(provider.into(), base_url.into());
     }
     if !token.is_empty() {
-        settings
-            .set_token(provider.to_string(), token.to_string())
-            .map_err(|err| format!("could not save the API key: {err}"))?;
+        if provider == "codex" {
+            return Err("Use /login codex for ChatGPT sign-in.".into());
+        }
+        candidate.tokens.insert(provider.into(), token.into());
     }
-    if !model.is_empty() {
-        settings
-            .set_model(provider.to_string(), model.to_string())
-            .map_err(|err| format!("could not save the model: {err}"))?;
-    }
-
-    // Judge connectivity through the same predicate ACP uses to build its model
-    // list, so a page that reports success is a page whose provider will show up
-    // as a usable model.
-    if !is_usable(&settings.snapshot(), provider) {
+    if !is_usable(&candidate, provider) {
         return Err(missing_credential_message(provider));
     }
+    if !model.is_empty() {
+        let choice = crate::runtime::ProviderChoice::default_for_provider_name(provider)
+            .and_then(|choice| choice.resolve_model_spec(model))
+            .map_err(|e| e.to_string())?;
+        crate::capabilities::model_discovery::validate_selection(&choice, &candidate, settings)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
     settings
-        .set_default_provider(Some(provider.to_string()))
-        .map_err(|err| format!("could not save the provider: {err}"))?;
+        .save_provider_form(provider, token, base_url, model)
+        .map_err(|err| format!("Could not save provider: {err}"))?;
 
     let model_note = if model.is_empty() {
         String::new()
@@ -452,12 +497,11 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 
 async fn write_page(socket: &mut TcpStream, status: &str, body: &str) -> Result<()> {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    socket
-        .write_all(response.as_bytes())
-        .await
+    tokio::time::timeout(CONNECTION_TIMEOUT, socket.write_all(response.as_bytes()))
+        .await?
         .context("write a setup page response")
 }
 
@@ -485,9 +529,20 @@ fn form_page(settings: &crate::config::Settings, token: &str, error: Option<&str
         .collect::<Vec<_>>()
         .join("\n        ");
     let banner = error
-        .map(|message| format!(r#"<p class="error">{}</p>"#, html_escape(message)))
+        .map(|message| format!(r#"<p class="notice">{}</p>"#, html_escape(message)))
         .unwrap_or_default();
     let action = format!("{PAGE_PATH}?t={}", html_escape(token));
+    let menu = settings
+        .model_list()
+        .iter()
+        .map(|entry| {
+            format!(
+                "<li>{}/{}</li>",
+                html_escape(&entry.provider),
+                html_escape(&entry.model)
+            )
+        })
+        .collect::<String>();
 
     format!(
         r#"<!doctype html>
@@ -513,15 +568,16 @@ fn form_page(settings: &crate::config::Settings, token: &str, error: Option<&str
     small {{ display: block; color: var(--muted); margin-top: 6px; }}
     button {{ margin-top: 24px; width: 100%; padding: 12px; border: 0; border-radius: 999px;
       background: #0a1636; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }}
-    .error {{ margin: 0 0 16px; padding: 12px 14px; border-radius: 12px; color: var(--bad);
+    ol {{overflow-wrap:anywhere;}}
+    button + button {{margin-top:8px;background:white;color:var(--ink);border:1px solid var(--line);}}
+    .notice {{ white-space:pre-wrap;overflow-wrap:anywhere; margin: 0 0 16px; padding: 12px 14px; border-radius: 12px; color: var(--bad);
       border: 1px solid var(--bad); background: rgba(183,71,71,.08); }}
   </style>
 </head>
 <body>
   <main>
     <h1>Connect a provider</h1>
-    <p class="lede">Yolop is running as an editor agent. This page is served by that process on
-      localhost, so the key you type never travels through the editor or the session log.</p>
+    <p class="lede">Keys stay on this machine. For ChatGPT sign-in use /login codex.</p>
     {banner}
     <form method="post" action="{action}" autocomplete="off">
       <label for="provider">Provider</label>
@@ -531,14 +587,28 @@ fn form_page(settings: &crate::config::Settings, token: &str, error: Option<&str
       <label for="token">API key</label>
       <input id="token" name="token" type="password" autocomplete="off" spellcheck="false"
         placeholder="leave empty to keep the saved key">
-      <label for="base_url">Base URL</label>
+      <label for="base_url">Base URL (custom only)</label>
       <input id="base_url" name="base_url" type="url" autocomplete="off" spellcheck="false"
         placeholder="optional; required for a custom endpoint">
       <label for="model">Model</label>
       <input id="model" name="model" type="text" autocomplete="off" spellcheck="false"
         placeholder="optional; defaults to this provider's model">
-      <small>Saving also makes this the default provider. Pick the model in your editor afterwards.</small>
-      <button type="submit">Save and connect</button>
+      <small>Save the default for new sessions. Leave Model empty to save credentials without testing.</small>
+      <button type="submit" name="operation" value="save">Save provider</button>
+      <button type="submit" name="operation" value="logout" formnovalidate>Log out selected provider</button>
+    </form>
+    <h2>Model menu</h2>
+    <ol>{menu}</ol>
+    <form method="post" action="{action}">
+      <label for="target">Provider/model or search query</label>
+      <input id="target" name="target" required placeholder="provider/model">
+      <small>Search accepts query --provider name. For Move, append a position starting at 1.</small>
+      <button name="operation" value="search">Search catalog</button>
+      <button name="operation" value="add">Add model</button>
+      <button name="operation" value="move">Move model</button>
+      <button name="operation" value="remove">Remove from menu</button>
+      <button name="operation" value="test">Send a paid test request</button>
+      <button name="operation" value="done" formnovalidate>Done</button>
     </form>
   </main>
 </body>
@@ -579,15 +649,18 @@ mod tests {
         assert!(!page.contains("sk-secret-value"));
     }
 
-    #[test]
-    fn apply_setup_saves_a_key_and_selects_the_provider() {
+    #[tokio::test]
+    async fn apply_setup_saves_a_key_and_selects_the_provider() {
         let (_dir, store) = store();
         let form = HashMap::from([
             ("provider".to_string(), "anthropic".to_string()),
             ("token".to_string(), "sk-ant-test".to_string()),
             ("model".to_string(), "claude-test".to_string()),
         ]);
-        let summary = apply_setup_with(&store, &form, |_, _| true).expect("setup applies");
+        store.mock_catalog("anthropic", &["claude-test"]);
+        let summary = apply_setup_with(&store, &form, |_, _| true)
+            .await
+            .expect("setup applies");
         assert_eq!(summary, "setup: provider=anthropic model=claude-test");
         assert!(!summary.contains("sk-ant-test"));
         let settings = store.snapshot();
@@ -595,34 +668,80 @@ mod tests {
         assert_eq!(settings.model_for("anthropic"), Some("claude-test"));
     }
 
-    #[test]
-    fn apply_setup_rejects_an_unknown_provider() {
+    #[tokio::test]
+    async fn rejected_model_does_not_replace_credentials_or_default() {
+        let (_dir, store) = store();
+        store.mock_catalog("anthropic", &["valid"]);
+        store
+            .set_token("anthropic".into(), "previous".into())
+            .unwrap();
+        let form = HashMap::from([
+            ("provider".into(), "anthropic".into()),
+            ("token".into(), "replacement".into()),
+            ("model".into(), "missing".into()),
+        ]);
+        assert!(
+            apply_setup(&store, &form)
+                .await
+                .unwrap_err()
+                .contains("not available")
+        );
+        let disk = SettingsStore::open(store.path().into()).snapshot();
+        assert_eq!(disk.token_for("anthropic"), Some("previous"));
+        assert_eq!(disk.default_provider, None);
+        assert_eq!(disk.model_for("anthropic"), None);
+    }
+
+    #[tokio::test]
+    async fn changing_endpoint_cannot_forward_an_existing_key() {
+        let (_dir, store) = store();
+        store.set_token("custom".into(), "previous".into()).unwrap();
+        let form = HashMap::from([
+            ("provider".into(), "custom".into()),
+            ("base_url".into(), "https://other.example/v1".into()),
+        ]);
+        assert!(apply_setup(&store, &form).await.is_err());
+        assert_eq!(store.snapshot().base_url_for("custom"), None);
+    }
+
+    #[tokio::test]
+    async fn apply_setup_rejects_an_unknown_provider() {
         let (_dir, store) = store();
         let form = HashMap::from([("provider".to_string(), "not-a-provider".to_string())]);
         assert_eq!(
-            apply_setup_with(&store, &form, |_, _| true).unwrap_err(),
+            apply_setup_with(&store, &form, |_, _| true)
+                .await
+                .unwrap_err(),
             "unknown provider `not-a-provider`"
         );
     }
 
-    #[test]
-    fn apply_setup_reports_a_provider_that_is_still_unconnected() {
+    #[tokio::test]
+    async fn apply_setup_reports_a_provider_that_is_still_unconnected() {
         let (_dir, store) = store();
-        let form = HashMap::from([("provider".to_string(), "anthropic".to_string())]);
-        let error = apply_setup_with(&store, &form, |_, _| false).unwrap_err();
+        let form = HashMap::from([
+            ("provider".to_string(), "anthropic".to_string()),
+            ("model".into(), "invalid".into()),
+        ]);
+        let error = apply_setup_with(&store, &form, |_, _| false)
+            .await
+            .unwrap_err();
         assert!(error.contains("still has no API key"), "got: {error}");
         assert_eq!(store.snapshot().default_provider, None);
+        assert!(store.snapshot().model_for("anthropic").is_none());
     }
 
-    #[test]
-    fn apply_setup_rejects_a_base_url_that_is_not_http() {
+    #[tokio::test]
+    async fn apply_setup_rejects_a_base_url_that_is_not_http() {
         let (_dir, store) = store();
         let form = HashMap::from([
             ("provider".to_string(), "custom".to_string()),
             ("base_url".to_string(), "file:///etc/passwd".to_string()),
         ]);
         assert_eq!(
-            apply_setup_with(&store, &form, |_, _| true).unwrap_err(),
+            apply_setup_with(&store, &form, |_, _| true)
+                .await
+                .unwrap_err(),
             "base URL must be http or https"
         );
     }
@@ -680,6 +799,29 @@ mod tests {
                 .contains("Connect a provider")
         );
 
+        let edited = client
+            .post(&url)
+            .form(&[
+                ("operation", "add"),
+                ("target", "openrouter/vendor/test:free"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            edited
+                .text()
+                .await
+                .unwrap()
+                .contains("openrouter/vendor/test:free")
+        );
+        assert!(
+            store
+                .snapshot()
+                .model_list()
+                .iter()
+                .any(|m| m.model == "vendor/test:free")
+        );
         let saved = client
             .post(format!("{base}{PAGE_PATH}?t={token}"))
             .form(&[("provider", "openai"), ("token", "sk-page-test")])

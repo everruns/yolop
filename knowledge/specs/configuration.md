@@ -60,7 +60,8 @@ working. Model preferences are provider-scoped; a disconnected provider's
 preference is never treated as a usable active model. At startup and on `/setup provider`
 switches, yolop may also query the provider's models API when credentials
 exist. Before a turn is checkpointed or sent, Yolop validates the selected model
-once per process against that API when it is available. Unavailable models fail
+against that API when available. Successful checks are cached by provider,
+model, endpoint and authentication identity. Unavailable models fail
 without persisting the ask, so the user can select an advertised model and
 submit the same turn. OpenAI-compatible endpoints with a base URL use their
 `GET /models` fallback when the driver declines discovery. Providers without a

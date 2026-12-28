@@ -2196,84 +2196,43 @@ fn tui_browser_login_can_be_cancelled_after_browser_closes() {
     );
 }
 
-/// Drive the real TUI binary through the whole model-selection flow:
-/// `/setup` → quick-select a provider that is already connected (saved key)
-/// → the wizard jumps straight to the model picker → quick-select a preset
-/// model → the switch is announced but remains unpersisted until a turn succeeds.
+/// Browsing a connected provider must leave settings alone until confirmation.
 #[test]
 fn tui_setup_selects_model_for_connected_provider_in_real_pty() {
-    let mut tui = spawn_tui_llmsim_with_settings(
-        &yolop_binary(),
-        TuiSpawnOptions::default(),
-        "provider = \"llmsim\"\n\n[tokens]\nopenai = \"sk-test\"\n",
+    let (base, task) = model_catalog_requests(
+        serde_json::json!({"data":[{"id":"fixture-chat","created":1}]}),
+        2,
     );
+    let settings = format!("default_provider = \"llmsim\"\n[base_urls]\ncustom = {base:?}\n");
+    let mut tui =
+        spawn_tui_llmsim_with_settings(&yolop_binary(), TuiSpawnOptions::default(), &settings);
+    assert!(tui.wait_for_output("type /help", TUI_STARTUP_TIMEOUT));
+    tui.write_input(b"/provider\r");
+    assert!(tui.wait_for_output("Set Up Yolop", Duration::from_secs(3)));
+    // Custom is immediately above the current offline provider.
+    tui.write_input(b"\x1b[A\r");
     assert!(
-        tui.wait_for_output("type /help", TUI_STARTUP_TIMEOUT),
-        "TUI did not render startup banner: {}",
+        tui.wait_for_output("fixture-chat", Duration::from_secs(5)),
+        "{}",
         tui.output_text()
     );
-
-    tui.write_input(b"/setup\r");
-    assert!(
-        tui.wait_for_output("Set Up Yolop", Duration::from_secs(3)),
-        "/setup should render the provider picker: {}",
-        tui.output_text()
+    assert_eq!(
+        std::fs::read_to_string(tui.settings_path()).unwrap(),
+        settings
     );
-    // The picker preselects the current provider (the offline demo here) and
-    // windows long lists, so scroll to the top; selection clamps at the first
-    // row regardless of how many providers exist.
-    for _ in 0..20 {
-        tui.write_input(b"\x1b[A");
-    }
-    thread::sleep(Duration::from_millis(200));
-    assert!(
-        tui.wait_for_output("saved key", Duration::from_secs(3)),
-        "OpenAI should show as connected via the saved key: {}",
-        tui.output_text()
-    );
-
-    // Quick-select OpenAI (row 1). It is connected, so the wizard must skip
-    // the credential step and open the model picker directly. Render diffs
-    // are unreliable to wait on (ratatui repaints only changed cells and the
-    // async "fetching models" hint shifts rows), so wait on the side effect
-    // that the fast path produces just before the picker opens: the provider
-    // switch is persisted to settings.toml.
     tui.write_input(b"1");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline
-        && !std::fs::read_to_string(tui.settings_path())
-            .unwrap_or_default()
-            .contains("default_provider = \"openai\"")
-    {
-        thread::sleep(Duration::from_millis(20));
-    }
-    let before_pick = strip_ansi(&tui.output_text());
-    assert!(
-        !before_pick.contains("API Key for OpenAI"),
-        "credential step should be skipped for a connected provider: {before_pick}"
-    );
-
-    // Quick-select the third preset (gpt-6-luna).
-    tui.write_input(b"3");
     assert!(
         tui.wait_for_output(
-            "setup complete: openai/gpt-6-luna medium",
-            Duration::from_secs(3)
+            "setup complete: custom/fixture-chat",
+            Duration::from_secs(5)
         ),
-        "model selection should complete with the picked model: {}",
+        "{}",
         tui.output_text()
     );
-
-    let settings =
-        std::fs::read_to_string(tui.settings_path()).expect("read settings written by the TUI");
-    assert!(
-        settings.contains("default_provider = \"openai\""),
-        "provider switch should persist: {settings}"
-    );
-    assert!(
-        !settings.contains("openai = \"gpt-6-luna medium\""),
-        "picked model should not persist before a successful turn: {settings}"
-    );
+    task.join().unwrap();
+    let saved = std::fs::read_to_string(tui.settings_path()).unwrap();
+    assert!(saved.contains("default_provider = \"custom\""), "{saved}");
+    assert!(saved.contains("custom = \"fixture-chat\""), "{saved}");
 
     tui.write_input(b"\x03\x03");
     let status = tui.wait_or_kill(Duration::from_secs(3));
@@ -3935,10 +3894,21 @@ fn explicit_invalid_model_fails_without_starting_a_session() {
 }
 
 fn model_catalog_server(catalog: serde_json::Value) -> (String, thread::JoinHandle<()>) {
+    model_catalog_requests(catalog, 1)
+}
+
+fn model_catalog_requests(
+    catalog: serde_json::Value,
+    count: usize,
+) -> (String, thread::JoinHandle<()>) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", server.server_addr());
     let task = thread::spawn(move || {
-        if let Some(request) = server.recv_timeout(Duration::from_secs(15)).unwrap() {
+        for _ in 0..count {
+            let request = server
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .expect("catalog request");
             assert_eq!(request.method(), &tiny_http::Method::Get);
             assert_eq!(request.url(), "/v1/models");
             request

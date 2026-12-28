@@ -74,6 +74,7 @@ that version are unaffected.
 ```bash
 yolop
 # > /setup    connect a provider (guided)
+# > /setup web    open settings in your browser
 # > /model    pick a model any time
 ```
 
@@ -198,6 +199,33 @@ Set the level with `/setup approval <protective|normal|off>`, or just tell yolop
 Transparent authorship: commits yolop creates keep your git identity with a `Co-Authored-By: yolop` trailer, and PRs made through `gh` get a `Produced by yolop` footer. Disable with `/setup attribution off`.
 
 ## Providers and models
+
+Click the provider in the terminal footer or type `/provider`. Press `c` to
+configure the selected provider, `x` to log out, or `w` for web setup.
+From a shell, run `yolop setup web`. The temporary link opens on the machine
+running Yolop. Keep it private. In an editor, use `/setup web` unless the
+agent runs with `--no-acp-setup-page`.
+
+These commands work in the terminal and ACP editor chat even when the
+current model cannot answer.
+
+| Command | Effect |
+|---|---|
+| `/provider openrouter` | Choose OpenRouter. The terminal opens its model or credential picker. |
+| `/login codex` | Sign in again. For device sign-in use `/login codex --device`. |
+| `/logout codex` | Forget the saved login. Unset any reported environment variable and restart Yolop to remove inherited credentials. |
+| `/model` | Open the terminal picker or list the menu in an editor. |
+| `/model search nemotron --provider openrouter` | Look up provider model IDs. |
+| `/model add openrouter/vendor/model` | Add a catalog ID to the menu. Replace `vendor/model` with the real ID. |
+| `/model move openrouter/vendor/model 1` | Put the entry first. |
+| `/model remove openrouter/vendor/model` | Remove a menu entry. |
+| `/model test` | Send one potentially **billable** ping to the current model. Append a reference to test another model. |
+
+In the picker use `a` to browse, then `a` on a catalog entry to add it.
+Use `r` to refresh the catalog. In the menu use `d` to remove an entry and
+`J` or `K` to reorder. Catalog checks do not send a chat request.
+The web form saves defaults for new sessions. Use the model picker to
+switch an open session.
 
 Fourteen backends, one switch. Set a key once with `/setup`, override per run with flags.
 

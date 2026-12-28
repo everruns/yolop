@@ -309,6 +309,8 @@ pub struct App {
     /// Disabled in unit tests so opening the picker never spawns real
     /// network requests.
     model_discovery_enabled: bool,
+    setup_page: Arc<crate::editor::acp::setup_page::SetupPageService>,
+    web_result: Option<tokio::sync::oneshot::Receiver<String>>,
     models_tx: mpsc::UnboundedSender<ModelDiscovery>,
     models_rx: mpsc::UnboundedReceiver<ModelDiscovery>,
     /// Wake channel for everruns `spawn_background` completions (fed by the
@@ -656,7 +658,7 @@ const PROVIDER_OPTIONS: &[ProviderOption] = &[
     ProviderOption {
         name: "local",
         label: "Local (in-process)",
-        hint: "no server; downloads weights on first use",
+        hint: "weight downloads only",
     },
     ProviderOption {
         name: "custom",
@@ -839,6 +841,10 @@ impl App {
             dialog_answer_visible: true,
             dialog_manual_scroll: false,
             dialog_title: String::new(),
+            setup_page: Arc::new(crate::editor::acp::setup_page::SetupPageService::new(
+                runtime.settings.clone(),
+            )),
+            web_result: None,
             settings: runtime.settings,
             model_catalog: HashMap::new(),
             pending_list_model: None,
@@ -1650,7 +1656,9 @@ impl App {
             let was_expanded = turn.expanded;
             let mut added_details = 0;
             for line in lines {
-                if line.author == Author::Assistant {
+                if line.author == Author::Assistant
+                    || (line.author == Author::System && line.text.starts_with("turn error: "))
+                {
                     if turn.pending_output.len() == MAX_RETAINED_TRANSCRIPT_LINES {
                         turn.pending_output.pop_front();
                     }
@@ -2220,6 +2228,13 @@ impl App {
 
         // 3a) drain finished models API fetches so an open picker refreshes.
         let mut applied_model_discovery = false;
+        if let Some(rx) = &mut self.web_result
+            && let Ok(message) = rx.try_recv()
+        {
+            self.web_result = None;
+            self.model_catalog.clear();
+            self.push_system(message);
+        }
         while let Ok(discovery) = self.models_rx.try_recv() {
             self.apply_model_discovery(discovery);
             applied_model_discovery = true;
@@ -4172,6 +4187,7 @@ impl App {
             };
             match action {
                 StatusAction::ToggleLayout => self.set_status_layout(None),
+                StatusAction::OpenProvider => self.start_setup(),
                 StatusAction::OpenModel => self.start_model_setup(),
                 StatusAction::OpenEffort => self.start_effort_setup(""),
                 StatusAction::OpenBackground => {
@@ -4464,7 +4480,49 @@ impl App {
 
         match descriptor.source {
             CommandSource::System => {
-                if descriptor.name == "setup" && trimmed.is_empty() {
+                if descriptor.name == "setup" && matches!(trimmed, "web" | "login local_setup_page")
+                {
+                    self.open_web_setup().await;
+                    return;
+                }
+                if descriptor.name == "login"
+                    || (descriptor.name == "setup"
+                        && (trimmed == "login" || trimmed.starts_with("login ")))
+                {
+                    let provider = if descriptor.name == "login" {
+                        trimmed
+                    } else {
+                        trimmed.strip_prefix("login").unwrap_or_default().trim()
+                    };
+                    let current = self.current_provider_name();
+                    if provider == "codex --device" {
+                        self.start_codex_login(CodexLoginMethod::Device, 0);
+                    } else {
+                        self.start_setup_for_provider(
+                            if provider.is_empty() {
+                                &current
+                            } else {
+                                provider
+                            },
+                            true,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                if descriptor.name == "provider"
+                    && !trimmed.is_empty()
+                    && !trimmed.contains(char::is_whitespace)
+                {
+                    self.start_setup_for_provider(trimmed, false).await;
+                    return;
+                }
+                if descriptor.name == "logout"
+                    || (descriptor.name == "setup" && trimmed.starts_with("logout"))
+                {
+                    self.model_catalog.clear();
+                }
+                if matches!(descriptor.name.as_str(), "setup" | "provider") && trimmed.is_empty() {
                     self.start_setup();
                     return;
                 }
@@ -7833,6 +7891,18 @@ flowchart TD
         let settings = std::sync::Arc::new(crate::config::SettingsStore::open(
             sessions.path().join("settings.toml"),
         ));
+        settings.mock_catalog(
+            "openai",
+            &[
+                "gpt-6.1-sol",
+                "gpt-6-luna",
+                "gpt-5.4",
+                "gpt-5.4-mini",
+                "gpt-5.5",
+                "gpt-5.6-sol",
+            ],
+        );
+        settings.mock_catalog("custom", &["qwen3-coder"]);
         options.client_commands = true;
         let runtime = crate::runtime::build_with_options(
             workspace.path().to_path_buf(),
@@ -12294,6 +12364,57 @@ flowchart TD
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compact_turn_keeps_provider_error_visible() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.work_display = WorkDisplayMode::Compact;
+        app.begin_compact_turn(Instant::now());
+        app.apply_turn_lines(vec![ChatLine {
+            author: Author::System,
+            text: "turn error: OpenRouter (400 Bad Request)".into(),
+        }]);
+        app.finalize_compact_turn(CompactWorkOutcome::Failed);
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("OpenRouter (400"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_and_model_management_run_without_inference() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.handle_command("provider").await;
+        assert!(matches!(app.setup, Some(SetupStep::Provider { .. })));
+        app.setup = None;
+        app.dispatch_command_for_test("model add openrouter/vendor/demo:free")
+            .await;
+        assert!(
+            app.settings
+                .snapshot()
+                .model_list()
+                .iter()
+                .any(|m| m.model == "vendor/demo:free")
+        );
+        app.dispatch_command_for_test("model remove openrouter/vendor/demo:free")
+            .await;
+        assert!(
+            !app.settings
+                .snapshot()
+                .model_list()
+                .iter()
+                .any(|m| m.model == "vendor/demo:free")
+        );
+        app.settings
+            .set_token("openai".into(), "fixture".into())
+            .unwrap();
+        app.handle_command("logout openai").await;
+        assert!(!app.settings.snapshot().has_token("openai"));
+        assert!(app.rx.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn setup_connected_provider_jumps_straight_to_model_picker() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
@@ -12314,11 +12435,15 @@ flowchart TD
             "connected provider should skip the credential step: {:?}",
             app.setup
         );
-        assert_eq!(app.model.provider_label(), "openai/gpt-6.1-sol medium");
+        assert_eq!(
+            app.model.provider_name(),
+            "llmsim",
+            "browsing preserves the active provider"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn setup_model_picker_preset_selection_applies_without_persisting() {
+    async fn setup_model_picker_commits_validated_provider_and_model_together() {
         let mut fixture = app_with_llmsim().await;
         let app = &mut fixture.app;
         app.lines.clear();
@@ -12327,9 +12452,7 @@ flowchart TD
             .expect("save token");
         app.setup = Some(SetupStep::Provider { selected: 0 });
 
-        // Enter the wizard the way a user does: the connected-provider fast
-        // path switches to openai first, so the provider-relative
-        // `model <id>` the picker emits resolves against it.
+        // Browsing leaves the session untouched until Enter.
         app.handle_setup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
             .await;
         assert!(
@@ -12355,10 +12478,10 @@ flowchart TD
             "completion line should report the picked model: {:?}",
             app.lines
         );
-        // Persistence waits until the selected model completes a turn.
+        // The wizard saves both fields after catalog validation.
         let snapshot = app.settings.snapshot();
         assert_eq!(snapshot.default_provider.as_deref(), Some("openai"));
-        assert_eq!(snapshot.model_for("openai"), None);
+        assert_eq!(snapshot.model_for("openai"), Some("gpt-6-luna medium"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12767,6 +12890,8 @@ flowchart TD
         app.lines.clear();
         app.setup = None;
 
+        app.settings
+            .mock_catalog("openrouter", &["nvidia/nemotron-3-super-120b-a12b"]);
         app.handle_command("setup token openrouter sk-test").await;
         app.run_setup_command(Some("provider openrouter"))
             .await
@@ -13092,7 +13217,11 @@ flowchart TD
         app.set_render_mode(RenderMode::Fullscreen);
         let _ = render_app_lines(app, 120, 36);
 
-        for action in [StatusAction::OpenModel, StatusAction::OpenEffort] {
+        for action in [
+            StatusAction::OpenProvider,
+            StatusAction::OpenModel,
+            StatusAction::OpenEffort,
+        ] {
             let area = app
                 .status_hit_regions
                 .iter()
@@ -13108,6 +13237,9 @@ flowchart TD
                 Rect::new(0, 0, 120, 36),
             ));
             match action {
+                StatusAction::OpenProvider => {
+                    assert!(matches!(app.setup, Some(SetupStep::Provider { .. })))
+                }
                 StatusAction::OpenModel => {
                     assert!(matches!(app.setup, Some(SetupStep::PickListedModel { .. })));
                 }

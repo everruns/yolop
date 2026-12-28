@@ -7,14 +7,15 @@
 // the everruns-core model profile registry so the UI can show human-readable
 // names and descriptions even when the provider's API returns bare ids.
 
-use crate::config::Settings;
+use crate::config::{Settings, SettingsStore};
 use crate::runtime::{Provider, ProviderChoice};
 use anyhow::{Context, Result, anyhow};
+use everruns_contracts::DiscoveredModel;
 use everruns_contracts::model_profiles::get_model_profile;
-use everruns_contracts::{DiscoveredModel, DriverRegistry, ProviderConfig};
 use everruns_contracts::{DriverId, ProviderEndpoint};
 use futures::StreamExt;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DISCOVERED_MODELS: usize = 10_000;
@@ -38,6 +39,7 @@ pub(crate) struct DiscoveredProviderModel {
 pub(crate) async fn discover_provider_models(
     choice: &ProviderChoice,
     settings: &Settings,
+    store: &Arc<SettingsStore>,
 ) -> Result<Option<Vec<DiscoveredProviderModel>>> {
     if matches!(choice, ProviderChoice::Sim) {
         return Ok(None);
@@ -57,23 +59,26 @@ pub(crate) async fn discover_provider_models(
     if target.provider_type == DriverId::Bedrock || target.provider_type == DriverId::LlmSim {
         return Ok(None);
     }
-    let mut config = ProviderConfig::new(target.provider_type.clone());
-    if let Some(key) = &target.api_key {
-        config = config.with_api_key(key);
+    #[cfg(test)]
+    if let Some(ids) = store
+        .test_catalogs
+        .lock()
+        .unwrap()
+        .get(choice.provider_name())
+    {
+        return Ok(Some(
+            ids.iter()
+                .map(|id| DiscoveredProviderModel {
+                    model_id: id.clone(),
+                    display_name: None,
+                    description: None,
+                    context_length: None,
+                })
+                .collect(),
+        ));
     }
-    if let Some(base_url) = &target.base_url {
-        config = config.with_base_url(base_url);
-    }
-
-    if let Some(metadata) = target.provider_metadata {
-        config = config.with_metadata(metadata);
-    }
-    let mut registry = DriverRegistry::new();
-    everruns_drivers::anthropic::register_driver(&mut registry);
-    everruns_drivers::meta::register_driver(&mut registry);
-    everruns_drivers::openai::register_driver(&mut registry);
-    everruns_drivers::openrouter::register_driver(&mut registry);
-    crate::drivers::codex::register_ephemeral(&mut registry);
+    let config = target.driver_config();
+    let registry = crate::runtime::registered_drivers(store.clone());
     let driver = registry.create_chat_driver(&config)?;
 
     // 0.17.26 hands endpoint + auth policy to the driver per call. Drivers
@@ -211,16 +216,66 @@ fn bare_model_id_from_spec(spec: &str) -> &str {
     spec.split_whitespace().next().unwrap_or(spec)
 }
 
-/// Repair implicit defaults against a provider catalog. An explicitly requested
-/// model fails if absent, so a typo cannot run a different, chargeable model.
+/// Explicit switches must never silently substitute a fallback. Startup still
+/// permits offline configuration and recovery when discovery is down.
+pub(crate) async fn validate_selection(
+    choice: &ProviderChoice,
+    settings: &Settings,
+    store: &Arc<SettingsStore>,
+) -> Result<bool> {
+    choice.model_with_provider(settings)?;
+    let provider = choice.provider_name();
+    let models = tokio::time::timeout(
+        DISCOVERY_TIMEOUT,
+        discover_provider_models(choice, settings, store),
+    )
+    .await
+    .map_err(|_| anyhow!("{provider} catalog timed out. Retry or use /provider."))?
+    .map_err(|err| catalog_error(provider, &err))?;
+    let Some(models) = models else {
+        return Ok(false);
+    };
+    let id = choice.model_id();
+    anyhow::ensure!(
+        models.iter().any(|model| model.model_id == id),
+        "model `{id}` is not available from {provider}; use /model search <query> or /provider"
+    );
+    Ok(true)
+}
+
+pub(crate) fn catalog_error(provider: &str, error: &anyhow::Error) -> anyhow::Error {
+    let status = error
+        .downcast_ref::<everruns_contracts::error::AgentLoopError>()
+        .and_then(|e| e.http_status())
+        .or_else(|| {
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(|e| e.status())
+                .map(|s| s.as_u16())
+        });
+    match status {
+        Some(code @ (401 | 403)) => anyhow!(
+            "{provider} catalog access denied (HTTP {code}). Use /login {provider} or /setup web."
+        ),
+        Some(429) => {
+            anyhow!("{provider} rate limit (HTTP 429). Retry later or switch with /provider.")
+        }
+        Some(code) => {
+            anyhow!("{provider} catalog unavailable (HTTP {code}). Retry or use /provider.")
+        }
+        None => anyhow!("{provider} catalog unavailable. Check connectivity or /login {provider}."),
+    }
+}
+
 pub(crate) async fn reconcile_provider_with_catalog(
     choice: ProviderChoice,
     settings: &Settings,
+    store: &Arc<SettingsStore>,
     explicit: bool,
 ) -> Result<(ProviderChoice, Vec<String>)> {
     let discovered = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
-        discover_provider_models(&choice, settings),
+        discover_provider_models(&choice, settings, store),
     )
     .await;
 
@@ -359,12 +414,10 @@ async fn list_openai_compatible_models(
         .send()
         .await
         .with_context(|| format!("fetch models from {url}"))?;
-    if !response.status().is_success() {
-        return Err(anyhow!(
-            "models API at {url} returned {}",
-            response.status()
-        ));
+    if matches!(response.status().as_u16(), 404 | 405 | 501) {
+        return Ok(None);
     }
+    let response = response.error_for_status()?;
     if response
         .content_length()
         .is_some_and(|length| length > MAX_MODELS_RESPONSE_BYTES as u64)
@@ -457,16 +510,7 @@ pub(crate) async fn ping_model(
     let target = choice.model_with_provider(&settings.snapshot())?;
     let mut registry = crate::runtime::registered_drivers(settings);
     everruns_llmsim::register_driver(&mut registry);
-    let mut config = ProviderConfig::new(target.provider_type);
-    if let Some(key) = target.api_key {
-        config = config.with_api_key(key);
-    }
-    if let Some(base) = target.base_url {
-        config = config.with_base_url(base);
-    }
-    if let Some(metadata) = target.provider_metadata {
-        config = config.with_metadata(metadata);
-    }
+    let config = target.driver_config();
     let driver = registry.create_chat_driver(&config)?;
     let mut call = LlmCallConfig::new(target.model);
     // Reasoning tokens share this allowance on some providers. Tiny answer-only
@@ -593,13 +637,19 @@ mod tests {
         );
     }
 
+    fn test_store() -> Arc<SettingsStore> {
+        let temp = tempfile::tempdir().unwrap();
+        Arc::new(SettingsStore::open(temp.path().join("settings.toml")))
+    }
+
     #[tokio::test]
     async fn discovery_is_unsupported_for_llmsim() {
         // The offline simulator has no models API; discovery must signal
         // "unsupported" (not error) so callers keep their curated lists.
-        let result = discover_provider_models(&ProviderChoice::Sim, &Settings::default())
-            .await
-            .expect("llmsim discovery should not error");
+        let result =
+            discover_provider_models(&ProviderChoice::Sim, &Settings::default(), &test_store())
+                .await
+                .expect("llmsim discovery should not error");
         assert!(result.is_none());
     }
 
@@ -729,7 +779,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             reasoning_effort: None,
         };
-        let models = discover_provider_models(&provider, &Settings::default())
+        let models = discover_provider_models(&provider, &Settings::default(), &test_store())
             .await
             .expect("fallback discovery should succeed")
             .expect("openai-compatible endpoint lists models");
@@ -772,7 +822,7 @@ mod tests {
             return;
         };
         let provider = ProviderChoice::default_for_provider_name("openai").unwrap();
-        let models = discover_provider_models(&provider, &Settings::default())
+        let models = discover_provider_models(&provider, &Settings::default(), &test_store())
             .await
             .expect("openai discovery should succeed")
             .expect("openai supports model listing");
@@ -795,7 +845,7 @@ mod tests {
             return;
         };
         let provider = ProviderChoice::default_for_provider_name("openrouter").unwrap();
-        let models = discover_provider_models(&provider, &Settings::default())
+        let models = discover_provider_models(&provider, &Settings::default(), &test_store())
             .await
             .expect("openrouter discovery should succeed")
             .expect("openrouter supports model listing");
@@ -816,7 +866,7 @@ mod tests {
             return;
         }
         let choice = ProviderChoice::default_for_provider_name("codex").unwrap();
-        let discovered = discover_provider_models(&choice, &Settings::default())
+        let discovered = discover_provider_models(&choice, &Settings::default(), &test_store())
             .await
             .expect("codex discovery without login should not error");
         assert!(discovered.is_none());

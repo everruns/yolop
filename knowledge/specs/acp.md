@@ -113,6 +113,17 @@ reauthentication.
 
 ### Local setup page (on by default)
 
+Use `/setup web` to request the loopback page explicitly. The editor gets the
+link before the browser launch. The protocol still accepts `local_setup_page`.
+The terminal and `yolop setup web` share the page. An invalid form must not
+persist a partial credential, endpoint or selection. Saving credentials alone
+does not test inference.
+
+`/provider`, `/login`, `/logout` and `/model` are local commands in both
+protocol versions. A named logout clears only that provider. The protocol's
+global logout covers both browser logins. Environment credentials remain.
+
+
 Stable ACP has no secure input surface: the client owns every field, and the
 only agent-initiated ask is a permission request, a fixed option list that
 Yolop does not use.

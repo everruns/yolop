@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use everruns_contracts::typed_id::SessionId as RuntimeSessionId;
 use everruns_core::ContentPart;
 use everruns_core::builtins::ask_user::AskUser;
-use everruns_core::command::{CommandDescriptor, CommandSource};
+use everruns_core::command::{CommandArg, CommandDescriptor, CommandSource};
 use everruns_core::{InputMessage, ScopedMcpServers};
 use everruns_core::{McpServerTransportType, ScopedMcpServer};
 use futures::{AsyncBufReadExt, AsyncWriteExt};
@@ -812,6 +812,7 @@ fn register_session<F: RuntimeFactory>(
     let acp_id = built.handles.session_id.to_string();
     let mut commands = built.startup.capability_commands.clone();
     let skill_commands = built.startup.skill_commands;
+    add_model_command(&mut commands);
     commands.extend(skill_commands.clone());
     let task_registry = built.task_registry.clone();
     let session = Arc::new(Session {
@@ -1321,6 +1322,26 @@ async fn respond_prompt<F: RuntimeFactory>(
     }
 }
 
+fn add_model_command(commands: &mut Vec<CommandDescriptor>) {
+    if commands.iter().any(|c| c.name == "setup") && !commands.iter().any(|c| c.name == "model") {
+        commands.push(CommandDescriptor {
+            name: "model".into(),
+            description:
+                "List or select models. Use add, remove, move, search or test (paid ping).".into(),
+            source: CommandSource::System,
+            args: vec![CommandArg {
+                name: "action".into(),
+                description: "Menu action or model reference".into(),
+                required: false,
+                suggestions: ["list", "search", "add", "move", "remove", "test"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            }],
+        });
+    }
+}
+
 fn available_commands(commands: &[CommandDescriptor]) -> Vec<AvailableCommand> {
     commands
         .iter()
@@ -1461,7 +1482,7 @@ fn setup_token_guidance<F: RuntimeFactory>(server: &Server<F>) -> &'static str {
         .iter()
         .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
     if setup_page_offered {
-        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; run `/setup login` to open the local setup page instead"
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; open `/setup web` or use `/setup login`"
     } else {
         "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
     }
@@ -1476,8 +1497,13 @@ async fn run_slash_command<F: RuntimeFactory>(
     let name = command.name;
     let args = command.args;
     let title = command.title;
-    if name == "setup"
-        && let Some(stop_reason) = run_setup_login(server, &peer, &session, &args).await
+    let login_args = if name == "login" {
+        format!("login {args}")
+    } else {
+        args.clone()
+    };
+    if matches!(name.as_str(), "setup" | "login")
+        && let Some(stop_reason) = run_setup_login(server, &peer, &session, &login_args).await
     {
         return stop_reason;
     }
@@ -1537,12 +1563,21 @@ async fn run_slash_command<F: RuntimeFactory>(
                 ),
             );
 
+            let menu_args = (name == "model").then(|| format!("menu {args}"));
             let (success, message, raw_output) = match session
                 .handles
                 .session
                 .run_command(
-                    &descriptor.name,
-                    (!args.is_empty()).then_some(args.as_str()),
+                    if name == "model" {
+                        "setup"
+                    } else {
+                        &descriptor.name
+                    },
+                    if name == "model" {
+                        menu_args.as_deref()
+                    } else {
+                        (!args.is_empty()).then_some(args.as_str())
+                    },
                 )
                 .await
             {
@@ -1575,7 +1610,13 @@ async fn run_slash_command<F: RuntimeFactory>(
                 )),
             );
             refresh_available_commands(&peer, &session).await;
-            emit_config_options(&peer, &session).await;
+            if matches!(name.as_str(), "model" | "logout" | "provider" | "setup") {
+                for open in server.sessions() {
+                    emit_config_options(&peer, &open).await;
+                }
+            } else {
+                emit_config_options(&peer, &session).await;
+            }
             StopReason::EndTurn
         }
         CommandSource::Skill => {
@@ -1609,6 +1650,11 @@ fn select_setup_auth_method(
         let browser = format!("{id}_browser");
         if !available.iter().any(|method| method == id) && available.contains(&browser) {
             return Ok(Some(browser));
+        }
+        if crate::runtime::SUPPORTED_PROVIDERS.contains(&id)
+            && available.iter().any(|m| m == super::SETUP_PAGE_AUTH_METHOD)
+        {
+            return Ok(Some(super::SETUP_PAGE_AUTH_METHOD.into()));
         }
         return available
             .contains(&id.to_string())
@@ -1648,6 +1694,7 @@ async fn run_setup_login<F: RuntimeFactory>(
     let mut parts = args.split_whitespace();
     let (requested, device) = match parts.next() {
         None => (None, false),
+        Some("web") => (Some(super::SETUP_PAGE_AUTH_METHOD), false),
         Some("login" | "reauthenticate") => {
             let rest = parts.collect::<Vec<_>>();
             let device = rest.contains(&"--device");
@@ -1673,6 +1720,19 @@ async fn run_setup_login<F: RuntimeFactory>(
         return Some(run_codex_device_login(server, peer, session).await);
     }
     let methods = server.factory.auth_methods();
+    if requested == Some(super::SETUP_PAGE_AUTH_METHOD)
+        && !methods
+            .iter()
+            .any(|m| m.id().to_string() == super::SETUP_PAGE_AUTH_METHOD)
+    {
+        peer.session_update(
+            &session.acp_id,
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(
+                "Web setup is disabled for this editor. Run `yolop setup web` in a terminal.",
+            )),
+        );
+        return Some(StopReason::EndTurn);
+    }
     if methods.is_empty() {
         return None;
     }
@@ -1702,6 +1762,16 @@ async fn run_setup_login<F: RuntimeFactory>(
             }
         };
 
+    if method_id == super::SETUP_PAGE_AUTH_METHOD
+        && let Some(url) = server.factory.setup_page_url().await
+    {
+        peer.session_update(
+            &session.acp_id,
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
+                "Open local setup: {url}"
+            ))),
+        );
+    }
     let tool_call_id = start_setup_login_call(peer, session, json!(method_id), "/setup login");
     let result = server.factory.authenticate(&method_id).await;
     finish_setup_login_call(server, peer, session, tool_call_id, result).await;
@@ -1907,6 +1977,7 @@ async fn refresh_available_commands(peer: &Arc<Peer>, session: &Arc<Session>) {
     match session.handles.session.commands().await {
         Ok(commands) => {
             let mut commands = crate::runtime::session::command_descriptors(commands);
+            add_model_command(&mut commands);
             commands.extend(session.skill_commands.clone());
             *session.commands.lock().unwrap() = commands.clone();
             notify_available_commands(peer, &session.acp_id, &commands);
@@ -2130,7 +2201,7 @@ async fn run_prompt_once(
                     peer.session_update(
                         &acp_id,
                         SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
-                            "turn error: {}",
+                            "\n\nturn error: {}\n\n",
                             crate::runtime::session::turn_failure_message(error)
                         ))),
                     );

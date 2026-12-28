@@ -129,7 +129,7 @@ fn command_descriptors() -> Vec<CommandDescriptor> {
         ),
         cmd(
             "model",
-            "show the current model or open the model picker",
+            "open the model picker or manage the menu with add, remove, move, search, test (paid)",
             &[opt("id", "Model ID to select; omit to open the picker.")],
         ),
         cmd(

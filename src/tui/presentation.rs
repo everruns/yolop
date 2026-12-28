@@ -175,6 +175,7 @@ pub(crate) struct StatusField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatusAction {
     ToggleLayout,
+    OpenProvider,
     OpenModel,
     OpenEffort,
     OpenBackground,
@@ -345,7 +346,11 @@ impl PresentationState {
                 title: "Runtime",
                 fields: vec![
                     status_value_action("[collapse ↑]", StatusAction::ToggleLayout),
-                    status_field("provider", self.provider_name.clone()),
+                    status_field_action(
+                        "provider",
+                        self.provider_name.clone(),
+                        StatusAction::OpenProvider,
+                    ),
                     status_field_action("model", self.model_id.clone(), StatusAction::OpenModel),
                     status_field_action("effort", effort_label(self), StatusAction::OpenEffort),
                     status_field("approval", self.approval_mode.clone()),
@@ -429,7 +434,11 @@ fn expanded_status_lines(state: &PresentationState) -> Vec<StatusLine> {
         StatusLine {
             fields: vec![
                 status_value_action("[collapse ↑]", StatusAction::ToggleLayout),
-                status_field("provider", state.provider_name.clone()),
+                status_field_action(
+                    "provider",
+                    state.provider_name.clone(),
+                    StatusAction::OpenProvider,
+                ),
                 status_field_action("model", state.model_id.clone(), StatusAction::OpenModel),
             ],
         },
@@ -481,7 +490,7 @@ fn status_contributions(state: &PresentationState) -> Vec<Vec<StatusField>> {
     let mut groups = vec![
         vec![
             status_value_action(toggle_label, StatusAction::ToggleLayout),
-            status_value(state.provider_name.clone()),
+            status_value_action(state.provider_name.clone(), StatusAction::OpenProvider),
             status_value_action(state.model_id.clone(), StatusAction::OpenModel),
         ],
         vec![
@@ -828,6 +837,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Runtime", "Session", "Workspace"]
         );
+        assert!(sections[0].fields.iter().any(|field| {
+            field.label == Some("provider") && field.action == Some(StatusAction::OpenProvider)
+        }));
         assert!(sections[0].fields.iter().any(|field| {
             field.label == Some("model") && field.action == Some(StatusAction::OpenModel)
         }));

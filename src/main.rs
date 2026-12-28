@@ -1142,6 +1142,7 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         capabilities::model_discovery::reconcile_provider_with_catalog(
             provider,
             &snapshot,
+            &settings,
             cli.model.is_some(),
         )
         .await?;
