@@ -33,9 +33,9 @@ pub struct YolopHosting {
     pub platform: Arc<super::engine_platform::PlatformServices>,
 }
 impl YolopHosting {
-    fn upgrade_harness(&self, binding: &mut SessionBinding) {
+    fn upgrade_harness(&self, binding: &mut SessionBinding) -> bool {
         let Some((original, upgraded)) = &self.capability_migration else {
-            return;
+            return false;
         };
         // Only the exact capability list from this build's descriptor may
         // change. The engine still checks every other field for equality.
@@ -47,7 +47,25 @@ impl YolopHosting {
             && caps == original
         {
             caps.clone_from(upgraded);
+            return true;
         }
+        false
+    }
+
+    pub(super) async fn retry_upgraded_session(
+        &self,
+        engine: &everruns::Engine,
+        session: SessionId,
+    ) -> Result<()> {
+        let mut status = self.native.status(session).await?;
+        if status.suspended
+            && status.suspension_reason.as_deref() == Some("retained_configuration_unavailable")
+            && self.upgrade_harness(&mut status.binding)
+        {
+            // Let the engine verify the whole upgraded binding before retrying.
+            engine.retry_session(session, uuid::Uuid::new_v4()).await?;
+        }
+        Ok(())
     }
 
     fn enrich(&self, mut backends: HostBackends) -> HostBackends {
@@ -80,7 +98,18 @@ impl YolopHosting {
 }
 #[async_trait]
 impl SessionHosting for YolopHosting {
-    async fn command(&self, session: SessionId, command: SessionCommand) -> Result<Value> {
+    async fn command(&self, session: SessionId, mut command: SessionCommand) -> Result<Value> {
+        // The authority compares the immutable stored binding atomically.
+        // Translate only an exact echo of the engine's upgraded view.
+        if let SessionCommand::RetryExecution { binding, .. } = &mut command
+            && self.capability_migration.is_some()
+        {
+            let stored = self.native.status(session).await?.binding;
+            let mut view = stored.clone();
+            if self.upgrade_harness(&mut view) && *binding == serde_json::json!(view) {
+                *binding = serde_json::json!(stored);
+            }
+        }
         self.native.command(session, command).await
     }
     async fn query_snapshot(&self, session: SessionId) -> Result<SessionQuerySnapshot> {

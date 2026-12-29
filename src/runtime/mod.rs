@@ -5373,6 +5373,10 @@ pub async fn build_with_options(
     // Sessions retained while yolop still had hard approval gates name them;
     // approval is soft only now, so they resume without.
     native_capabilities.retain(|cap| !RETIRED_GATE_CAPABILITY_IDS.contains(&cap.id()));
+    for capability in &native_capabilities {
+        native_harness = native_harness.capability(capability.clone());
+    }
+    let native_harness = native_harness.build()?;
     // Apply exactly the same upgrade to the retained harness at all
     // compatibility checks. Keep the original descriptor and database intact.
     let capability_migration = behavior_binding
@@ -5392,7 +5396,7 @@ pub async fn build_with_options(
             })
         })
         .and_then(|original| {
-            let upgraded = serde_json::json!(native_capabilities);
+            let upgraded = serde_json::json!(native_harness.capabilities());
             (original != &upgraded).then(|| (original.clone(), upgraded))
         });
     let hosting = engine_hosting::YolopHosting {
@@ -5434,9 +5438,6 @@ pub async fn build_with_options(
             engine.register_shared_capability(capability.clone())?;
         }
     }
-    for capability in &native_capabilities {
-        native_harness = native_harness.capability(capability.clone());
-    }
     let mut native_agent = native_agent;
     for (name, directory) in crate::capabilities::memory::prepare_stores(
         settings.path(),
@@ -5451,10 +5452,13 @@ pub async fn build_with_options(
     engine.register_agent_with_environment(
         engine_build.clone(),
         native_agent,
-        Some(native_harness.build()?),
+        Some(native_harness),
         "yolop.workspace.v1",
         engine_workspace::YolopEnvironment::new(session_id, files.clone())?,
     )?;
+    if hosting.capability_migration.is_some() {
+        hosting.retry_upgraded_session(&engine, session_id).await?;
+    }
     let creation_metadata = serde_json::json!({
         "parent_session_id": thread_coordinator,
         "yolop_build": { "instructions": instructions, "model": selection.clone(), "capabilities": native_capabilities },
