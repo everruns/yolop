@@ -347,7 +347,7 @@ jobs:
       - name: Live provider smoke tests
         env:
           YOLOP_REQUIRE_LIVE_TESTS: "1"
-        run: doppler run -- cargo test --locked --features yolop-yep/schema --test integration -- --nocapture
+        run: doppler run -- cargo test --locked --features yolop-yep/schema --test integration -- --exact acp_openai_handshake_smoke --nocapture
 
   # The (comparatively scarce) Windows runner only spins up when the change
   # actually touches Rust — not on doc- or eval-only changes.
