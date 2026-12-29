@@ -709,6 +709,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_legacy_harness_with_disconnected_codex_and_explicit_replacement() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(data.path().join("settings.toml")));
+        let build = |session| {
+            build_with_options(
+                workspace.path().into(),
+                ProviderChoice::Sim,
+                session,
+                data.path().into(),
+                settings.clone(),
+                BuildOptions::default(),
+            )
+        };
+        let built = build(None).await.unwrap();
+        let id = built.handles.session_id;
+        let path = built.startup.session_database_path.clone();
+        drop(built);
+
+        // Reproduce a pre-migration session without installing old binaries.
+        let db = rusqlite::Connection::open(path).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT control FROM framework_authority WHERE session=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut control: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let binding = &mut control["binding"];
+        binding["metadata"]["yolop_build"]["model"] =
+            serde_json::json!({"provider":"openai-codex","model":"gpt-5.4"});
+        let mut caps = binding["harness"]["capabilities"].clone();
+        let entries = caps.as_array_mut().unwrap();
+        entries
+            .iter_mut()
+            .find(|cap| cap["ref"] == "agent_memory")
+            .unwrap()["ref"] = "memory".into();
+        entries[0]["config"] = serde_json::Value::Null;
+        entries.push(serde_json::json!({"ref":"tool_approval","config":{}}));
+        binding["harness"]["capabilities"] = caps.clone();
+        binding["metadata"]["yolop_build"]["capabilities"] = caps;
+        db.execute(
+            "UPDATE framework_authority SET control=? WHERE session=?",
+            [control.to_string(), id.to_string()],
+        )
+        .unwrap();
+        drop(db);
+
+        let resumed = build(Some(id)).await.unwrap();
+        assert_eq!(resumed.handles.session_id, id);
+        let turn = resumed
+            .handles
+            .run_checkpointed_turn(resumed.model.input_message("follow up"))
+            .await
+            .unwrap();
+        assert!(turn.success, "{turn:?}");
+        let saved = resumed
+            .handles
+            .host
+            .profile
+            .native
+            .status(id)
+            .await
+            .unwrap()
+            .binding;
+        assert_eq!(
+            saved.harness.as_ref().unwrap(),
+            &control["binding"]["harness"]
+        );
+    }
+
+    #[tokio::test]
     async fn native_resume_bootstraps_transcript_without_jsonl_export() {
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();

@@ -86,6 +86,11 @@ process's workspace. Coordination threads belong to their separate hosts.
 Unknown builds and unavailable capabilities fail visibly, without fallback.
 The root binding retains its behavior descriptor and compatibility build ID;
 a descendant resolves that descriptor through its parent bindings.
+For older sessions, registration, queries, status and activation use the same capability
+upgrades in memory. Yolop normalizes empty configuration, renames legacy memory
+and removes retired approval gates only when the saved harness list matches
+the retained descriptor. The saved binding stays intact. Other harness and
+environment differences still block resume.
 
 Canonical events stay in `engine.sqlite`; no continuous `events.jsonl` export
 is written. Search and offline replay stream the full raw journal from a
