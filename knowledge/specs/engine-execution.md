@@ -90,9 +90,11 @@ For older sessions, registration, queries, status and activation use the same
 capability upgrades in memory. Yolop normalizes empty configuration, resolves
 legacy names including memory and subagents, and removes retired approval
 gates only when the saved harness list matches the retained descriptor.
-On reopen, a session suspended for unavailable configuration can retry after
-the engine verifies the upgraded binding. The authority checks the original
-binding and keeps it intact. Other harness and environment differences still
+Only the session explicitly reopened can retry a suspension for unavailable
+configuration, after the engine verifies the upgraded binding. Opening a
+parent does not retry suspended children, or vice versa. Reopen each affected
+thread separately. The authority checks the original binding and keeps it
+intact. Other harness and environment differences still
 block resume. Suspensions for uncertain effects require reconciliation.
 
 Canonical events stay in `engine.sqlite`; no continuous `events.jsonl` export
