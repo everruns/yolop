@@ -83,4 +83,5 @@ environment Yolop runs in provide enforcement. See
 [Shell isolation](./sandboxing/sandboxing.md).
 
 Some MCP servers mark a tool as needing a person's confirmation on every call.
-Yolop does not enforce that mark. Use a hook if such a tool must be blocked.
+Yolop tells the model to ask you in chat before it calls such a tool, but does
+not block the call. Use a hook if the tool must be blocked.

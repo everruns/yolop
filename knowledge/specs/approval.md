@@ -24,9 +24,10 @@ Decision (owner, 2026-12-30): Everruns' `permissions` capability stays out too.
 It lets an agent ask for something it may not do yet and pauses the turn on a
 card (once, for this chat, always, or no). Yolop registers no such gate and
 offers no `request_permission` tool; naming `permissions` in `settings.toml` is
-skipped with a log warning. A permission a tool declares, including an MCP
-server's `anthropic/requiresUserInteraction`, is therefore not enforced: asking
-first is up to soft approval.
+skipped with a log warning. The engine refuses a tool that declares a
+permission when nothing decides it, so the `yolop` capability decides: the call
+runs, and the tool's description tells the model to ask in chat first. That
+covers MCP tools a server marks `anthropic/requiresUserInteraction`.
 
 ## Why
 

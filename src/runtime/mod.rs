@@ -30,36 +30,6 @@ use crate::capabilities::memory::{
 };
 use crate::capabilities::yolop::{YOLOP_CAPABILITY_ID, YolopCapability};
 
-/// Capabilities Yolop never runs, wherever they are named (a retained session
-/// or settings.toml).
-///
-/// Hard gates: the memory gate, the ACP tool gate, and upstream's
-/// `permissions`, which pauses a turn on a card. Yolop has no such card and its
-/// approval is soft only (owner, 2026-12-15 and 2026-12-30).
-///
-/// `e2b` is gone upstream (everruns#6174). Without this, a settings.toml that
-/// still enables it would keep Yolop from starting.
-const DROPPED_CAPABILITY_IDS: &[&str] = &[
-    "yolop_memory_approval",
-    "tool_approval",
-    everruns_contracts::permissions::PERMISSIONS_CAPABILITY_ID,
-    "e2b",
-];
-
-/// Remove [`DROPPED_CAPABILITY_IDS`] from what a session asks for.
-fn drop_unsupported_capabilities(capabilities: &mut Vec<CapabilityRef>) {
-    capabilities.retain(|cap| {
-        let dropped = DROPPED_CAPABILITY_IDS.contains(&cap.id());
-        if dropped {
-            tracing::warn!(
-                capability = cap.id(),
-                "capability is not supported, skipped"
-            );
-        }
-        !dropped
-    });
-}
-
 use crate::capabilities::{
     AGENT_COMMANDS_CAPABILITY_ID, AST_GREP_CAPABILITY_ID, ATTRIBUTION_CAPABILITY_ID,
     AgentCommandsCapability, AstEditCapability, AstGrepCapability, AttributionCapability,
@@ -78,7 +48,9 @@ use crate::capabilities::{
     WORKTREE_CAPABILITY_ID, WorktreeCapability, coordination_project_id, inherited_launch_args,
     process_thread_launcher,
 };
-use crate::config::capability_settings::apply_capability_settings;
+use crate::config::capability_settings::{
+    apply_capability_settings, drop_unsupported_capabilities,
+};
 use crate::config::mcp::McpConfigStore;
 use crate::config::{Settings, SettingsStore};
 use crate::connectors::{
@@ -7895,7 +7867,7 @@ mod tests {
         let path = sessions.path().join("settings.toml");
         std::fs::write(
             &path,
-            DROPPED_CAPABILITY_IDS
+            crate::config::capability_settings::DROPPED_CAPABILITY_IDS
                 .iter()
                 .chain(&["ast_edit"])
                 .map(|id| format!("[[capabilities]]\nref = \"{id}\"\n"))
