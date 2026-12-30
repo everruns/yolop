@@ -489,10 +489,11 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bashkit"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de1cedd18c449752757deca19ac130f4bfd1bcd2fd7d8b70e5d5428f0a8e8876"
+checksum = "cfb507ef06a6d7faac0fead67d6dcb3760e92169a5c71e5ce10f1036f7c03558"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "base64 0.23.1",
  "bashkit-cpython-wasm",
@@ -503,9 +504,8 @@ dependencies = [
  "bytes",
  "bzip2",
  "chrono",
- "chrono-tz",
  "clap",
- "fancy-regex 0.21.0",
+ "fancy-regex 0.22.0",
  "flate2",
  "foldhash 0.2.0",
  "futures-core",
@@ -516,6 +516,9 @@ dependencies = [
  "indexmap 2.15.0",
  "jaq-core",
  "jaq-std",
+ "jiff 0.2.46",
+ "jiff-tzdb 1.0.0",
+ "libm",
  "md-5",
  "num-bigint",
  "num-traits",
@@ -536,14 +539,16 @@ dependencies = [
  "tower",
  "unit-prefix",
  "url",
+ "urlencoding",
  "wasmtime",
+ "webpki-root-certs",
 ]
 
 [[package]]
 name = "bashkit-cpython-wasm"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "176ed4ffe1bb58cfbc33961b60dc5e7d6a46819b363dfc22989ccb6dfbeee281"
+checksum = "2eed763c870c45c46c387659410c904ac9a774a289b63cc3ca88b7b730a84552"
 dependencies = [
  "lzma-rs",
  "wasmtime",
@@ -1817,7 +1822,7 @@ dependencies = [
 [[package]]
 name = "everruns"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1848,7 +1853,7 @@ dependencies = [
 [[package]]
 name = "everruns-ard"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "async-trait",
  "everruns-contracts",
@@ -1863,7 +1868,7 @@ dependencies = [
 [[package]]
 name = "everruns-capabilities"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1888,7 +1893,7 @@ dependencies = [
 [[package]]
 name = "everruns-cli-contract"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "clap",
  "serde",
@@ -1898,7 +1903,7 @@ dependencies = [
 [[package]]
 name = "everruns-coding"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -1938,7 +1943,7 @@ dependencies = [
 [[package]]
 name = "everruns-contracts"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1984,7 +1989,7 @@ dependencies = [
 [[package]]
 name = "everruns-core"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2022,7 +2027,7 @@ dependencies = [
 [[package]]
 name = "everruns-drivers"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2048,7 +2053,7 @@ dependencies = [
 [[package]]
 name = "everruns-integrations"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2094,7 +2099,7 @@ dependencies = [
 [[package]]
 name = "everruns-integrations-experimental"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "async-trait",
  "everruns-contracts",
@@ -2106,7 +2111,7 @@ dependencies = [
 [[package]]
 name = "everruns-llmsim"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#2ff4b0c71a8a3ed8df5c07c395a8a885ce28516f"
+source = "git+https://github.com/everruns/everruns?branch=main#71a402d2ea6f61ff83925e71878800b5a8532bf9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2146,6 +2151,17 @@ name = "fancy-regex"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -3225,15 +3241,8 @@ version = "3.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56b378d4f7587d332111a92608348db6d6b9b8f7cb5ee1d2bd162ec715d7c5bf"
 dependencies = [
- "aho-corasick",
- "base64 0.22.1",
  "bstr",
  "jaq-core",
- "jiff 0.2.46",
- "libm",
- "log",
- "regex-bites",
- "urlencoding",
 ]
 
 [[package]]
@@ -5220,12 +5229,6 @@ dependencies = [
  "memchr",
  "regex-syntax",
 ]
-
-[[package]]
-name = "regex-bites"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6a15a2fa0bfda9361941c45550896ae87b15cc6c8c939ea350079670332e211"
 
 [[package]]
 name = "regex-syntax"
