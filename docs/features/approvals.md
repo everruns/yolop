@@ -81,3 +81,6 @@ but it does not mechanically block a tool call. For deterministic enforcement,
 use hooks. Soft approval is for judgement and workflow; hooks and the
 environment Yolop runs in provide enforcement. See
 [Shell isolation](./sandboxing/sandboxing.md).
+
+Some MCP servers mark a tool as needing a person's confirmation on every call.
+Yolop does not enforce that mark. Use a hook if such a tool must be blocked.

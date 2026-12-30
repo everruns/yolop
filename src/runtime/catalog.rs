@@ -39,7 +39,6 @@ pub(super) fn register_session_independent(capabilities: &mut CapabilityRegistry
     capabilities.register(crate::capabilities::NarratedBackgroundExecutionCapability::new());
     capabilities.register(SessionStorageCapability);
     capabilities.register(DaytonaCapability);
-    capabilities.register(E2BCapability);
     capabilities.register(UserHooksCapability);
     capabilities.register(DuckDuckGoCapability);
     capabilities.register(WebSearchCapability::from_env());

@@ -112,7 +112,7 @@ everruns-llmsim = { git = "https://github.com/everruns/everruns", branch = "main
 # Language servers, structural search and repository maps. Shared with the
 # hosted coding harness; `local` works on this machine's disk.
 everruns-coding = { git = "https://github.com/everruns/everruns", branch = "main", features = ["local"] }
-everruns-integrations = { git = "https://github.com/everruns/everruns", branch = "main", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona", "e2b"] }
+everruns-integrations = { git = "https://github.com/everruns/everruns", branch = "main", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
 futures = "0.3"
 html-escape = "0.3"

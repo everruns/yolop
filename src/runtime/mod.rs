@@ -30,9 +30,36 @@ use crate::capabilities::memory::{
 };
 use crate::capabilities::yolop::{YOLOP_CAPABILITY_ID, YolopCapability};
 
-/// Hard approval gates earlier sessions retained: the memory gate and the
-/// ACP tool gate. Yolop's approval is soft only.
-const RETIRED_GATE_CAPABILITY_IDS: &[&str] = &["yolop_memory_approval", "tool_approval"];
+/// Capabilities Yolop never runs, wherever they are named (a retained session
+/// or settings.toml).
+///
+/// Hard gates: the memory gate, the ACP tool gate, and upstream's
+/// `permissions`, which pauses a turn on a card. Yolop has no such card and its
+/// approval is soft only (owner, 2026-12-15 and 2026-12-30).
+///
+/// `e2b` is gone upstream (everruns#6174). Without this, a settings.toml that
+/// still enables it would keep Yolop from starting.
+const DROPPED_CAPABILITY_IDS: &[&str] = &[
+    "yolop_memory_approval",
+    "tool_approval",
+    everruns_contracts::permissions::PERMISSIONS_CAPABILITY_ID,
+    "e2b",
+];
+
+/// Remove [`DROPPED_CAPABILITY_IDS`] from what a session asks for.
+fn drop_unsupported_capabilities(capabilities: &mut Vec<CapabilityRef>) {
+    capabilities.retain(|cap| {
+        let dropped = DROPPED_CAPABILITY_IDS.contains(&cap.id());
+        if dropped {
+            tracing::warn!(
+                capability = cap.id(),
+                "capability is not supported, skipped"
+            );
+        }
+        !dropped
+    });
+}
+
 use crate::capabilities::{
     AGENT_COMMANDS_CAPABILITY_ID, AST_GREP_CAPABILITY_ID, ATTRIBUTION_CAPABILITY_ID,
     AgentCommandsCapability, AstEditCapability, AstGrepCapability, AttributionCapability,
@@ -111,7 +138,6 @@ use everruns_core::{
 };
 use everruns_integrations::daytona::DaytonaCapability;
 use everruns_integrations::duckduckgo::DuckDuckGoCapability;
-use everruns_integrations::e2b::E2BCapability;
 use everruns_integrations::filesystem::{FileSystemCapability, SESSION_FILE_SYSTEM_CAPABILITY_ID};
 use everruns_integrations::web_fetch::{WEB_FETCH_CAPABILITY_ID, WebFetchCapability};
 use everruns_integrations::web_search::{WEB_SEARCH_CAPABILITY_ID, WebSearchCapability};
@@ -2926,7 +2952,6 @@ fn reasoning_effort_value(value: &ReasoningEffort) -> Option<String> {
 // them here so the harness wiring references a single named source of truth
 // instead of scattering string literals.
 pub(crate) const DAYTONA_CAPABILITY_ID: &str = "daytona";
-pub(crate) const E2B_CAPABILITY_ID: &str = "e2b";
 pub(crate) const COMPACTION_BUDGET_PERCENT: u8 = 85;
 
 fn default_coding_harness_capabilities(client_commands: bool) -> Vec<CapabilityRef> {
@@ -3053,10 +3078,8 @@ pub(crate) fn coding_harness_defaults(client_commands: bool) -> Vec<CapabilityRe
 /// one row, resolved transitively below — rather than hand-written per-pair
 /// checks. IDs are constants so a typo or an upstream rename is a compile error,
 /// not a silently dropped dependency.
-const HARNESS_CAPABILITY_DEPENDENCIES: &[(&str, &[&str])] = &[
-    (DAYTONA_CAPABILITY_ID, &[SESSION_STORAGE_CAPABILITY_ID]),
-    (E2B_CAPABILITY_ID, &[SESSION_STORAGE_CAPABILITY_ID]),
-];
+const HARNESS_CAPABILITY_DEPENDENCIES: &[(&str, &[&str])] =
+    &[(DAYTONA_CAPABILITY_ID, &[SESSION_STORAGE_CAPABILITY_ID])];
 
 /// Append any capabilities that enabled ones depend on (e.g. `daytona` pulls in
 /// `session_storage`), closing the set against the production
@@ -4600,7 +4623,6 @@ pub async fn build_with_options(
     //   * duckduckgo          - DuckDuckGo Instant Answer lookup (`duckduckgo_instant_answer`), opt-in
     //   * session_storage      — session kv/secret store (Daytona dependency)
     //   * daytona              — remote cloud sandboxes (`daytona_*` tools)
-    //   * e2b                  — remote cloud sandboxes (`e2b_*` tools)
     //   * connectors           — connect/disconnect sandbox backends
     //   * user_hooks           — executes user-authored hook specs loaded from
     //                            global/workspace hook config
@@ -5408,9 +5430,7 @@ pub async fn build_with_options(
             *cap = CapabilityRef::with_config(AGENT_MEMORY_CAPABILITY_ID, serde_json::json!({}));
         }
     }
-    // Sessions retained while yolop still had hard approval gates name them;
-    // approval is soft only now, so they resume without.
-    native_capabilities.retain(|cap| !RETIRED_GATE_CAPABILITY_IDS.contains(&cap.id()));
+    drop_unsupported_capabilities(&mut native_capabilities);
     for capability in &native_capabilities {
         native_harness = native_harness.capability(capability.clone());
     }
@@ -7866,25 +7886,44 @@ mod tests {
         );
     }
 
-    #[test]
-    fn harness_applies_e2b_from_settings() {
-        use crate::config::capability_settings::CapabilityOverride;
+    /// A settings.toml that names a capability Yolop does not run (a card-based
+    /// gate, or `e2b`, which upstream retired) still starts, without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsupported_capabilities_in_settings_are_skipped() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let sessions = tempfile::tempdir().expect("sessions");
+        let path = sessions.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            DROPPED_CAPABILITY_IDS
+                .iter()
+                .chain(&["ast_edit"])
+                .map(|id| format!("[[capabilities]]\nref = \"{id}\"\n"))
+                .collect::<String>(),
+        )
+        .expect("write settings");
 
-        let mut settings = Settings::default();
-        settings.capabilities.push(CapabilityOverride {
-            capability_ref: E2B_CAPABILITY_ID.to_string(),
-            enabled: Some(true),
-            append: false,
-            config: serde_json::json!({}),
-        });
-        let ids = coding_harness_capabilities(false, None, &settings);
+        let built = build_with_options(
+            workspace.path().to_path_buf(),
+            ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            Arc::new(SettingsStore::open(path)),
+            BuildOptions::default(),
+        )
+        .await
+        .expect("a retired capability must not keep Yolop from starting");
+
+        let tools = &built.startup.tool_names;
         assert!(
-            ids.iter()
-                .any(|cap| cap.capability_id() == E2B_CAPABILITY_ID)
+            tools.iter().any(|tool| tool == "ast_edit"),
+            "the rest of settings.toml still applies: {tools:?}"
         );
         assert!(
-            ids.iter()
-                .any(|cap| cap.capability_id() == SESSION_STORAGE_CAPABILITY_ID)
+            !tools
+                .iter()
+                .any(|tool| tool == "request_permission" || tool.starts_with("e2b_")),
+            "{tools:?}"
         );
     }
 
