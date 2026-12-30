@@ -16,7 +16,7 @@ locally, should run in an isolated remote environment instead. [Daytona](https:/
 sandboxes; upstream ships the integration as `everruns-integrations-daytona`.
 
 Connectors are yolop's generic credential layer for those backends. The same
-interface can register additional sandbox providers (E2B, etc.) without
+interface can register additional sandbox providers without
 rewriting host wiring.
 
 ## What
