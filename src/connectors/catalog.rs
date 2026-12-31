@@ -1,7 +1,7 @@
 //! Registry of available connector providers.
 //!
 //! Yolop registers upstream [`Connector`] implementations here. The
-//! catalog is the single place new sandbox backends (E2B, etc.) plug in.
+//! catalog is the single place new sandbox backends plug in.
 
 use everruns_capabilities::{Connector, ConnectorRegistry, ConnectorValidation};
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ impl ConnectionCatalog {
         Self::builder().build()
     }
 
-    /// Register an additional connector provider (e.g. future E2B integration).
+    /// Register an additional connector provider.
     pub fn builder() -> ConnectionCatalogBuilder {
         ConnectionCatalogBuilder {
             providers: ConnectorRegistry::new(),

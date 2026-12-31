@@ -1,8 +1,8 @@
 //! Generic connector (user connection) support for yolop.
 //!
 //! Connectors wrap upstream [`everruns_capabilities::connector::Connector`]
-//! implementations so sandbox and integration capabilities (Daytona today;
-//! E2B and others later) can resolve credentials lazily at tool time through
+//! implementations so sandbox and integration capabilities (Daytona today)
+//! can resolve credentials lazily at tool time through
 //! [`YolopConnectionResolver`].
 
 mod capability;

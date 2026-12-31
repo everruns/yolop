@@ -1,5 +1,11 @@
 # Knowledge Log
 
+## 2026-12-30, Permission cards stay out of Yolop
+
+- [Approval](specs/approval.md): Everruns' `permissions` capability is not
+  adopted; Yolop keeps asking in chat only.
+- [Connectors](specs/connectors.md): E2B is gone upstream, Daytona stays.
+
 ## 2026-12-29, Reopen older Yolop conversations
 
 - [Engine execution](specs/engine-execution.md) covers capability upgrades and retry of sessions suspended by a previous incompatible executor.
