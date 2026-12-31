@@ -255,6 +255,36 @@ fn json_to_toml(value: &Value) -> TomlValue {
     }
 }
 
+/// Capabilities Yolop never runs, wherever they are named (a retained session
+/// or settings.toml).
+///
+/// Hard gates: the memory gate, the ACP tool gate, and upstream's
+/// `permissions`, which pauses a turn on a card. Yolop has no such card and its
+/// approval is soft only (owner, 2026-12-15 and 2026-12-30).
+///
+/// `e2b` is gone upstream (everruns#6174). Without this, a settings.toml that
+/// still enables it would keep Yolop from starting.
+pub(crate) const DROPPED_CAPABILITY_IDS: &[&str] = &[
+    "yolop_memory_approval",
+    "tool_approval",
+    everruns_contracts::permissions::PERMISSIONS_CAPABILITY_ID,
+    "e2b",
+];
+
+/// Remove [`DROPPED_CAPABILITY_IDS`] from what a session asks for.
+pub(crate) fn drop_unsupported_capabilities(capabilities: &mut Vec<CapabilityRef>) {
+    capabilities.retain(|cap| {
+        let dropped = DROPPED_CAPABILITY_IDS.contains(&cap.id());
+        if dropped {
+            tracing::warn!(
+                capability = cap.id(),
+                "capability is not supported, skipped"
+            );
+        }
+        !dropped
+    });
+}
+
 /// Apply ordered user overrides to the compile-time default harness list.
 pub fn apply_capability_settings(
     defaults: Vec<CapabilityRef>,
@@ -288,6 +318,7 @@ pub fn apply_capability_settings(
             ));
         }
     }
+    drop_unsupported_capabilities(&mut caps);
     caps
 }
 
@@ -392,6 +423,20 @@ mod tests {
             CapabilityRef::new("duckduckgo"),
             CapabilityRef::with_config("web_fetch", json!({ "enable_file_download": true })),
         ]
+    }
+
+    /// Startup and `yolop config get` share this function, so neither lists a
+    /// capability Yolop never runs.
+    #[test]
+    fn unsupported_capabilities_never_reach_the_harness() {
+        let mut overrides: Vec<_> = DROPPED_CAPABILITY_IDS
+            .iter()
+            .map(|id| CapabilityOverride::enable(*id))
+            .collect();
+        overrides.push(CapabilityOverride::enable("ast_edit"));
+        let caps = apply_capability_settings(vec![CapabilityRef::new("btw")], &overrides);
+        let ids: Vec<_> = caps.iter().map(CapabilityRef::capability_id).collect();
+        assert_eq!(ids, ["btw", "ast_edit"]);
     }
 
     #[test]

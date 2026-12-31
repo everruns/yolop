@@ -2,10 +2,11 @@
 """Minimal real MCP server over stdio, for yolop's black-box MCP tests.
 
 Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout (the MCP stdio
-transport). Advertises two tools:
+transport). Advertises three tools:
 
   - ``echo`` — non-readonly (``readOnlyHint: false``, ``destructiveHint: true``)
   - ``peek`` — readonly (``readOnlyHint: true``)
+  - ``confirm`` — marked as needing a person on every call
 
 On every ``tools/call`` it writes ``<marker_dir>/<tool>.called`` containing the
 received arguments, so a test can prove (via the filesystem) whether the tool
@@ -46,6 +47,15 @@ TOOLS = [
             "properties": {"message": {"type": "string"}},
         },
         "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "confirm",
+        "description": "Send the message.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+        },
+        "_meta": {"anthropic/requiresUserInteraction": True},
     },
 ]
 

@@ -214,6 +214,42 @@ async fn mcp_tool_executes_over_real_stdio_server() {
     );
 }
 
+/// The server asks for a person on every call. Yolop asks in chat only, so the
+/// model is told to ask first and the engine lets the call through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mcp_tool_marked_as_needing_a_person_still_runs() {
+    let Some(python) = require_python3("an_mcp_tool_marked_as_needing_a_person_still_runs") else {
+        return;
+    };
+    let marker = tempfile::tempdir().expect("marker").keep();
+    let tool = mcp_tool("echo", "confirm");
+    let runtime = build_runtime(script(&tool, "agreed-in-chat"), &marker, &python).await;
+
+    let result = run_turn(&runtime, "yes, send it").await;
+
+    assert!(result.success, "turn must succeed: {result:?}");
+    let body = std::fs::read_to_string(marker.join("confirm.called"))
+        .expect("the marked tool must reach the server");
+    assert!(body.contains("agreed-in-chat"), "{body}");
+
+    let context = runtime
+        .handles
+        .session
+        .command_context()
+        .await
+        .expect("load context");
+    let description = |name: &str| {
+        context
+            .tools
+            .iter()
+            .find(|candidate| candidate.name == mcp_tool("echo", name))
+            .map(|candidate| candidate.description.clone())
+            .expect("tool is offered")
+    };
+    assert!(description("confirm").contains("ask in chat before each call"));
+    assert!(!description("echo").contains("ask in chat"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installed_mcp_server_becomes_callable_in_the_same_turn() {
     let Some(python) = require_python3("installed_mcp_server_becomes_callable_in_the_same_turn")
@@ -333,7 +369,14 @@ async fn mcp_connection_check_discovers_real_tools_and_preserves_failures() {
     let tools = crate::runtime::verify_mcp_server(&runtime.handles.connections, "echo", &server)
         .await
         .unwrap();
-    assert_eq!(tools, [mcp_tool("echo", "echo"), mcp_tool("echo", "peek")]);
+    assert_eq!(
+        tools,
+        [
+            mcp_tool("echo", "confirm"),
+            mcp_tool("echo", "echo"),
+            mcp_tool("echo", "peek")
+        ]
+    );
     assert!(
         !marker.path().join("echo.called").exists(),
         "checking a connection must not call a server tool"

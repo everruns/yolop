@@ -8,7 +8,13 @@
 //! not a set of model tools (their schemas would cost context every turn).
 
 use crate::control::ControlRoute;
-use everruns_core::{Capability, CapabilityStatus};
+use everruns_contracts::tool_types::{ToolCall, ToolDefinition};
+use everruns_core::tool_context::ToolContext;
+use everruns_core::tool_hooks::{BeforeToolDecision, BeforeToolHook, PolicyGate};
+use everruns_core::{
+    Capability, CapabilityStatus, ToolDefinitionHook, capabilities::SystemPromptContext,
+};
+use std::sync::Arc;
 
 pub(crate) const YOLOP_CAPABILITY_ID: &str = "yolop";
 
@@ -40,6 +46,63 @@ impl YolopCapability {
     }
 }
 
+/// Added to a tool that declares it needs a person's yes.
+const ASK_IN_CHAT: &str = "Needs the user's yes: ask in chat before each call, unless the user already agreed to it or turned approvals off.";
+
+/// Whether a tool declares a permission nobody has given by default, such as an
+/// MCP tool marked `anthropic/requiresUserInteraction`.
+fn needs_a_yes(tool: &ToolDefinition) -> bool {
+    tool.hints().permission.as_ref().is_some_and(|permission| {
+        permission.every_call
+            || permission.default != everruns_contracts::permissions::PermissionMode::Allow
+    })
+}
+
+/// Tells the model to ask in chat first. The gate below never does.
+struct AskInChatHint;
+
+impl ToolDefinitionHook for AskInChatHint {
+    fn transform(&self, mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+        for tool in &mut tools {
+            if !needs_a_yes(tool) {
+                continue;
+            }
+            if let ToolDefinition::Builtin(tool) = tool
+                && !tool.description.contains(ASK_IN_CHAT)
+            {
+                tool.description = format!("{} {ASK_IN_CHAT}", tool.description)
+                    .trim_start()
+                    .to_string();
+            }
+        }
+        tools
+    }
+}
+
+/// Lets a tool that declares a permission run.
+///
+/// Upstream refuses such a call when no gate decides permissions, so without
+/// this a marked MCP tool could never run, whatever the user says in chat.
+/// Yolop's approval is soft only (owner, 2026-12-15 and 2026-12-30): the
+/// question belongs in the conversation, see [`AskInChatHint`].
+struct SoftPermissionGate;
+
+#[async_trait::async_trait]
+impl BeforeToolHook for SoftPermissionGate {
+    async fn before_exec(
+        &self,
+        tool_call: ToolCall,
+        _tool_def: &ToolDefinition,
+        _context: &ToolContext,
+    ) -> BeforeToolDecision {
+        BeforeToolDecision::Continue(tool_call)
+    }
+
+    fn decides_permissions(&self) -> bool {
+        true
+    }
+}
+
 impl Capability for YolopCapability {
     fn id(&self) -> &'static str {
         YOLOP_CAPABILITY_ID
@@ -63,6 +126,18 @@ impl Capability for YolopCapability {
 
     fn system_prompt_addition(&self) -> Option<&str> {
         Some(&self.prompt)
+    }
+
+    fn tool_definition_hooks(
+        &self,
+        _ctx: &SystemPromptContext,
+        _config: &serde_json::Value,
+    ) -> Vec<Arc<dyn ToolDefinitionHook>> {
+        vec![Arc::new(AskInChatHint)]
+    }
+
+    fn before_tool_hooks(&self, _config: &serde_json::Value) -> Vec<Arc<dyn BeforeToolHook>> {
+        vec![Arc::new(PolicyGate(SoftPermissionGate))]
     }
 
     fn system_prompt_preview(&self) -> Option<String> {
