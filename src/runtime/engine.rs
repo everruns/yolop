@@ -709,6 +709,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_legacy_harness_with_disconnected_codex_and_explicit_replacement() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(data.path().join("settings.toml")));
+        let build = |session| {
+            build_with_options(
+                workspace.path().into(),
+                ProviderChoice::Sim,
+                session,
+                data.path().into(),
+                settings.clone(),
+                BuildOptions::default(),
+            )
+        };
+        let built = build(None).await.unwrap();
+        let id = built.handles.session_id;
+        let path = built.startup.session_database_path.clone();
+        let native = built.handles.host.profile.native.clone();
+        drop(built);
+
+        // Reproduce a pre-migration session without installing old binaries.
+        let db = rusqlite::Connection::open(path).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT control FROM framework_authority WHERE session=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut control: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let binding = &mut control["binding"];
+        binding["metadata"]["yolop_build"]["model"] =
+            serde_json::json!({"provider":"openai-codex","model":"gpt-5.4"});
+        let mut caps = binding["harness"]["capabilities"].clone();
+        let entries = caps.as_array_mut().unwrap();
+        entries
+            .iter_mut()
+            .find(|cap| cap["ref"] == "agent_memory")
+            .unwrap()["ref"] = "memory".into();
+        entries
+            .iter_mut()
+            .find(|cap| cap["ref"] == "spawn_agents")
+            .unwrap()["ref"] = "subagents".into();
+        entries[0]["config"] = serde_json::Value::Null;
+        entries.push(serde_json::json!({"ref":"tool_approval","config":{}}));
+        binding["harness"]["capabilities"] = caps.clone();
+        binding["metadata"]["yolop_build"]["capabilities"] = caps;
+        let write = |control: &serde_json::Value| {
+            db.execute(
+                "UPDATE framework_authority SET control=? WHERE session=?",
+                [control.to_string(), id.to_string()],
+            )
+            .unwrap();
+        };
+        for field in ["unknown", "mismatch"] {
+            let mut invalid = control.clone();
+            let binding = &mut invalid["binding"];
+            if field == "unknown" {
+                binding["harness"]["capabilities"][0]["future"] = true.into();
+                binding["metadata"]["yolop_build"]["capabilities"][0]["future"] = true.into();
+            } else {
+                binding["harness"]["capabilities"][0]["config"] =
+                    serde_json::json!({"unexpected":true});
+            }
+            write(&invalid);
+            let error = build(Some(id))
+                .await
+                .err()
+                .expect("incompatible session accepted");
+            assert!(
+                format!("{error:#}").contains("retained_configuration_unavailable"),
+                "{error:#}"
+            );
+        }
+        control["runnable"] = true.into();
+        write(&control);
+        drop(db);
+
+        // A previous executor can already have suspended the session.
+        let activation = native
+            .claim(id, "legacy", std::time::Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        activation
+            .epoch
+            .suspend("retained_configuration_unavailable")
+            .await
+            .unwrap();
+        activation
+            .epoch
+            .actor_store()
+            .release_actor(
+                id,
+                "legacy",
+                activation.actor.fence,
+                activation.actor.consumed_seq,
+            )
+            .await
+            .unwrap();
+        let child = SessionId::new();
+        let mut child_binding = activation.binding;
+        child_binding.metadata = serde_json::json!({"parent_session_id":id});
+        native.create(child, &child_binding).await.unwrap();
+
+        let resumed = build(Some(id)).await.unwrap();
+        assert_eq!(resumed.handles.session_id, id);
+        assert!(!native.status(id).await.unwrap().suspended);
+        let turn = resumed
+            .handles
+            .run_checkpointed_turn(resumed.model.input_message("follow up"))
+            .await
+            .unwrap();
+        assert!(turn.success, "{turn:?}");
+        let saved = resumed
+            .handles
+            .host
+            .profile
+            .native
+            .status(id)
+            .await
+            .unwrap()
+            .binding;
+        assert_eq!(
+            saved.harness.as_ref().unwrap(),
+            &control["binding"]["harness"]
+        );
+        let runtime = &resumed.handles.host;
+        let supervisor = runtime.supervisor.lock().unwrap().take().unwrap();
+        supervisor.abort();
+        while !supervisor.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        runtime
+            .engine
+            .resume(child)
+            .await
+            .unwrap()
+            .send("child follow up")
+            .await
+            .unwrap();
+        let claimed = runtime
+            .profile
+            .claim(child, "child-test", std::time::Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            claimed.binding.harness,
+            runtime.profile.status(id).await.unwrap().binding.harness
+        );
+    }
+
+    #[tokio::test]
     async fn native_resume_bootstraps_transcript_without_jsonl_export() {
         let workspace = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();

@@ -5236,44 +5236,6 @@ pub async fn build_with_options(
         None => services,
     };
     let mcp_readiness = options.mcp_readiness_budget.is_some();
-    let hosting = engine_hosting::YolopHosting {
-        mcp_readiness,
-        native: native_hosting.clone(),
-        build: engine_build.clone(),
-        root: session_id,
-        restore_gate: Arc::new(tokio::sync::RwLock::new(())),
-        coordination: coordination_store.clone(),
-        connections: connection_resolver.clone(),
-        platform: Arc::new(engine_platform::PlatformServices {
-            instance: everruns_contracts::typed_id::MessageId::new(),
-            session_dir: session_dir.clone(),
-            host: runtime_cell.clone(),
-            router: wake_runner.clone(),
-            settings: settings.clone(),
-            wakes: background_wake_tx.clone(),
-            notified: std::sync::Mutex::new(std::collections::HashSet::new()),
-        }),
-        observer: Arc::new(CoordinatorInboxWaker::new(
-            coordination_store.clone(),
-            session_id,
-        )),
-    };
-    let engine = everruns::Engine::builder()
-        .hosting(hosting.clone())
-        .host_listener(engine::FrontendObserver {
-            root: session_id,
-            platform: hosting.platform.clone(),
-            events: event_bus_typed.clone(),
-        })
-        .build();
-    for capability in capabilities.list() {
-        if !matches!(
-            capability.id(),
-            SESSION_CAPABILITY_ID | SESSION_STORAGE_CAPABILITY_ID
-        ) {
-            engine.register_shared_capability(capability.clone())?;
-        }
-    }
     let mut behavior_binding = retained_binding.clone();
     while behavior_binding
         .as_ref()
@@ -5406,6 +5368,68 @@ pub async fn build_with_options(
     for capability in &native_capabilities {
         native_harness = native_harness.capability(capability.clone());
     }
+    let native_harness = native_harness.build()?;
+    // Apply exactly the same upgrade to the retained harness at all
+    // compatibility checks. Keep the original descriptor and database intact.
+    let capability_migration = behavior_binding
+        .as_ref()
+        .and_then(|binding| binding.metadata.get("yolop_build")?.get("capabilities"))
+        // CapabilityRef ignores unknown fields when deserializing. Never
+        // discard a newer attachment format to make an old build match.
+        .filter(|original| {
+            original.as_array().is_some_and(|caps| {
+                caps.iter().all(|cap| {
+                    cap.as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "ref" | "config"))
+                    })
+                })
+            })
+        })
+        .and_then(|original| {
+            let upgraded = serde_json::json!(native_harness.capabilities());
+            (original != &upgraded).then(|| (original.clone(), upgraded))
+        });
+    let hosting = engine_hosting::YolopHosting {
+        mcp_readiness,
+        capability_migration,
+        native: native_hosting.clone(),
+        build: engine_build.clone(),
+        root: session_id,
+        restore_gate: Arc::new(tokio::sync::RwLock::new(())),
+        coordination: coordination_store.clone(),
+        connections: connection_resolver.clone(),
+        platform: Arc::new(engine_platform::PlatformServices {
+            instance: everruns_contracts::typed_id::MessageId::new(),
+            session_dir: session_dir.clone(),
+            host: runtime_cell.clone(),
+            router: wake_runner.clone(),
+            settings: settings.clone(),
+            wakes: background_wake_tx.clone(),
+            notified: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }),
+        observer: Arc::new(CoordinatorInboxWaker::new(
+            coordination_store.clone(),
+            session_id,
+        )),
+    };
+    let engine = everruns::Engine::builder()
+        .hosting(hosting.clone())
+        .host_listener(engine::FrontendObserver {
+            root: session_id,
+            platform: hosting.platform.clone(),
+            events: event_bus_typed.clone(),
+        })
+        .build();
+    for capability in capabilities.list() {
+        if !matches!(
+            capability.id(),
+            SESSION_CAPABILITY_ID | SESSION_STORAGE_CAPABILITY_ID
+        ) {
+            engine.register_shared_capability(capability.clone())?;
+        }
+    }
     let mut native_agent = native_agent;
     for (name, directory) in crate::capabilities::memory::prepare_stores(
         settings.path(),
@@ -5420,10 +5444,13 @@ pub async fn build_with_options(
     engine.register_agent_with_environment(
         engine_build.clone(),
         native_agent,
-        Some(native_harness.build()?),
+        Some(native_harness),
         "yolop.workspace.v1",
         engine_workspace::YolopEnvironment::new(session_id, files.clone())?,
     )?;
+    if hosting.capability_migration.is_some() {
+        hosting.retry_upgraded_session(&engine, session_id).await?;
+    }
     let creation_metadata = serde_json::json!({
         "parent_session_id": thread_coordinator,
         "yolop_build": { "instructions": instructions, "model": selection.clone(), "capabilities": native_capabilities },

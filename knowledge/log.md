@@ -6,6 +6,10 @@
   adopted; Yolop keeps asking in chat only.
 - [Connectors](specs/connectors.md): E2B is gone upstream, Daytona stays.
 
+## 2026-12-29, Reopen older Yolop conversations
+
+- [Engine execution](specs/engine-execution.md) covers capability upgrades and retry of sessions suspended by a previous incompatible executor.
+
 ## 2026-12-28, Direct answers, shell output and pipelines
 
 - [Model list](specs/model-list.md) covers switching away from an unconfigured provider.
