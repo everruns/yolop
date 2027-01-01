@@ -80,28 +80,23 @@ struct Background {
 }
 
 impl YolopSession {
-    async fn stop_since(
-        &self,
-        since: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<usize, HostError> {
-        let Background {
-            registry,
-            schedules,
-            ..
-        } = self.background.as_ref();
-        let live = self
+    async fn live_tasks(&self) -> Result<Vec<SessionTask>, HostError> {
+        Ok(self
             .background
             .tasks()
             .await?
             .into_iter()
             .filter(|task| !task.state.is_terminal())
-            .collect::<Vec<_>>();
-        if let Some(start) = since
-            && live.iter().any(|task| task.created_at < start)
-        {
-            return Err("a task from before the rewind point is still running".into());
-        }
-        for task in &live {
+            .collect())
+    }
+
+    async fn cancel_tasks(&self, live: &[SessionTask]) -> Result<usize, HostError> {
+        let Background {
+            registry,
+            schedules,
+            ..
+        } = self.background.as_ref();
+        for task in live {
             if task.kind == TASK_KIND_MONITOR {
                 crate::capabilities::monitor_cancel::cancel_monitor_task(
                     task,
@@ -189,6 +184,10 @@ impl YolopSession {
     }
 }
 
+fn internal_error(error: impl std::fmt::Display) -> AcpError {
+    AcpError::internal_error().data(error.to_string())
+}
+
 fn invalid_params(message: impl Into<String>) -> AcpError {
     AcpError::invalid_params().data(message.into())
 }
@@ -232,12 +231,19 @@ impl AcpSession for YolopSession {
             .find(|c| c.id == cursor)
             .ok_or_else(|| invalid_params("stale cursor"))?;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while self
-                .stop_since(Some(boundary.created_at))
-                .await
-                .map_err(|e| invalid_params(e.to_string()))?
-                > 0
-            {
+            loop {
+                let live = self.live_tasks().await.map_err(internal_error)?;
+                if live
+                    .iter()
+                    .any(|task| task.created_at < boundary.created_at)
+                {
+                    return Err(invalid_params(
+                        "a task from before the rewind point is still running",
+                    ));
+                }
+                if self.cancel_tasks(&live).await.map_err(internal_error)? == 0 {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             Ok::<_, AcpError>(())
@@ -246,11 +252,11 @@ impl AcpSession for YolopSession {
         .map_err(|_| AcpError::internal_error())??;
         let preview = manager
             .prepare_rewind(cursor, RestoreMode::Conversation)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(internal_error)?;
         manager
             .confirm(&preview.token)
             .await
-            .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
+            .map_err(internal_error)?;
 
         Ok(())
     }
@@ -261,7 +267,7 @@ impl AcpSession for YolopSession {
             .host
             .messages(self.handles.session_id)
             .await
-            .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
+            .map_err(internal_error)?;
         if let Some(id) = until {
             let boundary = messages
                 .iter()
@@ -291,10 +297,7 @@ impl AcpSession for YolopSession {
             })
             .collect();
         if history.len() > 4096
-            || serde_json::to_vec(&history)
-                .map_err(|e| AcpError::internal_error().data(e.to_string()))?
-                .len()
-                > 4 * 1024 * 1024
+            || serde_json::to_vec(&history).map_err(internal_error)?.len() > 4 * 1024 * 1024
         {
             return Err(invalid_params("fork exceeds native conversation limits"));
         }
@@ -332,7 +335,7 @@ impl AcpSession for YolopSession {
         // extensions export their final events before the runtime drops and
         // their servers are killed.
         if let Err(error) = self.handles.host.stop_supervisor().await {
-            tracing::warn!(%error,"session supervisor failed");
+            tracing::warn!(%error, "session supervisor failed");
         }
         self.handles.flush_trace_exporters().await;
     }
@@ -341,18 +344,14 @@ impl AcpSession for YolopSession {
         Box::new(LiveEvents(self.handles.events.subscribe()))
     }
 
-    async fn log_position(&self) -> u64 {
-        self.handles
-            .host
-            .events()
-            .await
-            .map_or(0, |events| events.len() as u64)
-    }
-
+    // Use the Framework's high-water mark for log_position. Durable
+    // sequences keep their meaning across rewinds and transient diagnostics.
     async fn events_since(&self, position: u64) -> Result<Vec<Event>, HostError> {
-        let mut events = self.handles.host.events().await?;
-        let start = usize::try_from(position)?.min(events.len());
-        Ok(events.split_off(start))
+        Ok(self
+            .handles
+            .host
+            .events_after(i32::try_from(position)?)
+            .await?)
     }
 
     fn prompt_input(&self, text: String, images: Vec<ContentPart>) -> InputMessage {
@@ -457,7 +456,7 @@ impl AcpSession for YolopSession {
     }
 
     async fn stop_tasks(&self) -> Result<usize, HostError> {
-        self.stop_since(None).await
+        self.cancel_tasks(&self.live_tasks().await?).await
     }
 
     async fn config_options(&self) -> Vec<SessionConfigOption> {

@@ -962,11 +962,21 @@ impl JsonlEventEmitter {
 
     /// Events on the branch currently visible to the model, in sequence order.
     ///
-    /// Was `EventBus::collected_events`; the trait is gone with the canonical
-    /// event model, but yolop's own callers (checkpointing, transcript) still
-    /// want the whole active branch in one shot rather than paged.
+    #[cfg(test)]
     pub async fn collected_events(&self) -> Vec<Event> {
         self.events.read().await.clone()
+    }
+
+    /// Only local diagnostics lack a durable sequence. Do not clone the
+    /// cached conversation when merging them into one turn's log page.
+    pub(super) async fn diagnostics(&self) -> Vec<Event> {
+        self.events
+            .read()
+            .await
+            .iter()
+            .filter(|event| event.sequence.is_none())
+            .cloned()
+            .collect()
     }
 }
 
