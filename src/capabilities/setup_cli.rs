@@ -217,6 +217,44 @@ impl SetupCliCapability {
         ToolExecutionResult::Success(json!({ "message": lines.join("\n") }))
     }
 
+    pub(crate) async fn terminal_login(&self, provider: Option<String>) -> anyhow::Result<()> {
+        let providers: Vec<_> = SETUP_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|p| !matches!(*p, "local" | "custom" | "ollama"))
+            .collect();
+        let name = match provider {
+            Some(name) => name,
+            None => {
+                println!("Connect a provider");
+                for (index, provider) in providers.iter().enumerate() {
+                    println!("  {}. {provider}", index + 1);
+                }
+                let input = prompt_for_value("login", "Provider name or number")
+                    .map_err(anyhow::Error::msg)?;
+                input
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| providers.get(i))
+                    .map(|p| p.to_string())
+                    .unwrap_or(input)
+            }
+        };
+        anyhow::ensure!(
+            providers.contains(&name.as_str()),
+            "Choose a login provider from {}",
+            providers.join(", ")
+        );
+        let response = ControlResponse::from_tool_result(
+            self.detached_login(&name, name == "codex", None).await,
+        );
+        let message = self.render_control(&Value::Null, &response);
+        anyhow::ensure!(response.ok, "{message}");
+        println!("{message}");
+        Ok(())
+    }
+
     /// Terminal-native login for headless `yolop setup login <provider>`.
     /// Browser and device OAuth flows print to stdout and block there instead
     /// of opening the setup overlay.
@@ -572,19 +610,53 @@ fn prompt_for_value(provider: &str, label: &str) -> Result<String, String> {
     Ok(value)
 }
 
+fn read_hidden_key(provider: &str) -> std::io::Result<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+            println!();
+        }
+    }
+    enable_raw_mode()?;
+    let _restore = Restore;
+    // Disable echo before announcing that the prompt is ready.
+    print!("Enter API key for {provider}: ");
+    std::io::stdout().flush()?;
+    let mut input = String::new();
+    loop {
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => return Ok(input),
+            KeyCode::Esc => break,
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => input.push(c),
+            _ => {}
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "login cancelled",
+    ))
+}
+
 fn prompt_for_api_key(provider: &str) -> Result<String, String> {
     if !std::io::stdin().is_terminal() {
         return Err(format!(
             "no API key provided for {provider}; pass --api-key <key> or run interactively"
         ));
     }
-    print!("Enter API key for {provider}: ");
-    std::io::stdout()
-        .flush()
-        .map_err(|err| format!("failed to prompt for {provider} API key: {err}"))?;
-    let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
+    let input = read_hidden_key(provider)
         .map_err(|err| format!("failed to read {provider} API key: {err}"))?;
     let trimmed = input.trim().to_string();
     if trimmed.is_empty() {

@@ -988,56 +988,68 @@ fn session_not_found(session_id: &str) -> agent_client_protocol::Error {
         .data(json!({ "sessionId": session_id }))
 }
 
-fn initialize_response(auth_methods: Vec<v1s::AuthMethod>) -> s::InitializeResponse {
-    let auth_methods = auth_methods
-        .iter()
+impl Link {
+    pub(super) fn auth_update(&self, status: &v1s::AuthStatusResponse) {
+        match convert::<_, s::AuthStatusUpdateNotification>(status) {
+            Ok(update) => {
+                if let Err(err) = self.cx.send_notification(update) {
+                    tracing::warn!(%err, "acp v2: auth status update failed");
+                }
+            }
+            Err(err) => tracing::warn!(%err, "acp v2: invalid auth update"),
+        }
+    }
+}
+
+fn initialize_response(methods: Vec<v1s::AuthMethod>, terminal: bool) -> s::InitializeResponse {
+    let mut auth_methods: Vec<_> = methods
+        .into_iter()
         .filter_map(|method| {
-            // Yolop offers only agent-run login; anything else has no v2
-            // form yet and is skipped, loudly so a drift is visible.
             let v1s::AuthMethod::Agent(agent) = method else {
-                tracing::warn!(id = %method.id(), "acp v2: skipping non-agent auth method");
                 return None;
             };
-            let mut value = serde_json::to_value(agent)
-                .inspect_err(|err| tracing::warn!(%err, "acp v2: auth method did not serialize"))
-                .ok()?;
-            let object = value.as_object_mut()?;
-            if let Some(id) = object.remove("id") {
-                object.insert("methodId".into(), id);
-            }
-            object.insert("type".into(), json!("agent"));
-            serde_json::from_value(value)
-                .inspect_err(|err| tracing::warn!(%err, "acp v2: auth method did not convert"))
-                .ok()
+            Some(s::AuthMethod::Agent(
+                s::AuthMethodAgent::new(agent.id.to_string(), agent.name)
+                    .description(agent.description),
+            ))
         })
         .collect();
+    if terminal && !auth_methods.is_empty() {
+        for (id, name, args) in super::super::terminal_methods() {
+            auth_methods.push(s::AuthMethod::Terminal(
+                s::AuthMethodTerminal::new(id, name).args(args),
+            ));
+        }
+    }
     s::InitializeResponse::new(
         ProtocolVersion::V2,
         s::Implementation::new("yolop", env!("CARGO_PKG_VERSION")).title("Yolop"),
     )
     .auth_methods(auth_methods)
     .capabilities(
-        s::AgentCapabilities::new().session(
-            s::SessionCapabilities::new()
-                .prompt(
-                    s::PromptCapabilities::new()
-                        .image(s::PromptImageCapabilities::new())
-                        .embedded_context(s::PromptEmbeddedContextCapabilities::new()),
-                )
-                .mcp(
-                    s::McpCapabilities::new()
-                        .stdio(s::McpStdioCapabilities::new())
-                        .http(s::McpHttpCapabilities::new()),
-                )
-                .delete(s::SessionDeleteCapabilities::new())
-                .additional_directories(s::SessionAdditionalDirectoriesCapabilities::new())
-                .system_prompt(
-                    s::SessionSystemPromptCapabilities::new().mode(
-                        s::SessionSystemPromptModeCapabilities::new()
-                            .override_(s::SessionSystemPromptOverrideCapabilities::new()),
+        s::AgentCapabilities::new()
+            .auth(s::AgentAuthCapabilities::new().status(s::AuthStatusCapabilities::new()))
+            .session(
+                s::SessionCapabilities::new()
+                    .prompt(
+                        s::PromptCapabilities::new()
+                            .image(s::PromptImageCapabilities::new())
+                            .embedded_context(s::PromptEmbeddedContextCapabilities::new()),
+                    )
+                    .mcp(
+                        s::McpCapabilities::new()
+                            .stdio(s::McpStdioCapabilities::new())
+                            .http(s::McpHttpCapabilities::new()),
+                    )
+                    .delete(s::SessionDeleteCapabilities::new())
+                    .additional_directories(s::SessionAdditionalDirectoriesCapabilities::new())
+                    .system_prompt(
+                        s::SessionSystemPromptCapabilities::new().mode(
+                            s::SessionSystemPromptModeCapabilities::new()
+                                .override_(s::SessionSystemPromptOverrideCapabilities::new()),
+                        ),
                     ),
-                ),
-        ),
+            ),
     )
 }
 
@@ -1072,7 +1084,8 @@ pub(super) fn agent<F: RuntimeFactory>(
         .on_receive_request(
             {
                 let server = server.clone();
-                async move |params: s::InitializeRequest, responder: acp2::Responder<_>, _cx| {
+                let peer_for = peer_for.clone();
+                async move |params: s::InitializeRequest, responder: acp2::Responder<_>, cx| {
                     let identity = detect_client_identity(
                         Some(&v1s::Implementation::new(
                             params.info.name.clone(),
@@ -1087,7 +1100,28 @@ pub(super) fn agent<F: RuntimeFactory>(
                         .as_ref()
                         .is_some_and(|elicitation| elicitation.form.is_some());
                     server.elicitation_forms.store(forms, Ordering::Release);
-                    responder.respond(initialize_response(server.factory.auth_methods()))
+                    let terminal = params
+                        .capabilities
+                        .auth
+                        .as_ref()
+                        .is_some_and(|a| a.terminal.is_some());
+                    responder
+                        .respond(initialize_response(server.factory.auth_methods(), terminal))?;
+                    let (_, peer) = peer_for(&cx);
+                    super::maybe_spawn_settings_watcher(&server, &peer);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                async move |_: s::AuthStatusRequest, responder: acp2::Responder<_>, _cx| {
+                    match convert::<_, s::AuthStatusResponse>(&server.factory.auth_status()) {
+                        Ok(status) => responder.respond(status),
+                        Err(err) => responder.respond_with_error(err),
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -1190,7 +1224,6 @@ pub(super) fn agent<F: RuntimeFactory>(
                             ))),
                     )?;
                     offer_setup_page(&server, &peer, &session).await;
-                    super::maybe_spawn_settings_watcher(&server, &peer);
                     Ok(())
                 }
             },
@@ -1303,7 +1336,6 @@ pub(super) fn agent<F: RuntimeFactory>(
                     if session.needs_setup() {
                         offer_setup_page(&server, &peer, &session).await;
                     }
-                    super::maybe_spawn_settings_watcher(&server, &peer);
                     Ok(())
                 }
             },

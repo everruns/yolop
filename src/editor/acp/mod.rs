@@ -67,6 +67,24 @@ pub(crate) fn advertised_auth_methods(setup_page: bool) -> Vec<AuthMethod> {
     methods
 }
 
+// The client appends these arguments to its configured launch, including
+// --acp. Keep terminal-only IDs out of the protocol login dispatch table.
+fn terminal_methods() -> impl Iterator<Item = (&'static str, &'static str, Vec<String>)> {
+    [
+        (
+            "terminal_login",
+            "Connect a provider in the terminal",
+            vec!["login".into()],
+        ),
+        (
+            "codex_terminal",
+            "Sign in with ChatGPT using a device code",
+            vec!["login".into(), "codex".into()],
+        ),
+    ]
+    .into_iter()
+}
+
 /// Production [`RuntimeFactory`]: builds a real provider-backed runtime rooted
 /// at the client-supplied `cwd` for each `session/new`. The provider, settings,
 /// and session-log directory come from the CLI invocation and are shared
@@ -88,6 +106,44 @@ struct ConfigRuntimeFactory {
     client_identity: std::sync::Mutex<Option<EditorClientIdentity>>,
 }
 
+impl ConfigRuntimeFactory {
+    // A client can authenticate before creating its first session. Resolve
+    // the default again on the same connection, respecting pinned launches.
+    fn current_provider(&self, settings: &crate::config::Settings) -> ProviderChoice {
+        if self.provider_was_explicit || self.simulation.enabled() {
+            return self.provider.clone();
+        }
+        let name = settings
+            .default_provider
+            .as_deref()
+            .unwrap_or_else(|| ProviderChoice::from_env_or_settings(settings).provider_name());
+        // Match startup's offline recovery for suspended local inference.
+        if name == "local" {
+            return ProviderChoice::Sim;
+        }
+        if name == self.provider.provider_name() {
+            return self.provider.clone();
+        }
+        crate::runtime::resolve_for_settings(name, settings)
+            .map(|resolved| resolved.choice)
+            .unwrap_or_else(|_| self.provider.clone())
+    }
+
+    // A successful login should repair an unusable default without changing
+    // the choice of a user who is connecting an additional account.
+    fn activate_login(&self, name: &str) -> Result<()> {
+        let settings = self.settings.snapshot();
+        let current = self.current_provider(&settings);
+        if !self.provider_was_explicit
+            && (matches!(current, ProviderChoice::Sim)
+                || current.model_with_provider(&settings).is_err())
+        {
+            self.settings.set_default_provider(Some(name.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl RuntimeFactory for ConfigRuntimeFactory {
     async fn session_exists(&self, session_id: RuntimeSessionId) -> bool {
@@ -102,6 +158,43 @@ impl RuntimeFactory for ConfigRuntimeFactory {
 
     fn simulation_enabled(&self) -> bool {
         self.simulation.enabled()
+    }
+
+    fn auth_status(&self) -> agent_client_protocol::v1::schema::AuthStatusResponse {
+        use crate::capabilities::model_discovery::provider_is_usable;
+        use agent_client_protocol::v1::schema::{AuthAccount, AuthState, AuthStatusResponse};
+        if !self.implicit_setup() {
+            return AuthStatusResponse::new(AuthState::NotRequired);
+        }
+        let settings = self.settings.snapshot();
+        let provider = self.current_provider(&settings);
+        let active = provider.provider_name();
+        let keyless = |name: &str| {
+            matches!(name, "ollama" | "custom")
+                && !settings.has_token(name)
+                && !crate::runtime::Provider::from_name(name).is_some_and(|p| {
+                    p.token_env_vars()
+                        .iter()
+                        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+                })
+        };
+        let state = if active == "llmsim" || provider.model_with_provider(&settings).is_err() {
+            AuthState::Unauthenticated
+        } else if keyless(active) {
+            AuthState::NotRequired
+        } else {
+            AuthState::Authenticated
+        };
+        // Only static provider labels cross the wire. No identifiers from
+        // stored credentials, custom endpoint URLs or profile names.
+        let accounts = crate::runtime::SETUP_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|name| provider_is_usable(&settings, name))
+            .filter(|name| !keyless(name))
+            .map(|name| AuthAccount::new(name).active(name == active))
+            .collect();
+        AuthStatusResponse::new(state).accounts(accounts)
     }
 
     fn auth_methods(&self) -> Vec<AuthMethod> {
@@ -119,11 +212,13 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         match method_id {
             "codex_browser" => {
                 let auth = crate::auth::codex::sign_in_with_browser(&self.settings).await?;
-                self.settings.set_codex_auth(auth)
+                self.settings.set_codex_auth(auth)?;
+                self.activate_login("codex")
             }
             "openrouter_browser" => {
                 let key = crate::auth::openrouter::login_with_browser().await?;
-                self.settings.set_token("openrouter".to_string(), key)
+                self.settings.set_token("openrouter".to_string(), key)?;
+                self.activate_login("openrouter")
             }
             SETUP_PAGE_AUTH_METHOD if self.setup_page.is_some() => self
                 .setup_page
@@ -145,7 +240,8 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         let pending = crate::auth::codex::start_device_login(&client_id).await?;
         on_code(&pending.verification_uri, &pending.user_code);
         let auth = crate::auth::codex::complete_device_login(pending).await?;
-        self.settings.set_codex_auth(auth)
+        self.settings.set_codex_auth(auth)?;
+        self.activate_login("codex")
     }
 
     async fn logout(&self) -> Result<()> {
@@ -153,11 +249,15 @@ impl RuntimeFactory for ConfigRuntimeFactory {
             !self.simulation.enabled(),
             "authentication is disabled in simulation"
         );
-        // The two browser logins store a Codex OAuth grant and an OpenRouter
-        // key; logging out forgets both. Keys from the environment stay, since
-        // yolop never stored them.
-        for provider in ["codex", "openrouter"] {
-            crate::capabilities::setup_cli::SetupCliCapability::logout(&self.settings, provider)
+        // ACP logout has no provider parameter. Only sign out the active
+        // default, preserving other saved credentials and custom endpoints.
+        let settings = self.settings.snapshot();
+        let provider = self.current_provider(&settings);
+        let name = provider.provider_name();
+        if matches!(name, "custom" | "ollama") {
+            self.settings.clear_token(name)?;
+        } else {
+            crate::capabilities::setup_cli::SetupCliCapability::logout(&self.settings, name)
                 .await
                 .map_err(anyhow::Error::msg)?;
         }
@@ -222,7 +322,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         );
         build_with_options(
             cwd,
-            self.provider.clone(),
+            self.current_provider(&self.settings.snapshot()),
             resume_session_id,
             self.sessions_dir.clone(),
             self.settings.clone(),

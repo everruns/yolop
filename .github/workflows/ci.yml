@@ -285,7 +285,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y tmux
 
       - name: Verify local controls and model delivery across provider failures
-        run: python3 scripts/provider_smoke.py catalog restart-acp
+        run: python3 scripts/provider_smoke.py native-auth first-acp catalog restart-acp
 
       - name: Unit and integration tests with coverage
         # The live provider tests skip themselves here (no API keys and

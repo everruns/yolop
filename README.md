@@ -208,6 +208,11 @@ From a shell, run `yolop setup web`. The temporary link opens on the machine
 running Yolop. Keep it private. In an editor, use `/setup web` unless the
 agent runs with `--no-acp-setup-page`.
 
+Run `yolop login` to pick a provider in a terminal, or `yolop login anthropic`
+to enter a key without displaying it. Use `yolop login codex` for device
+sign-in. ACP editors that support terminal authentication can launch these
+flows from their sign-in menu. Keep API keys out of chat.
+
 In Paseo or another ACP editor, choose **Connect a provider** in the chat
 to set up your first model. If you already typed a message, Yolop keeps it
 in the open session. Check the selected model, then type `/send` to send

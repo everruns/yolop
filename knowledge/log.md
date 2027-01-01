@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-01, Native editor authentication
+
+- [ACP](specs/acp.md) supports terminal login and connection-wide authentication status in both protocol versions. Clients without terminal authentication keep chat setup.
+
 ## 2027-01-01, Keep the selected model through catalog gaps
 
 - [Model selection](specs/model-list.md) keeps startup local and treats OpenRouter discovery as advisory. [Interaction journeys](specs/interaction-journeys.md) verify access to controls after a denied turn.

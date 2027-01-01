@@ -499,6 +499,117 @@ def restart_acp(version, scenario):
             a.close()
 
 
+def native_auth(version):
+    """Authenticate before session/new, as an editor with terminal auth would."""
+    trace = []
+    token = "hidden-fixture-key"
+    with profile() as (command, env, cwd, path, _):
+        client = Editor(command, env, cwd, trace)
+
+        def request(method, params, number):
+            client.send(method, params, number)
+            return client.response(number)
+
+        def update(state):
+            event = client.until(lambda e: e.get("method") == "auth/status_update")
+            assert event["params"]["state"] == state, event
+            return event["params"]
+
+        try:
+            if version == 1:
+                params = {"clientCapabilities": {"auth": {"terminal": True}}}
+                caps, login, key = "agentCapabilities", "authenticate", "id"
+            else:
+                params = {"info": {"name": "lab", "version": "1"},
+                          "capabilities": {"auth": {"terminal": {}}}}
+                caps, login, key = "capabilities", "auth/login", "methodId"
+            params["protocolVersion"] = version
+            # Ordinary command terminals (as advertised by Paseo) do not imply
+            # login terminals. Simulations must never offer to store credentials.
+            for simulated in (False, True):
+                args = ["--simulate", "conversation"] if simulated else []
+                probe = Editor(command + args, env, cwd, [])
+                try:
+                    options = dict(params)
+                    if not simulated:
+                        if version == 1:
+                            options["clientCapabilities"] = {"terminal": True}
+                        else:
+                            options["capabilities"] = {}
+                    probe.send("initialize", options, 0)
+                    advertised = probe.response(0)["result"].get("authMethods", [])
+                    assert bool(advertised) != simulated
+                    assert all(m.get("type") != "terminal" for m in advertised)
+                    probe.send("auth/status", {}, 1)
+                    expected = "not_required" if simulated else "unauthenticated"
+                    assert probe.response(1)["result"]["state"] == expected
+                finally:
+                    probe.close()
+            init = request("initialize", params, 0)["result"]
+            assert "status" in init[caps]["auth"], init
+            methods = {m[key]: m for m in init["authMethods"]}
+            terminal = methods["terminal_login"]
+            assert terminal["type"] == "terminal" and not terminal.get("env")
+            assert "codex_browser" in methods and "local_setup_page" in methods
+            assert request("auth/status", {}, 1)["result"]["state"] == "unauthenticated"
+            assert request(login, {"methodId": "terminal_login"}, 2)["error"]["code"] == -32602
+            assert not path.exists() or token not in path.read_text()
+
+            # Preserve --acp and append exactly what the agent advertised.
+            wrapper = ['sh', '-c', '"$@"; echo "exit=$?"; read done', 'login']
+            for cancel in (True, False):
+                terminal_ui = Terminal(
+                    wrapper + command + ["--acp", *terminal["args"]], env, cwd, []
+                )
+                try:
+                    terminal_ui.see("Connect a provider", absent=("llmsim",))
+                    terminal_ui.key("anthropic", "Enter")
+                    terminal_ui.see("Enter API key for anthropic")
+                    terminal_ui.key(token, "C-c" if cancel else "Enter")
+                    if cancel:
+                        terminal_ui.see("exit=1", absent=(token,))
+                        assert not path.exists() or token not in path.read_text()
+                    else:
+                        terminal_ui.see("exit=0", absent=(token,))
+                finally:
+                    terminal_ui.close()
+            assert token in path.read_text()
+            status = update("authenticated")
+            assert any(a["label"] == "anthropic" and a["active"] for a in status["accounts"])
+            assert request("auth/status", {}, 3)["result"] == status
+            session = request("session/new", {"cwd": str(cwd), "mcpServers": []}, 4)["result"]
+            model = next(o for o in session["configOptions"] if o["category"] == "model")
+            assert model["currentValue"].startswith("anthropic:"), model
+            subprocess.run(command + ["setup", "logout", "anthropic"], cwd=cwd, env=env,
+                           check=True, timeout=10, capture_output=True)
+            update("unauthenticated")
+            # Reconnect from another terminal while the editor is stuck on a
+            # provider that lost its credentials. No retry or new chat needed.
+            path.write_text('default_provider = "codex"\n')
+            waiting = request("session/new", {"cwd": str(cwd), "mcpServers": []}, 6)["result"]
+            assert "Connect a provider" in str(waiting)
+            path.write_text(
+                'default_provider = "anthropic"\n[tokens]\n'
+                f'anthropic = "{token}"\nopenrouter = "other-fixture-key"\n'
+            )
+            update("authenticated")
+            client.until(lambda event: (
+                event.get("params", {}).get("sessionId") == waiting["sessionId"]
+                and "config_option_update" in str(event)
+                and "anthropic:" in str(event)
+            ))
+            # Protocol logout targets the default and leaves unrelated keys alone.
+            if version == 1:
+                assert "logout" in init[caps]["auth"]
+            logout = "logout" if version == 1 else "auth/logout"
+            assert "result" in request(logout, {}, 5)
+            assert token not in path.read_text() and "other-fixture-key" in path.read_text()
+            assert token not in str(trace) and "other-fixture-key" not in str(trace)
+            print(f"ACP v{version} terminal login, cancellation, status and logout passed.", flush=True)
+        finally:
+            client.close()
+
+
 def first_acp(version):
     import re
     import urllib.parse
@@ -587,10 +698,14 @@ if __name__ == "__main__":
         "inline",
         "acp",
         "first-acp",
+        "native-auth",
         "restart-acp",
         "catalog",
     ]:
-        if h == "catalog":
+        if h == "native-auth":
+            for version in (1, 2):
+                native_auth(version)
+        elif h == "catalog":
             for host in ("cli", "fullscreen", "light", "inline", "expanded", "acp1", "acp2"):
                 catalog_recovery(host)
         elif h == "restart-acp":

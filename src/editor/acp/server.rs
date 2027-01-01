@@ -20,7 +20,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
-use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::v1::{ConnectionTo, Responder, schema as v1s};
 use agent_client_protocol::{Agent, Client, ConnectTo, Lines};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -108,6 +108,10 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         false
     }
 
+    fn auth_status(&self) -> v1s::AuthStatusResponse {
+        v1s::AuthStatusResponse::new(v1s::AuthState::NotRequired)
+    }
+
     fn auth_methods(&self) -> Vec<AuthMethod> {
         Vec::new()
     }
@@ -125,7 +129,7 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         anyhow::bail!("Codex device sign-in is not available in this agent")
     }
 
-    /// v2 `auth/logout`: forget the credentials the advertised methods store.
+    /// End the current login for v1 logout and v2 auth/logout.
     async fn logout(&self) -> Result<()> {
         Ok(())
     }
@@ -456,7 +460,8 @@ where
         .on_receive_request(
             {
                 let server = server.clone();
-                async move |params: InitializeParams, responder, _cx| {
+                let next_tool_id = next_tool_id.clone();
+                async move |params: InitializeParams, responder, cx: ConnectionTo<Client>| {
                     let identity =
                         detect_client_identity(params.client_info.as_ref(), params.meta.as_ref());
                     server.factory.note_client_identity(identity);
@@ -466,7 +471,43 @@ where
                         .as_ref()
                         .is_some_and(|elicitation| elicitation.supports_form());
                     server.elicitation_forms.store(forms, Ordering::Release);
-                    responder.respond(handle_initialize(params, server.factory.auth_methods()))
+                    responder.respond(handle_initialize(params, server.factory.auth_methods()))?;
+                    let peer = Arc::new(Peer::v1(cx, next_tool_id.clone()));
+                    maybe_spawn_settings_watcher(&server, &peer);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                async move |_: v1s::AuthStatusRequest, responder, _cx| {
+                    responder.respond(server.factory.auth_status())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                let next_tool_id = next_tool_id.clone();
+                async move |_: v1s::LogoutRequest, responder, cx: ConnectionTo<Client>| match server
+                    .factory
+                    .logout()
+                    .await
+                {
+                    Ok(()) => {
+                        responder.respond(v1s::LogoutResponse::new())?;
+                        let peer = Peer::v1(cx, next_tool_id.clone());
+                        for session in server.sessions() {
+                            emit_config_options(&peer, &session).await;
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        responder.respond_with_error(internal_error(format!("logout: {err}")))
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -521,7 +562,6 @@ where
                                 let commands = session.commands.lock().unwrap().clone();
                                 notify_available_commands(&peer, &session_id, &commands);
                                 offer_setup_page(&server, &peer, &session).await;
-                                maybe_spawn_settings_watcher(&server, &peer);
                             }
                         }
                         Err(err) => responder.respond_with_error(err)?,
@@ -549,7 +589,6 @@ where
                                     offer_setup_page(&server, &peer, &session).await;
                                 }
                             }
-                            maybe_spawn_settings_watcher(&server, &peer);
                         }
                         Err(err) => responder.respond_with_error(err)?,
                     }
@@ -685,10 +724,23 @@ fn handle_initialize(params: InitializeParams, auth_methods: Vec<AuthMethod>) ->
         v if v == protocol::PROTOCOL_VERSION => v,
         _ => protocol::PROTOCOL_VERSION,
     };
+    let mut auth_methods = auth_methods;
+    if params.client_capabilities.auth.terminal && !auth_methods.is_empty() {
+        for (id, name, args) in super::terminal_methods() {
+            auth_methods.push(AuthMethod::Terminal(
+                v1s::AuthMethodTerminal::new(id, name).args(args),
+            ));
+        }
+    }
+    let mut auth = v1s::AgentAuthCapabilities::new().status(v1s::AuthStatusCapabilities::new());
+    if !auth_methods.is_empty() {
+        auth = auth.logout(v1s::LogoutCapabilities::new());
+    }
     InitializeResult::new(version)
         .auth_methods(auth_methods)
         .agent_capabilities(
             AgentCapabilities::new()
+                .auth(auth)
                 .load_session(true)
                 .prompt_capabilities(
                     PromptCapabilities::new()
@@ -2137,6 +2189,7 @@ fn maybe_spawn_settings_watcher<F: RuntimeFactory>(server: &Arc<Server<F>>, peer
     if server.settings_watch.swap(true, Ordering::Relaxed) {
         return;
     }
+    let mut status = server.factory.auth_status();
     tokio::spawn({
         let server = server.clone();
         let peer = peer.clone();
@@ -2152,7 +2205,28 @@ fn maybe_spawn_settings_watcher<F: RuntimeFactory>(server: &Arc<Server<F>>, peer
                 if *shutdown.borrow() {
                     break;
                 }
+                let current_status = server.factory.auth_status();
+                let changed = current_status != status;
+                if changed {
+                    status = current_status;
+                    match &peer.link {
+                        PeerLink::V1(cx) => {
+                            let update =
+                                v1s::AuthStatusUpdateNotification::new(status.state.clone())
+                                    .accounts(status.accounts.clone());
+                            if let Err(err) = cx.send_notification(update) {
+                                tracing::warn!(%err, "acp: auth status update failed");
+                            }
+                        }
+                        PeerLink::V2(link) => link.auth_update(&status),
+                    }
+                }
                 for session in server.sessions() {
+                    if changed && status.state == v1s::AuthState::Authenticated {
+                        session
+                            .activate_saved_model(&peer, super::SETUP_PAGE_AUTH_METHOD)
+                            .await;
+                    }
                     let current = session_config_options(&session).await;
                     let mut previous = session.last_config_options.lock().unwrap();
                     if previous.as_ref().is_some_and(|options| options != &current) {
