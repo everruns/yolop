@@ -4,6 +4,12 @@
 
 - [ACP](specs/acp.md) covers file diffs, context usage, child sessions, plans, fork and negotiated [rewind](specs/checkpointing.md).
 
+## 2027-01-01, ACP comes from the Framework
+
+- [ACP](specs/acp.md): the protocol implementation moved to `everruns::acp`,
+  shared with Framework agents. Yolop keeps only its sessions, commands,
+  settings and wording.
+
 ## 2026-12-30, Permission cards stay out of Yolop
 
 - [Approval](specs/approval.md): Everruns' `permissions` capability is not

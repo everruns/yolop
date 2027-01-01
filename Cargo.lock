@@ -60,9 +60,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "5.9.0"
+version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186"
+checksum = "66ced73f124af0757e04b871b75ab9496d1f14a7e49e6c56cab77eeb5283daa2"
 dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
@@ -78,9 +78,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-derive"
-version = "5.9.0"
+version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4449c5848f8e9145d027ec92f4bd88dd37c4861dce46c873cb693a9acdfa1669"
+checksum = "c1162a949199ec1707ef3ffcb394dbf18fded196f6f8c5d47ed6add589bbff02"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -88,9 +88,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-schema"
-version = "1.25.0"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8da5b5b7c498fc876f75aa003443fb4b54874685079833a92917e99815ffafb7"
+checksum = "b4bc17cc5ef7b062a8c228d97758de7564a1e0c9695e40c1afeee5c71ca1223a"
 dependencies = [
  "anyhow",
  "derive_more",
@@ -1843,22 +1843,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom 7.1.3",
- "pin-project-lite",
-]
-
-[[package]]
 name = "everruns"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "aes-gcm",
+ "agent-client-protocol",
  "anyhow",
  "async-trait",
  "base64 0.23.1",
@@ -1877,6 +1867,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "similar",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -1887,7 +1878,7 @@ dependencies = [
 [[package]]
 name = "everruns-ard"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "async-trait",
  "everruns-contracts",
@@ -1902,7 +1893,7 @@ dependencies = [
 [[package]]
 name = "everruns-capabilities"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1927,7 +1918,7 @@ dependencies = [
 [[package]]
 name = "everruns-cli-contract"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "clap",
  "serde",
@@ -1937,7 +1928,7 @@ dependencies = [
 [[package]]
 name = "everruns-coding"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -1977,7 +1968,7 @@ dependencies = [
 [[package]]
 name = "everruns-contracts"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1986,7 +1977,6 @@ dependencies = [
  "bytes",
  "chrono",
  "cron",
- "eventsource-stream",
  "futures",
  "getrandom 0.3.4",
  "getrandom 0.4.4",
@@ -2023,7 +2013,7 @@ dependencies = [
 [[package]]
 name = "everruns-core"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2061,13 +2051,12 @@ dependencies = [
 [[package]]
 name = "everruns-drivers"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
  "chrono",
- "eventsource-stream",
  "everruns-contracts",
  "futures",
  "jsonwebtoken",
@@ -2087,7 +2076,7 @@ dependencies = [
 [[package]]
 name = "everruns-integrations"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2134,7 +2123,7 @@ dependencies = [
 [[package]]
 name = "everruns-integrations-experimental"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "async-trait",
  "everruns-contracts",
@@ -2146,7 +2135,7 @@ dependencies = [
 [[package]]
 name = "everruns-llmsim"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?branch=main#b98aaf2ef70c8b78fe67005aa5050ecb8edd8445"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3772,7 +3761,7 @@ dependencies = [
  "itoa",
  "log",
  "md-5",
- "nom 8.0.0",
+ "nom",
  "rand 0.10.5",
  "rangemap",
  "rayon",
@@ -3902,12 +3891,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
-
-[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4011,16 +3994,6 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
-
-[[package]]
-name = "nom"
-version = "7.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
-dependencies = [
- "memchr",
- "minimal-lexical",
-]
 
 [[package]]
 name = "nom"
@@ -6963,7 +6936,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8765b90061cba6c22b5831f675da109ae5561588290f9fa2317adab2714d5a6"
 dependencies = [
  "memchr",
- "nom 8.0.0",
+ "nom",
  "petgraph",
 ]
 
@@ -8437,7 +8410,6 @@ dependencies = [
 name = "yolop"
 version = "0.24.0"
 dependencies = [
- "agent-client-protocol",
  "anyhow",
  "arboard",
  "async-trait",
@@ -8471,7 +8443,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "similar",
  "tar",
  "tempfile",
  "textwrap",

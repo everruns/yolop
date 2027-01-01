@@ -34,8 +34,6 @@ cuda = ["local-inference"]
 
 [dependencies]
 tempfile = "3"
-similar = "3"
-agent-client-protocol = { version = "5.5.1", features = ["unstable_protocol_v2", "unstable_end_turn_token_usage", "unstable_session_fork", "unstable_session_rewind"] }
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.23"
@@ -106,7 +104,7 @@ everruns-drivers = { git = "https://github.com/everruns/everruns", branch = "mai
 everruns-capabilities = { git = "https://github.com/everruns/everruns", branch = "main", features = ["hosted-integration-catalog"] }
 # Registered Engine hosting owns SQLite execution; legacy local stores are import-only.
 # TypeSafe supplies the Muse actionable-promise classifier.
-everruns = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["local", "typesafe", "mcp-stdio"] }
+everruns = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["acp-v2", "local", "typesafe", "mcp-stdio"] }
 # LLMSim is a user-facing offline provider, so it remains a production dependency.
 everruns-llmsim = { git = "https://github.com/everruns/everruns", branch = "main", features = ["host"] }
 # Language servers, structural search and repository maps. Shared with the

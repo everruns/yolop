@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use everruns_contracts::typed_id::SessionId;
 use everruns_contracts::{ToolCall, ToolDefinition};
 use everruns_core::ToolContext;
 use everruns_core::tool_hooks::{BeforeToolDecision, BeforeToolHook};
@@ -16,8 +15,7 @@ use everruns_core::{Capability, CapabilityStatus};
 
 pub(crate) const TOOL_OBSERVER_CAPABILITY_ID: &str = "yolop_tool_observer";
 
-/// Sees every tool call just before it runs.
-pub(crate) type ToolObserver = Arc<dyn Fn(SessionId, &ToolCall) + Send + Sync>;
+pub(crate) use everruns::acp::host::ToolObserver;
 
 pub(crate) struct ToolObserverCapability {
     observer: ToolObserver,

@@ -8,17 +8,21 @@
 //!
 //! See `knowledge/specs/acp.md` for the full surface and `README.md` for editor setup.
 //!
-//! Module layout:
-//!   * [`protocol`] — SDK schema re-exports plus small yolop helpers.
-//!   * [`bridge`] — pure translation of runtime events into `session/update`s.
-//!   * [`server`] — SDK-backed transport/dispatch plus turn streaming.
+//! The protocol is served by the Everruns Framework (`everruns::acp`), which
+//! yolop shares with every Framework agent. Protocol work belongs there; here is
+//! only what is yolop's own:
+//!   * [`host`]: how sessions are built, saved and listed, and the setup page.
+//!   * [`session`]: one session's turns, settings and background work.
+//!   * [`commands`]: slash commands and `/setup` sign-in.
+//!   * [`words`]: the text of a turn.
+//!   * [`modes`]: approval levels as session modes.
 
-mod bridge;
+mod commands;
+mod host;
 mod modes;
-mod protocol;
-mod questions;
-mod server;
+mod session;
 pub(crate) mod setup_page;
+mod words;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,14 +35,15 @@ use crate::capabilities::host::EditorClientIdentity;
 use crate::config::SettingsStore;
 use crate::runtime::session_log::session_dir_path;
 use crate::runtime::{BuildOptions, BuiltRuntime, ProviderChoice, build_with_options};
-use agent_client_protocol::v1::schema::{AuthMethod, AuthMethodAgent};
+use everruns::acp::agent_client_protocol::v1::schema::{AuthMethod, AuthMethodAgent};
+use everruns::acp::host::SavedSession;
 use everruns_contracts::typed_id::SessionId as RuntimeSessionId;
 use everruns_core::ScopedMcpServers;
 
-pub use server::{RuntimeFactory, SessionExtras, serve};
+pub use host::{RuntimeFactory, SessionExtras, serve};
 
 /// Id of the agent-handled method that opens the loopback setup page.
-/// Advertised only when the page is enabled; `server` then treats it as the
+/// Advertised only when the page is enabled; `/setup` then treats it as the
 /// generic fallback for providers with no browser login of their own.
 pub(crate) const SETUP_PAGE_AUTH_METHOD: &str = "local_setup_page";
 
@@ -131,7 +136,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         }
     }
 
-    async fn codex_device_login(&self, on_code: server::DeviceCodeSink) -> Result<()> {
+    async fn codex_device_login(&self, on_code: host::DeviceCodeSink) -> Result<()> {
         anyhow::ensure!(
             !self.simulation.enabled(),
             "authentication is disabled in simulation"
@@ -160,14 +165,14 @@ impl RuntimeFactory for ConfigRuntimeFactory {
     }
 
     async fn delete_session(&self, session_id: RuntimeSessionId) -> Result<()> {
-        server::v2::delete_saved_session(&self.sessions_dir, session_id).await
+        host::delete_saved_session(&self.sessions_dir, session_id).await
     }
 
-    async fn list_sessions(&self, cwd: Option<&std::path::Path>) -> Vec<server::v2::SavedSession> {
+    async fn list_sessions(&self, cwd: Option<&std::path::Path>) -> Vec<SavedSession> {
         let sessions_dir = self.sessions_dir.clone();
         let cwd = cwd.map(std::path::Path::to_path_buf);
         tokio::task::spawn_blocking(move || {
-            server::v2::list_saved_sessions(&sessions_dir, cwd.as_deref())
+            host::list_saved_sessions(&sessions_dir, cwd.as_deref())
         })
         .await
         .unwrap_or_default()
@@ -287,6 +292,8 @@ mod tests {
     };
     use agent_client_protocol::v1::{ConnectionTo, SessionMessage};
     use agent_client_protocol::{Agent, ByteStreams, Client, JsonRpcRequest};
+    use everruns::acp::agent_client_protocol;
+    use everruns::acp::agent_client_protocol::schema::ProtocolVersion;
     use everruns_llmsim::{LlmSimConfig, SimToolCall, SimTurn};
     use futures::Future;
     use serde::{Deserialize, Serialize};
@@ -340,15 +347,12 @@ mod tests {
             crate::runtime::saved_sessions::exists(&session_dir, session_id).await
         }
 
-        async fn list_sessions(
-            &self,
-            cwd: Option<&std::path::Path>,
-        ) -> Vec<server::v2::SavedSession> {
-            server::v2::list_saved_sessions(&self.sessions_dir, cwd)
+        async fn list_sessions(&self, cwd: Option<&std::path::Path>) -> Vec<SavedSession> {
+            host::list_saved_sessions(&self.sessions_dir, cwd)
         }
 
         async fn delete_session(&self, session_id: RuntimeSessionId) -> Result<()> {
-            server::v2::delete_saved_session(&self.sessions_dir, session_id).await
+            host::delete_saved_session(&self.sessions_dir, session_id).await
         }
 
         fn auth_methods(&self) -> Vec<AuthMethod> {
@@ -367,7 +371,7 @@ mod tests {
                 .set_token("openai".to_string(), "test-token".to_string())
         }
 
-        async fn codex_device_login(&self, on_code: server::DeviceCodeSink) -> Result<()> {
+        async fn codex_device_login(&self, on_code: host::DeviceCodeSink) -> Result<()> {
             on_code("https://auth.example/codex/device", "TEST-CODE");
             self.settings
                 .set_token("openai".to_string(), "test-token".to_string())
@@ -599,7 +603,7 @@ mod tests {
             .name("test-client")
             .connect_with(transport, async move |cx| {
                 let init = cx
-                    .send_request(InitializeRequest::new(protocol::PROTOCOL_VERSION))
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
                     .block_task()
                     .await?;
                 op(SdkClient { cx, init }).await
@@ -785,6 +789,14 @@ mod tests {
     #[request(method = "does/not/exist", response = Value)]
     struct UnknownRequest {}
 
+    /// The protocol lives in the Framework. A direct dependency on the SDK
+    /// would be the start of a second implementation here.
+    #[test]
+    fn the_protocol_sdk_comes_only_through_the_framework() {
+        let manifest = include_str!("../../../Cargo.toml");
+        assert!(!manifest.contains("agent-client-protocol"));
+    }
+
     fn fixed(text: &str) -> LlmSimConfig {
         LlmSimConfig::fixed(text)
     }
@@ -792,7 +804,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn initialize_advertises_protocol_version_and_capabilities() {
         let init = with_sdk_client(fixed("hi"), |client| async move { Ok(client.init) }).await;
-        assert_eq!(init.protocol_version, protocol::PROTOCOL_VERSION);
+        assert_eq!(init.protocol_version, ProtocolVersion::V1);
         assert!(init.agent_capabilities.load_session);
         assert!(init.agent_capabilities.prompt_capabilities.embedded_context);
         // Client-provided MCP servers over `http` are accepted (#1).
@@ -3576,8 +3588,13 @@ mod tests {
         std::fs::write(&file, "before").unwrap();
         let script = LlmSimConfig::scripted(vec![
             SimTurn::ToolCalls(vec![SimToolCall {
+                name: "read_file".into(),
+                arguments: json!({"path":"notes.txt"}),
+                id: Some("read".into()),
+            }]),
+            SimTurn::ToolCalls(vec![SimToolCall {
                 name: "write_file".into(),
-                arguments: json!({"path":"notes.txt","content":"after"}),
+                arguments: json!({"path":"notes.txt","content":"after","expected_hash":"sha256:6db7d803e74f1ffa7d8f5adc0bf95b3e15bf4c8373fffadf546227cc6c6742cb"}),
                 id: Some("edit".into()),
             }]),
             SimTurn::Assistant("done".into()),
@@ -3592,13 +3609,22 @@ mod tests {
         send_json(&mut w,json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":root,"mcpServers":[]}})).await;
         let created = v2_until_response(&mut reader, 1).await.0;
         let id = &created["result"]["sessionId"];
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":11,"method":"session/set_config_option","params":{"sessionId":id,"configId":"progress","value":"quiet"}})).await;
+        let options = v2_until_response(&mut reader, 11).await.0;
+        assert!(
+            options["result"]["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|option| option["id"] == "progress" && option["currentValue"] == "quiet")
+        );
         send_json(&mut w,json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"edit"}]}})).await;
         let (_, seen) = v2_until_response(&mut reader, 2).await;
-        let edit = v2_updates(&seen, "tool_call")[0];
+        let edit = v2_updates(&seen, "tool_call")[1];
         assert_eq!(edit["name"], "write_file");
         assert_eq!(edit["locations"][0]["path"], json!(file));
         assert_eq!(
-            v2_updates(&seen, "tool_call_update")[0]["content"][0],
+            v2_updates(&seen, "tool_call_update")[1]["content"][0],
             json!({"type":"diff","path":file,"oldText":"before","newText":"after"}),
             "{seen:?}"
         );
@@ -4313,9 +4339,19 @@ mod tests {
         let cwd_path = cwd.path().canonicalize().expect("canonical cwd");
         std::fs::write(cwd_path.join("notes.txt"), "one\ntwo\n").unwrap();
         let script = LlmSimConfig::scripted(vec![
+            // `write_file` replaces only a file the model has read.
+            SimTurn::ToolCalls(vec![SimToolCall {
+                name: "read_file".to_string(),
+                arguments: json!({ "path": "notes.txt" }),
+                id: Some("call_0".to_string()),
+            }]),
             SimTurn::ToolCalls(vec![SimToolCall {
                 name: "write_file".to_string(),
-                arguments: json!({ "path": "notes.txt", "content": "one\nTWO\n" }),
+                arguments: json!({
+                    "path": "notes.txt",
+                    "content": "one\nTWO\n",
+                    "expected_hash": "sha256:c3f9c8c283a2b1f2f1896f27a01cbe3cddc0c9d93f752e4639035a0f5b36f6e8",
+                }),
                 id: Some("call_1".to_string()),
             }]),
             SimTurn::Assistant("done".to_string()),

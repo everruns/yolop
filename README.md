@@ -129,7 +129,7 @@ a design alongside the task checklist. Clients without a plan view get the
 text in chat.
 
 A fork starts an independent conversation with the visible text and images
-from an open session. It shares the working directory you select. Rewinding
+from an open session. It shares the working directory you select. In ACP v2, rewinding
 to a checkpoint in the editor changes conversation history and leaves files
 alone. Use the workspace checkpoint commands to restore files separately.
 

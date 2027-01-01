@@ -10,7 +10,9 @@
 
 use crate::config::ApprovalMode;
 
-use super::protocol::{SessionMode, SessionModeId, SessionModeState};
+use everruns::acp::agent_client_protocol::v1::schema::{
+    SessionMode, SessionModeId, SessionModeState,
+};
 
 /// All approval levels, ordered strictest → laxest for the mode picker.
 const MODES: [ApprovalMode; 3] = [
