@@ -6,11 +6,11 @@ description: Defines the acp, agent client protocol support contract for Yolop.
 
 # ACP, Agent Client Protocol support
 
-Status: v1 and v2 Preview agent adapters (stdio transport). Keyed prompts use
-native durable admission receipts. The key-to-message mapping matches the
-companion Everruns `IdempotencyKey` contract; replace the compatibility mapping
-with that type when the aligned published dependency family includes it.
-Local-command receipt retention is bounded per live session; reaching the bound
+Status: v1 and v2 Preview agent adapters (stdio transport), served by the
+Everruns Framework's `everruns::acp`, which yolop shares with every Framework
+agent. Protocol work lands there; yolop supplies its sessions, commands and
+settings. Keyed prompts use native durable admission receipts
+(`IdempotencyKey`). Local-command receipt retention is bounded per live session; reaching the bound
 rejects new keyed commands rather than forgetting earlier keys and rerunning retries.
 
 ## Why
@@ -240,7 +240,7 @@ below).
 
 While a turn runs, runtime events are translated into `session/update`
 notifications. The mapping is a pure, per-turn state machine
-(`acp::bridge::Translator`) so it is fully unit-testable:
+(`everruns::acp::host::Translator`) so it is fully unit-testable:
 
 | Runtime event | ACP update |
 |---------------|-----------|
@@ -343,8 +343,8 @@ diff.
 ## Protocol v2
 
 ACP v2 is in Preview. It is what Zed's Delta requires of external agents, and the
-reason yolop speaks it before it is stable. Everything is in
-`src/editor/acp/server/v2.rs` (activity reporting in `v2/activity.rs`), as a translation layer over the v1 session core:
+reason yolop speaks it before it is stable. It lives in the Framework
+(`acp-v2` feature) as a translation layer over the v1 session core:
 the same runtime, turn loop, approvals, and slash commands, with v2 handlers
 mapping requests onto the shared helpers and a `Link` translating each v1
 `session/update` the core emits. A second turn loop would drift.
@@ -434,23 +434,19 @@ spec defines no other).
 
 ```
 src/editor/acp/
-  mod.rs        # module root: production RuntimeFactory, run_stdio entry, e2e tests
-  protocol.rs   # SDK-backed ACP schema shim plus yolop helpers
-  bridge.rs     # pure runtime-event → session/update translation (Translator)
-  server.rs     # SDK transport/dispatch wiring, session map, turn streaming
-  server/v2.rs  # protocol v2 handlers and v1 → v2 update translation
-  setup_page.rs # loopback provider form (opt-in, see above)
+  mod.rs        # production RuntimeFactory, run_stdio entry, e2e tests
+  host.rs       # AcpHost: build, save, list and delete sessions, sign-in
+  session.rs    # AcpSession: turns, settings, background wake turns
+  commands.rs   # slash commands and /setup sign-in
+  words.rs      # text of a turn: recovery hints, hidden apologies
+  modes.rs      # approval levels as session modes
+  setup_page.rs # loopback provider form (see above)
 ```
 
-Concurrency model in `server::serve`:
-
-- The upstream Rust SDK owns newline JSON-RPC parsing, serialization, typed
-  request dispatch, and response correlation.
-- `session/prompt` runs in its own Tokio task so SDK dispatch keeps processing
-  `session/cancel` notifications during a turn.
-- `serve` hands the SDK `Lines` transport to `Agent.protocol_router()`, which
-  runs until the client closes its input, so a disconnect still winds the agent
-  process down even mid-turn.
+Decision: yolop has no protocol code and no direct dependency on the ACP SDK,
+which it reaches through `everruns::acp::agent_client_protocol`. A test keeps
+the SDK out of `Cargo.toml`. Transport, dispatch, the turn loop, queueing,
+event translation and all of v2 are upstream.
 
 `serve` is generic over the byte streams and a `RuntimeFactory`, so the binary
 wires it to real stdin/stdout with a provider-backed factory while tests drive
@@ -458,13 +454,12 @@ it over `tokio::io::duplex` pipes with a scripted llmsim runtime.
 
 ## Testing
 
-Three layers, all offline (no API key):
+Wire types, translation and the v2 layer are tested in the Framework. Here, all
+offline (no API key):
 
-1. **Wire types** (`protocol.rs`), SDK schema round-trips assert exact field
-   casing and discriminator values against the published schema.
-2. **Translation** (`bridge.rs`), the `Translator` is exercised per event type
-   (deltas, tool lifecycle, todos→plan, dedup, streamed-vs-completed).
-3. **End-to-end** (`mod.rs`), a real `serve` loop over duplex pipes driven by
+1. **Yolop's own parts** (`host.rs`, `commands.rs`, `words.rs`): sign-in,
+   command parsing, recovery text and checkpoint outcomes.
+2. **End-to-end** (`mod.rs`), a real `serve` loop over duplex pipes driven by
    an in-memory ACP client: the full `initialize` → `session/new` →
    `session/prompt` handshake, `session/load` history replay across an ACP
    server restart, unknown-method and unknown-session errors, scripted tool

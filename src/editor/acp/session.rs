@@ -1,0 +1,543 @@
+//! One yolop session behind the shared ACP server.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use everruns::acp::agent_client_protocol::Error as AcpError;
+use everruns::acp::agent_client_protocol::v1::schema::{
+    Meta, SessionConfigId, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionModeState,
+};
+use everruns::acp::host::{
+    AcpCommand, AcpSession, ClientHandle, CommandCall, EventFeed, FeedItem, HostError, TurnFailure,
+    TurnRequest, TurnText, Wake, WakeSource,
+};
+use everruns_contracts::typed_id::MessageId;
+use everruns_core::command::CommandDescriptor;
+use everruns_core::events::Event;
+use everruns_core::session_services::SessionScheduleStore;
+use everruns_core::session_task::{SessionTask, SessionTaskRegistry, TASK_KIND_MONITOR};
+use everruns_core::{ContentPart, InputMessage};
+use serde_json::json;
+use tokio::sync::broadcast;
+
+use super::host::{SetupPage, meta};
+use super::words::Words;
+use super::{commands, modes};
+use crate::capabilities::herdr::HerdrState;
+use crate::config::SettingsStore;
+use crate::exec::worktree::WorktreeManager;
+use crate::runtime::background_wake::{
+    WakeHandoff, WakeMessage, WakeReceiver, coalesce_pending_wakes, completion_already_observed,
+    input_for_wake, task_handoff,
+};
+use crate::runtime::credit_exhaustion::CreditExhaustion;
+use crate::runtime::session::{command_descriptors, turn_failure_hints, turn_failure_message};
+use crate::runtime::{BuiltRuntime, ModelState, RuntimeHandles};
+use crate::session_state::task_completion;
+
+const MODEL_CONFIG_ID: &str = "model";
+const REASONING_EFFORT_CONFIG_ID: &str = "reasoning_effort";
+/// The approval level as a `mode`-category option. ACP v2 removed session
+/// modes for exactly this, and v1 clients that understand config options
+/// prefer them over `modes`, which v1 keeps sending for older clients.
+const MODE_CONFIG_ID: &str = "mode";
+
+/// Names an admitted message whose turn [`RuntimeHandles::execute_input`]
+/// should wait for instead of sending the message again.
+const OBSERVE_ADMISSION: &str = "yolop.observe_admission";
+
+pub(super) struct YolopSession {
+    handles: RuntimeHandles,
+    model: ModelState,
+    settings: Arc<SettingsStore>,
+    worktree: Arc<WorktreeManager>,
+    setup: Arc<SetupPage>,
+    /// What the runtime listed while it started; read once.
+    startup_commands: Mutex<Option<Vec<CommandDescriptor>>>,
+    skill_commands: Vec<CommandDescriptor>,
+    background: Arc<Background>,
+    wakes: Mutex<Option<WakeReceiver>>,
+}
+
+/// Background work of a session, shared with its wake source.
+struct Background {
+    handles: RuntimeHandles,
+    settings: Arc<SettingsStore>,
+    registry: Arc<dyn SessionTaskRegistry>,
+    schedules: Arc<dyn SessionScheduleStore>,
+    /// Task ids already surfaced to the client (wake notice, wake turn, or
+    /// next-turn reconcile), so the reconcile backstop never repeats them.
+    reported: Mutex<HashSet<String>>,
+}
+
+impl YolopSession {
+    pub fn new(built: BuiltRuntime, setup: Arc<SetupPage>) -> Self {
+        Self {
+            background: Arc::new(Background {
+                handles: built.handles.clone(),
+                settings: built.settings.clone(),
+                registry: built.task_registry,
+                schedules: built.task_schedule_store,
+                reported: Mutex::new(HashSet::new()),
+            }),
+            handles: built.handles,
+            model: built.model,
+            settings: built.settings,
+            worktree: built.worktree,
+            setup,
+            startup_commands: Mutex::new(Some(built.startup.capability_commands)),
+            skill_commands: built.startup.skill_commands,
+            wakes: Mutex::new(Some(built.background_wake)),
+        }
+    }
+
+    fn set_approval_mode(&self, id: &str) -> Result<(), AcpError> {
+        let mode = modes::approval_mode_from_id(id)
+            .ok_or_else(|| invalid_params(format!("unknown session mode `{id}`")))?;
+        self.settings
+            .set_approval_mode(mode)
+            .map_err(|error| AcpError::internal_error().data(format!("set approval mode: {error}")))
+    }
+
+    async fn model_options(&self) -> Vec<SessionConfigOption> {
+        let model = &self.model;
+        let choices = model
+            .model_options()
+            .await
+            .into_iter()
+            .map(|(value, name, group)| {
+                SessionConfigSelectOption::new(value, format!("{group}: {name}"))
+            })
+            .collect::<Vec<_>>();
+        let selected = format!("{}:{}", model.provider_name(), model.model_id());
+        let mut options = vec![
+            SessionConfigOption::select(
+                SessionConfigId::new(MODEL_CONFIG_ID),
+                "Model",
+                selected,
+                choices,
+            )
+            .category(SessionConfigOptionCategory::Model),
+        ];
+        let efforts = model.reasoning_effort_options();
+        if !efforts.is_empty() {
+            let selected = model
+                .reasoning_effort()
+                .or_else(|| model.default_reasoning_effort())
+                .unwrap_or_else(|| efforts[0].value.clone());
+            let choices = efforts
+                .into_iter()
+                .map(|effort| SessionConfigSelectOption::new(effort.value, effort.label))
+                .collect::<Vec<_>>();
+            options.push(
+                SessionConfigOption::select(
+                    SessionConfigId::new(REASONING_EFFORT_CONFIG_ID),
+                    "Reasoning effort",
+                    selected,
+                    choices,
+                )
+                .category(SessionConfigOptionCategory::ThoughtLevel),
+            );
+        }
+        options
+    }
+}
+
+fn invalid_params(message: impl Into<String>) -> AcpError {
+    AcpError::invalid_params().data(message.into())
+}
+
+#[async_trait]
+impl AcpSession for YolopSession {
+    fn session(&self) -> &everruns::Session {
+        &self.handles.session
+    }
+
+    fn workspace_root(&self) -> Option<PathBuf> {
+        Some(self.worktree.active_root())
+    }
+
+    async fn opened(&self, client: ClientHandle) {
+        self.setup.offer(&self.settings, client).await;
+    }
+
+    async fn close(&self) {
+        // Same teardown contract as the TUI and `--print`: let the trace
+        // extensions export their final events before the runtime drops and
+        // their servers are killed.
+        self.handles.flush_trace_exporters().await;
+    }
+
+    async fn watch_events(&self) -> Box<dyn EventFeed> {
+        Box::new(LiveEvents(self.handles.events.subscribe()))
+    }
+
+    async fn log_position(&self) -> u64 {
+        self.handles
+            .host
+            .events()
+            .await
+            .map_or(0, |events| events.len() as u64)
+    }
+
+    async fn events_since(&self, position: u64) -> Result<Vec<Event>, HostError> {
+        let mut events = self.handles.host.events().await?;
+        let start = usize::try_from(position)?.min(events.len());
+        Ok(events.split_off(start))
+    }
+
+    fn prompt_input(&self, text: String, images: Vec<ContentPart>) -> InputMessage {
+        self.model.input_message_with_images(text, images)
+    }
+
+    fn reject_prompt(&self, text: &str) -> Option<String> {
+        commands::refuse_token(self.setup.factory.as_ref(), text)
+    }
+
+    async fn admit(&self, id: MessageId, input: InputMessage) -> Result<(), HostError> {
+        self.handles.admit_input(id, input).await?;
+        Ok(())
+    }
+
+    async fn before_prompt(&self) -> Vec<String> {
+        self.background.unannounced().await
+    }
+
+    async fn run_turn(
+        &self,
+        turn: TurnRequest,
+        say: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<everruns::Turn, HostError> {
+        let mut input = turn.input;
+        if let Some(id) = turn.admission {
+            input
+                .metadata
+                .get_or_insert_default()
+                .insert(OBSERVE_ADMISSION.into(), json!(id));
+        }
+        Ok(self
+            .handles
+            .run_turn_with_reasoning_recovery(&self.model, input, turn.cancellation, say)
+            .await?)
+    }
+
+    fn continuation_input(&self, text: &str) -> InputMessage {
+        task_completion::tag_continuation(self.model.input_message(text))
+    }
+
+    fn turn_text(&self) -> Box<dyn TurnText> {
+        Box::new(Words::new(self.model.provider_name()))
+    }
+
+    fn take_notice(&self) -> Option<String> {
+        self.handles.checkpoints.take_notice()
+    }
+
+    fn failure(&self, error: &str) -> TurnFailure {
+        let summary = turn_failure_message(error);
+        // One markdown block with blank-line separated paragraphs so Paseo
+        // renders clickable links instead of gluing the raw provider text, the
+        // key URL, and the hint into one run. The engine's credit wait reports
+        // itself through its own `turn.credit_shortfall` notice.
+        let messages = match CreditExhaustion::detect(error) {
+            Some(exhaustion) => vec![exhaustion.markdown_block(&summary)],
+            None => {
+                let effort = self.model.reasoning_effort();
+                let mut messages = vec![format!("\n\nturn error: {summary}\n\n")];
+                messages.extend(turn_failure_hints(error, effort.as_deref()));
+                messages
+            }
+        };
+        TurnFailure { summary, messages }
+    }
+
+    /// A turn that ended on a question only the person can answer marks the
+    /// session blocked for herdr.
+    async fn turn_finished(&self, turn: &everruns::Turn) {
+        let events = match self.handles.host.events().await {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(%error, "acp: cannot read the completion check");
+                return;
+            }
+        };
+        let background = self
+            .tasks()
+            .await
+            .is_some_and(|tasks| task_completion::has_pending_execution(&tasks));
+        if task_completion::ended_blocked(&events, turn, background) {
+            self.handles.report_herdr_state(HerdrState::Blocked);
+        }
+    }
+
+    async fn turn_cancelled(&self) {
+        self.handles.report_herdr_state(HerdrState::Idle);
+    }
+
+    fn wakes(&self) -> Option<Box<dyn WakeSource>> {
+        let receiver = self.wakes.lock().unwrap().take()?;
+        Some(Box::new(Wakes {
+            receiver,
+            next: None,
+            background: self.background.clone(),
+        }))
+    }
+
+    async fn tasks(&self) -> Option<Vec<SessionTask>> {
+        self.background.tasks().await.ok()
+    }
+
+    async fn stop_tasks(&self) -> Result<usize, HostError> {
+        let Background {
+            registry,
+            schedules,
+            ..
+        } = self.background.as_ref();
+        let live = self
+            .background
+            .tasks()
+            .await?
+            .into_iter()
+            .filter(|task| !task.state.is_terminal())
+            .collect::<Vec<_>>();
+        for task in &live {
+            if task.kind == TASK_KIND_MONITOR {
+                crate::capabilities::monitor_cancel::cancel_monitor_task(
+                    task,
+                    registry.as_ref(),
+                    schedules.as_ref(),
+                )
+                .await?;
+            } else if task.cancel_requested_at.is_none() {
+                registry.request_cancel(task.session_id, &task.id).await?;
+            }
+        }
+        Ok(live.len())
+    }
+
+    async fn config_options(&self) -> Vec<SessionConfigOption> {
+        let mut options = self.model_options().await;
+        let state = modes::session_mode_state(self.settings.snapshot().approval_mode());
+        options.push(
+            SessionConfigOption::select(
+                SessionConfigId::new(MODE_CONFIG_ID),
+                "Approval",
+                state.current_mode_id.to_string(),
+                state
+                    .available_modes
+                    .into_iter()
+                    .map(|mode| {
+                        SessionConfigSelectOption::new(mode.id.to_string(), mode.name)
+                            .description(mode.description)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        );
+        options
+    }
+
+    async fn set_config_option(&self, config_id: &str, value: &str) -> Result<(), AcpError> {
+        match config_id {
+            MODEL_CONFIG_ID => self.model.select_model_id(value).await,
+            REASONING_EFFORT_CONFIG_ID => self.model.select_reasoning_effort(value).await,
+            MODE_CONFIG_ID => return self.set_approval_mode(value),
+            other => Err(anyhow::anyhow!("unknown session config option `{other}`")),
+        }
+        .map_err(|error| invalid_params(error.to_string()))
+    }
+
+    fn modes(&self) -> Option<SessionModeState> {
+        Some(modes::session_mode_state(
+            self.settings.snapshot().approval_mode(),
+        ))
+    }
+
+    fn set_mode(&self, mode_id: &str) -> Result<(), AcpError> {
+        self.set_approval_mode(mode_id)
+    }
+
+    async fn commands(&self) -> Result<Vec<AcpCommand>, HostError> {
+        let startup = self.startup_commands.lock().unwrap().take();
+        let mut list = match startup {
+            Some(list) => list,
+            None => command_descriptors(self.handles.session.commands().await?),
+        };
+        commands::add_setup_commands(&mut list);
+        list.extend(self.skill_commands.clone());
+        Ok(list.iter().map(commands::offered).collect())
+    }
+
+    fn commands_meta(&self) -> Option<Meta> {
+        meta(json!({ "yolop.dev/acp": { "argSuggestions": true } }))
+    }
+
+    fn parse_command(&self, prompt: &str, _commands: &[AcpCommand]) -> Option<CommandCall> {
+        commands::parse(prompt)
+    }
+
+    async fn handle_command(&self, call: &CommandCall, client: &ClientHandle) -> bool {
+        let provider = self.model.provider_name();
+        commands::sign_in(self.setup.factory.as_ref(), &provider, call, client).await
+    }
+
+    async fn run_command(
+        &self,
+        name: &str,
+        arguments: Option<&str>,
+    ) -> Result<everruns::CommandOutput, HostError> {
+        let session = &self.handles.session;
+        // `/model` is the model menu of `/setup`.
+        if name == "model" {
+            let menu = format!("menu {}", arguments.unwrap_or_default());
+            return Ok(session.run_command("setup", Some(&menu)).await?);
+        }
+        Ok(session.run_command(name, arguments).await?)
+    }
+
+    fn command_changes_all_sessions(&self, name: &str) -> bool {
+        matches!(name, "model" | "logout" | "provider" | "setup")
+    }
+}
+
+struct LiveEvents(broadcast::Receiver<Event>);
+
+#[async_trait]
+impl EventFeed for LiveEvents {
+    async fn next(&mut self) -> FeedItem {
+        match self.0.recv().await {
+            Ok(event) => FeedItem::Event(Box::new(event)),
+            Err(broadcast::error::RecvError::Lagged(_)) => FeedItem::Lagged,
+            Err(broadcast::error::RecvError::Closed) => FeedItem::Closed,
+        }
+    }
+}
+
+/// Completions of `spawn_background` work and due schedules. The protocol only
+/// runs turns while a prompt is in flight, so nothing else would react to a
+/// task that finishes between prompts. See knowledge/specs/background.md.
+struct Wakes {
+    receiver: WakeReceiver,
+    next: Option<WakeMessage>,
+    background: Arc<Background>,
+}
+
+#[async_trait]
+impl WakeSource for Wakes {
+    async fn ready(&mut self) -> bool {
+        if self.next.is_none() {
+            self.next = self.receiver.recv().await;
+        }
+        self.next.is_some()
+    }
+
+    async fn take(&mut self) -> Wake {
+        let Some(message) = self.next.take() else {
+            return Wake::default();
+        };
+        // Completions that accumulated while the foreground turn held the
+        // lock are one observation point, not separate model obligations.
+        let message = coalesce_pending_wakes(message, &mut self.receiver)
+            .resolve_artifacts(self.background.handles.host.files.clone().as_ref());
+        self.background.wake(&message).await
+    }
+}
+
+impl Background {
+    async fn tasks(&self) -> everruns_contracts::error::Result<Vec<SessionTask>> {
+        self.registry.list(self.handles.session_id, None).await
+    }
+
+    async fn wake(&self, message: &WakeMessage) -> Wake {
+        let mut wake = Wake::default();
+        if self.already_handled(message).await {
+            wake.notice = Some(format!(
+                "{}\n✓ background task completion already handled",
+                message.notice_text()
+            ));
+        } else if !message.is_coordination() && !self.settings.snapshot().proactive_wake_enabled() {
+            wake.notice = Some(
+                "✓ background task finished — see /background (proactive wake off)".to_string(),
+            );
+        } else {
+            self.mark_reported(message);
+            wake.notice = Some(message.notice_text());
+            wake.input = Some(input_for_wake(message));
+            wake.admission = message.admission();
+        }
+        wake
+    }
+
+    /// Whether a turn has read this completion already.
+    async fn already_handled(&self, message: &WakeMessage) -> bool {
+        if message.already_observed() {
+            return true;
+        }
+        let host = &self.handles.host;
+        let Some(id) = message.admission() else {
+            return !message.is_coordination()
+                && host
+                    .events()
+                    .await
+                    .is_ok_and(|events| completion_already_observed(message, &events));
+        };
+        if let Ok(session) = host.engine.resume(self.handles.session_id).await
+            && let Ok(Some(admission)) = session.admission(id).await
+            && let Ok(Some(assignment)) = admission.assignment().await
+        {
+            return assignment.steered;
+        }
+        false
+    }
+
+    fn mark_reported(&self, message: &WakeMessage) {
+        self.reported.lock().unwrap().extend(message.task_ids());
+    }
+
+    /// Backstop for completions that never got a wake announcement (missed
+    /// wake, notice-only opt-out, session gap): finished background tasks the
+    /// agent has not observed (via `list_tasks`/`get_task`) and this session
+    /// has not reported. Returns one summary per task.
+    async fn unannounced(&self) -> Vec<String> {
+        let tasks = match self.tasks().await {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                tracing::debug!(%error, "acp: reconcile list background tasks failed");
+                return Vec::new();
+            }
+        };
+        let events = match self.handles.host.events().await {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::debug!(%error, "acp: reconcile load events failed");
+                return Vec::new();
+            }
+        };
+        let mut texts = Vec::new();
+        for task in tasks.into_iter().filter(|task| task.state.is_terminal()) {
+            let Some(single) = task_handoff(task) else {
+                continue;
+            };
+            if self.reported.lock().unwrap().contains(&single.task_id) {
+                continue;
+            }
+            let message = WakeMessage::handoff_message(
+                format!("background task {} finished", single.task_id),
+                WakeHandoff {
+                    version: 1,
+                    tasks: vec![single],
+                    omitted_tasks: 0,
+                },
+            );
+            if completion_already_observed(&message, &events) {
+                continue;
+            }
+            self.mark_reported(&message);
+            texts.push(message.notice_text());
+        }
+        texts
+    }
+}

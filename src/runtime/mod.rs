@@ -3826,15 +3826,10 @@ fn apply_speed(mut input: InputMessage, speed: Option<String>) -> InputMessage {
     input
 }
 
-/// Session instructions supplied by an ACP v2 client (`systemPrompt`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClientSystemPrompt {
-    /// Added after yolop's own system prompt.
-    Append(String),
-    /// Replaces yolop's shipped system prompt. Tools, approvals and workspace
-    /// context are unchanged.
-    Override(String),
-}
+/// Session instructions supplied by an ACP v2 client (`systemPrompt`): added
+/// after yolop's own system prompt, or replacing the shipped one. Tools,
+/// approvals and workspace context are unchanged either way.
+pub use everruns::acp::host::ClientSystemPrompt;
 
 /// The prompt the harness starts from: the shipped one, with a client's
 /// instructions appended or standing in for it.
@@ -12305,7 +12300,9 @@ mod tests {
         // discovery/activation schemas that are intentionally eager.
         // 0.53 adds snapshot-aware list_tasks polling guidance. The measured
         // provider-visible surface grows by 66 bytes; keep all other budgets.
-        const BASELINE_TOOL_DEFINITION_BYTES: usize = 28_901 + 66;
+        // `write_file` now says that replacing a file takes its current hash
+        // (everruns#6286): 147 bytes.
+        const BASELINE_TOOL_DEFINITION_BYTES: usize = 28_901 + 66 + 147;
         // 2026-09-12: 13,700 -> 14,350. `spawn_background` joined the
         // never-defer allowlist, so its real 1061-byte schema replaced the
         // ~45-byte deferred stub in the eager surface. Measured 14,302 locally
@@ -12581,7 +12578,8 @@ mod tests {
                         name: "write_file".to_string(),
                         arguments: serde_json::json!({
                             "path": "note.txt",
-                            "content": "after\n"
+                            "content": "after\n",
+                            "expected_hash": "sha256:9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb"
                         }),
                         id: None,
                     }]),
