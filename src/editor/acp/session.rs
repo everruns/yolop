@@ -1,6 +1,11 @@
 //! One yolop session behind the shared ACP server.
 
+use crate::session_state::checkpoint::RestoreMode;
+use everruns::hosting::SessionHosting;
+use everruns_core::RuntimeMessage;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +55,7 @@ const MODE_CONFIG_ID: &str = "mode";
 const OBSERVE_ADMISSION: &str = "yolop.observe_admission";
 
 pub(super) struct YolopSession {
+    quiet: AtomicBool,
     handles: RuntimeHandles,
     model: ModelState,
     settings: Arc<SettingsStore>,
@@ -74,8 +80,40 @@ struct Background {
 }
 
 impl YolopSession {
+    async fn live_tasks(&self) -> Result<Vec<SessionTask>, HostError> {
+        Ok(self
+            .background
+            .tasks()
+            .await?
+            .into_iter()
+            .filter(|task| !task.state.is_terminal())
+            .collect())
+    }
+
+    async fn cancel_tasks(&self, live: &[SessionTask]) -> Result<usize, HostError> {
+        let Background {
+            registry,
+            schedules,
+            ..
+        } = self.background.as_ref();
+        for task in live {
+            if task.kind == TASK_KIND_MONITOR {
+                crate::capabilities::monitor_cancel::cancel_monitor_task(
+                    task,
+                    registry.as_ref(),
+                    schedules.as_ref(),
+                )
+                .await?;
+            } else if task.cancel_requested_at.is_none() {
+                registry.request_cancel(task.session_id, &task.id).await?;
+            }
+        }
+        Ok(live.len())
+    }
+
     pub fn new(built: BuiltRuntime, setup: Arc<SetupPage>) -> Self {
         Self {
+            quiet: AtomicBool::new(false),
             background: Arc::new(Background {
                 handles: built.handles.clone(),
                 settings: built.settings.clone(),
@@ -146,12 +184,140 @@ impl YolopSession {
     }
 }
 
+fn internal_error(error: impl std::fmt::Display) -> AcpError {
+    AcpError::internal_error().data(error.to_string())
+}
+
 fn invalid_params(message: impl Into<String>) -> AcpError {
     AcpError::invalid_params().data(message.into())
 }
 
 #[async_trait]
 impl AcpSession for YolopSession {
+    fn show_progress(&self) -> bool {
+        !self.quiet.load(Ordering::Relaxed)
+    }
+    fn context_usage(&self, event: &Event) -> Option<(u64, u64)> {
+        let used = match &event.data {
+            everruns_core::EventData::ContextCompacted(data) => data.tokens_after?,
+            _ => crate::event_usage::context_tokens_for_event(event)?.into(),
+        };
+        Some((
+            used,
+            crate::event_usage::context_window(&self.model)?.into(),
+        ))
+    }
+    async fn child_events(
+        &self,
+        child: everruns_contracts::typed_id::SessionId,
+    ) -> Result<Vec<Event>, HostError> {
+        Ok(self.handles.host.session_events(child).await?)
+    }
+    async fn cancel_child(&self, task: &str) -> Result<(), HostError> {
+        self.background
+            .registry
+            .request_cancel(self.handles.session_id, task)
+            .await?;
+        Ok(())
+    }
+    fn checkpoints(&self) -> std::collections::BTreeMap<i32, String> {
+        self.handles.checkpoints.active_boundaries()
+    }
+    async fn rewind(&self, cursor: &str) -> Result<(), AcpError> {
+        let manager = &self.handles.checkpoints;
+        let boundary = manager
+            .list()
+            .into_iter()
+            .find(|c| c.id == cursor)
+            .ok_or_else(|| invalid_params("stale cursor"))?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let live = self.live_tasks().await.map_err(internal_error)?;
+                if live
+                    .iter()
+                    .any(|task| task.created_at < boundary.created_at)
+                {
+                    return Err(invalid_params(
+                        "a task from before the rewind point is still running",
+                    ));
+                }
+                if self.cancel_tasks(&live).await.map_err(internal_error)? == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Ok::<_, AcpError>(())
+        })
+        .await
+        .map_err(|_| AcpError::internal_error())??;
+        let preview = manager
+            .prepare_rewind(cursor, RestoreMode::Conversation)
+            .map_err(internal_error)?;
+        manager
+            .confirm(&preview.token)
+            .await
+            .map_err(internal_error)?;
+
+        Ok(())
+    }
+    async fn fork_history(&self, until: Option<String>) -> Result<Vec<RuntimeMessage>, AcpError> {
+        use everruns_core::RuntimeMessageRole;
+        let mut messages = self
+            .handles
+            .host
+            .messages(self.handles.session_id)
+            .await
+            .map_err(internal_error)?;
+        if let Some(id) = until {
+            let boundary = messages
+                .iter()
+                .position(|m| m.id.to_string() == id)
+                .ok_or_else(|| invalid_params("stale cursor"))?;
+            messages.truncate(boundary);
+        }
+        // The native seed API accepts conversation only. Do not carry over
+        // tool calls without results, provider state, control flags or receipts.
+        let history: Vec<_> = messages
+            .into_iter()
+            .filter_map(|m| {
+                if m.is_turn_continuation() {
+                    return None;
+                }
+                let mut copy = match m.role {
+                    RuntimeMessageRole::User => RuntimeMessage::user(""),
+                    RuntimeMessageRole::Agent => RuntimeMessage::assistant(""),
+                    _ => return None,
+                };
+                copy.content = m
+                    .content
+                    .into_iter()
+                    .filter(|part| matches!(part, ContentPart::Text(_) | ContentPart::Image(_)))
+                    .collect();
+                (!copy.content.is_empty()).then_some(copy)
+            })
+            .collect();
+        if history.len() > 4096
+            || serde_json::to_vec(&history).map_err(internal_error)?.len() > 4 * 1024 * 1024
+        {
+            return Err(invalid_params("fork exceeds native conversation limits"));
+        }
+        Ok(history)
+    }
+    async fn seed_history(&self, history: Vec<RuntimeMessage>) -> Result<(), HostError> {
+        let host = &self.handles.host;
+        if !history.is_empty() {
+            if !host
+                .profile
+                .seed_history(self.handles.session_id, uuid::Uuid::new_v4(), history)
+                .await?
+            {
+                return Err("fork destination is not empty".into());
+            }
+            host.synchronize().await?;
+        }
+        Ok(())
+    }
+
     fn session(&self) -> &everruns::Session {
         &self.handles.session
     }
@@ -168,6 +334,9 @@ impl AcpSession for YolopSession {
         // Same teardown contract as the TUI and `--print`: let the trace
         // extensions export their final events before the runtime drops and
         // their servers are killed.
+        if let Err(error) = self.handles.host.stop_supervisor().await {
+            tracing::warn!(%error, "session supervisor failed");
+        }
         self.handles.flush_trace_exporters().await;
     }
 
@@ -175,18 +344,14 @@ impl AcpSession for YolopSession {
         Box::new(LiveEvents(self.handles.events.subscribe()))
     }
 
-    async fn log_position(&self) -> u64 {
-        self.handles
-            .host
-            .events()
-            .await
-            .map_or(0, |events| events.len() as u64)
-    }
-
+    // Use the Framework's high-water mark for log_position. Durable
+    // sequences keep their meaning across rewinds and transient diagnostics.
     async fn events_since(&self, position: u64) -> Result<Vec<Event>, HostError> {
-        let mut events = self.handles.host.events().await?;
-        let start = usize::try_from(position)?.min(events.len());
-        Ok(events.split_off(start))
+        Ok(self
+            .handles
+            .host
+            .events_after(i32::try_from(position)?)
+            .await?)
     }
 
     fn prompt_input(&self, text: String, images: Vec<ContentPart>) -> InputMessage {
@@ -291,31 +456,7 @@ impl AcpSession for YolopSession {
     }
 
     async fn stop_tasks(&self) -> Result<usize, HostError> {
-        let Background {
-            registry,
-            schedules,
-            ..
-        } = self.background.as_ref();
-        let live = self
-            .background
-            .tasks()
-            .await?
-            .into_iter()
-            .filter(|task| !task.state.is_terminal())
-            .collect::<Vec<_>>();
-        for task in &live {
-            if task.kind == TASK_KIND_MONITOR {
-                crate::capabilities::monitor_cancel::cancel_monitor_task(
-                    task,
-                    registry.as_ref(),
-                    schedules.as_ref(),
-                )
-                .await?;
-            } else if task.cancel_requested_at.is_none() {
-                registry.request_cancel(task.session_id, &task.id).await?;
-            }
-        }
-        Ok(live.len())
+        self.cancel_tasks(&self.live_tasks().await?).await
     }
 
     async fn config_options(&self) -> Vec<SessionConfigOption> {
@@ -337,11 +478,27 @@ impl AcpSession for YolopSession {
             )
             .category(SessionConfigOptionCategory::Mode),
         );
+        options.push(SessionConfigOption::select(
+            SessionConfigId::new("progress"),
+            "Progress",
+            if self.quiet.load(Ordering::Relaxed) {
+                "quiet"
+            } else {
+                "normal"
+            },
+            vec![
+                SessionConfigSelectOption::new("normal", "Normal"),
+                SessionConfigSelectOption::new("quiet", "Quiet"),
+            ],
+        ));
         options
     }
-
     async fn set_config_option(&self, config_id: &str, value: &str) -> Result<(), AcpError> {
         match config_id {
+            "progress" if matches!(value, "normal" | "quiet") => {
+                self.quiet.store(value == "quiet", Ordering::Relaxed);
+                Ok(())
+            }
             MODEL_CONFIG_ID => self.model.select_model_id(value).await,
             REASONING_EFFORT_CONFIG_ID => self.model.select_reasoning_effort(value).await,
             MODE_CONFIG_ID => return self.set_approval_mode(value),
@@ -366,7 +523,7 @@ impl AcpSession for YolopSession {
             Some(list) => list,
             None => command_descriptors(self.handles.session.commands().await?),
         };
-        commands::add_setup_commands(&mut list);
+        commands::add_editor_commands(&mut list);
         list.extend(self.skill_commands.clone());
         Ok(list.iter().map(commands::offered).collect())
     }
@@ -380,6 +537,10 @@ impl AcpSession for YolopSession {
     }
 
     async fn handle_command(&self, call: &CommandCall, client: &ClientHandle) -> bool {
+        if call.name == "editor-plan" && !call.arguments.is_empty() {
+            client.plan(&call.arguments);
+            return true;
+        }
         let provider = self.model.provider_name();
         commands::sign_in(self.setup.factory.as_ref(), &provider, call, client).await
     }

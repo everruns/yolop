@@ -14,7 +14,20 @@ use super::SETUP_PAGE_AUTH_METHOD;
 use super::host::{DeviceCodeSink, RuntimeFactory, meta};
 
 /// Commands that exist only where a person can set yolop up.
-pub(super) fn add_setup_commands(commands: &mut Vec<CommandDescriptor>) {
+pub(super) fn add_editor_commands(commands: &mut Vec<CommandDescriptor>) {
+    if !commands.iter().any(|c| c.name == "editor-plan") {
+        commands.push(CommandDescriptor {
+            name: "editor-plan".into(),
+            description: "Show a Markdown plan alongside the task checklist.".into(),
+            source: CommandSource::System,
+            args: vec![CommandArg {
+                name: "markdown".into(),
+                description: "Plan text".into(),
+                required: true,
+                suggestions: vec![],
+            }],
+        });
+    }
     if !commands.iter().any(|c| c.name == "setup") {
         return;
     }

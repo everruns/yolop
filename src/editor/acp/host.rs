@@ -127,6 +127,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let host = Arc::new(YolopHost {
+        paseo: AtomicBool::new(false),
         setup: Arc::new(SetupPage {
             factory,
             watched: AtomicBool::new(false),
@@ -136,6 +137,7 @@ where
 }
 
 struct YolopHost {
+    paseo: AtomicBool,
     setup: Arc<SetupPage>,
 }
 
@@ -148,6 +150,9 @@ impl AcpHost for YolopHost {
     fn features(&self) -> HostFeatures {
         HostFeatures::new()
             .load_sessions(true)
+            .history(true)
+            .children(true)
+            .editor_activity(true)
             .delete_sessions(true)
             .system_prompt(true)
             .additional_directories(true)
@@ -164,9 +169,9 @@ impl AcpHost for YolopHost {
     }
 
     fn client_connected(&self, client: &ClientInfo) {
-        self.setup
-            .factory
-            .note_client_identity(detect_client_identity(client));
+        let identity = detect_client_identity(client);
+        self.paseo.store(identity.is_paseo, Ordering::Relaxed);
+        self.setup.factory.note_client_identity(identity);
     }
 
     fn auth_methods(&self) -> Vec<AuthMethod> {
@@ -204,7 +209,10 @@ impl AcpHost for YolopHost {
                 Arc::new(open.questions()),
                 SessionExtras {
                     tool_observer: open.tool_observer(),
-                    system_prompt: open.system_prompt().cloned(),
+                    system_prompt: editor_prompt(
+                        open.system_prompt().cloned(),
+                        self.paseo.load(Ordering::Relaxed),
+                    ),
                     additional_directories: open.additional_directories().to_vec(),
                 },
             )
@@ -324,14 +332,16 @@ pub(super) fn list_saved_sessions(sessions_dir: &Path, cwd: Option<&Path>) -> Ve
         .filter_map(|entry| {
             let session_id = entry.file_name().to_str()?.parse::<SessionId>().ok()?;
             let dir = entry.path();
-            let workspace = crate::runtime::session_log::read_session_workspace(&dir)
+            let metadata = crate::runtime::session_log::read_session_workspace_metadata(&dir)
                 .ok()
                 .flatten()?;
+            let workspace = metadata.active_root;
             if !workspace.is_absolute() || cwd.is_some_and(|cwd| cwd != workspace) {
                 return None;
             }
             let modified = crate::runtime::saved_sessions::modified(&dir, session_id);
             Some(SavedSession {
+                title: metadata.title,
                 session_id,
                 cwd: workspace,
                 updated_at: Some(modified),
@@ -342,6 +352,42 @@ pub(super) fn list_saved_sessions(sessions_dir: &Path, cwd: Option<&Path>) -> Ve
     sessions
 }
 
+fn editor_prompt(
+    client_prompt: Option<ClientSystemPrompt>,
+    paseo: bool,
+) -> Option<ClientSystemPrompt> {
+    if matches!(client_prompt, Some(ClientSystemPrompt::Override(_))) {
+        return client_prompt;
+    }
+    let mut text = String::from(
+        "In editor chat, use Markdown tables for comparisons or verification reports when useful. Separate checked results from pending checks. Use fenced mermaid for architecture, flows or state transitions when clearer than prose. Link relevant workspace artifacts with Markdown links. Keep progress concise and explain long waits. Use write_todos for task status. If structured questions are unavailable, ask a concise question in chat with options and wait before dependent work. Never infer consent from a declined form.",
+    );
+    if paseo {
+        text.push_str(" In Paseo, use the connected Paseo MCP tools when asked to coordinate across existing agents or workspaces. Discover targets first, distinguish queued messages from completed work and verify replies. Do not contact other agents without authorization.");
+    }
+    if let Some(ClientSystemPrompt::Append(client)) = client_prompt {
+        text.push_str("\n\n");
+        text.push_str(&client);
+    }
+
+    Some(ClientSystemPrompt::Append(text))
+}
+#[test]
+fn editor_guidance_respects_the_client_prompt() {
+    assert_eq!(
+        editor_prompt(Some(ClientSystemPrompt::Override("keep".into())), true),
+        Some(ClientSystemPrompt::Override("keep".into()))
+    );
+    for paseo in [true, false] {
+        let Some(ClientSystemPrompt::Append(text)) =
+            editor_prompt(Some(ClientSystemPrompt::Append("extra".into())), paseo)
+        else {
+            panic!()
+        };
+        assert!(text.contains("mermaid") && text.ends_with("extra"));
+        assert_eq!(text.contains("Paseo"), paseo);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

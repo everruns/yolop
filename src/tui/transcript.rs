@@ -173,25 +173,7 @@ pub(crate) fn tokens_for_event(event: &RuntimeEvent) -> Option<u64> {
     }
 }
 
-/// Prompt-side token count for an LLM generation — the full context sent to the
-/// model (non-cached input plus both cache buckets, which are disjoint from
-/// `input_tokens`). This is the current context-window fill, taken from the most
-/// recent generation rather than accumulated across the turn.
-pub(crate) fn context_tokens_for_event(event: &RuntimeEvent) -> Option<u32> {
-    let EventData::LlmGeneration(data) = &event.data else {
-        return None;
-    };
-    if crate::event_usage::is_auxiliary_generation(event) {
-        return None;
-    }
-    let usage = data.metadata.usage.as_ref()?;
-    Some(
-        usage
-            .input_tokens
-            .saturating_add(usage.cache_read_tokens.unwrap_or(0))
-            .saturating_add(usage.cache_creation_tokens.unwrap_or(0)),
-    )
-}
+pub(crate) use crate::event_usage::context_tokens_for_event;
 
 pub(crate) fn lines_for_event_with_router(
     event: &RuntimeEvent,

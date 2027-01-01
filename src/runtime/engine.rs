@@ -36,7 +36,21 @@ pub struct SessionHost {
     refresh: tokio::sync::Mutex<()>,
     registered: std::sync::RwLock<std::collections::HashSet<String>>,
     shutdown: everruns::CancellationToken,
-    supervisor: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    supervisor: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+async fn join_supervisor(
+    mut task: tokio::task::JoinHandle<()>,
+    limit: std::time::Duration,
+) -> Result<()> {
+    match tokio::time::timeout(limit, &mut task).await {
+        Ok(result) => result?,
+        Err(_) => {
+            task.abort();
+            anyhow::bail!("session supervisor exceeded the shutdown deadline and was aborted")
+        }
+    }
+    Ok(())
 }
 
 impl Drop for SessionHost {
@@ -115,6 +129,17 @@ impl SessionHost {
             .unwrap_or(0))
     }
 
+    /// ACP close can be followed immediately by reopening or removing the
+    /// session directory. Let SQLite supervision finish its last write first.
+    pub(crate) async fn stop_supervisor(&self) -> Result<()> {
+        self.shutdown.cancel();
+        let supervisor = self.supervisor.lock().expect("supervisor lock").take();
+        if let Some(supervisor) = supervisor {
+            join_supervisor(supervisor, std::time::Duration::from_secs(10)).await?;
+        }
+        Ok(())
+    }
+
     pub fn start_supervisor(self: &Arc<Self>) {
         let hosting = self.profile.native.clone();
         let engine = self.engine.clone();
@@ -124,7 +149,7 @@ impl SessionHost {
                 tracing::error!(%error, "Engine supervisor stopped");
             }
         });
-        *self.supervisor.lock().expect("supervisor lock") = Some(supervisor.abort_handle());
+        *self.supervisor.lock().expect("supervisor lock") = Some(supervisor);
     }
 
     pub(super) async fn turn_result(
@@ -161,24 +186,22 @@ impl SessionHost {
     }
 
     pub async fn events(&self) -> Result<Vec<Event>> {
-        let mut events = self.session_events(self.profile.root).await?;
+        self.events_after(0).await
+    }
+
+    pub(crate) async fn events_after(&self, sequence: i32) -> Result<Vec<Event>> {
+        let mut events =
+            read_events_after(&self.profile.native, self.profile.root, sequence).await?;
         let turns: std::collections::HashSet<_> = events
             .iter()
             .filter_map(|event| event.context.turn_id)
             .collect();
-        events.extend(
-            self.events
-                .collected_events()
-                .await
-                .into_iter()
-                .filter(|event| {
-                    event.sequence.is_none()
-                        && event
-                            .context
-                            .turn_id
-                            .is_none_or(|turn| turns.contains(&turn))
-                }),
-        );
+        events.extend(self.events.diagnostics().await.into_iter().filter(|event| {
+            event
+                .context
+                .turn_id
+                .map_or(sequence == 0, |turn| turns.contains(&turn))
+        }));
         Ok(events)
     }
 
@@ -313,10 +336,22 @@ pub(super) async fn read_events(
     hosting: &impl SessionHosting,
     id: SessionId,
 ) -> Result<Vec<Event>> {
-    use everruns_core::host::{EventReadLimit, EventReadRequest};
+    read_events_after(hosting, id, 0).await
+}
+
+async fn read_events_after(
+    hosting: &impl SessionHosting,
+    id: SessionId,
+    sequence: i32,
+) -> Result<Vec<Event>> {
+    use everruns_core::host::{EventCursor, EventReadLimit, EventReadRequest};
     let log = hosting.reader(id).event_log;
     let mut events = Vec::new();
-    let mut cursor = None;
+    let mut cursor = if sequence == 0 {
+        None
+    } else {
+        Some(EventCursor::after(id, sequence)?)
+    };
     loop {
         let mut request = EventReadRequest::new(id, EventReadLimit::new(256)?);
         if let Some(next) = cursor.take() {
@@ -549,6 +584,25 @@ mod tests {
     use super::*;
     use crate::config::SettingsStore;
     use crate::session_state::checkpoint::RestoreMode;
+
+    #[tokio::test]
+    async fn a_stalled_supervisor_is_aborted_at_the_close_deadline() {
+        let (guard, closed) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let error = join_supervisor(task, std::time::Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("aborted"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), closed)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn completion_continuations_do_not_create_phantom_background_wakes() {

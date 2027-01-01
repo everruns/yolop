@@ -425,6 +425,16 @@ impl CheckpointManager {
         Ok(())
     }
 
+    pub(crate) fn active_boundaries(&self) -> BTreeMap<i32, String> {
+        let state = self.state.lock().expect("checkpoint state lock");
+        active_path(&state)
+            .into_iter()
+            .filter_map(|id| state.nodes.get(&id))
+            .filter(|node| node.native_before.is_some())
+            .map(|node| (node.event_start, node.id.clone()))
+            .collect()
+    }
+
     pub fn list(&self) -> Vec<CheckpointSummary> {
         let state = self.state.lock().expect("checkpoint state lock");
         active_path(&state)

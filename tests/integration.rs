@@ -899,6 +899,9 @@ fn piped_prompt_preserves_lines_and_keeps_failures_off_stdout() {
     let trajectory = tmp.path().join("prompt.json");
     let run = |scenario: &str, input: &str| {
         let mut child = yolop_command()
+            // Assert the default user diagnostic. Opt-in engine tracing can
+            // include the original provider error on the same stderr stream.
+            .env_remove("RUST_LOG")
             .current_dir(tmp.path())
             .args(["--simulate", scenario, "-p", "-", "--trajectory-out"])
             .arg(&trajectory)

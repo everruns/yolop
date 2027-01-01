@@ -1392,11 +1392,7 @@ impl App {
     /// profile. `None` for models without a profile (e.g. the `llmsim` sim), in
     /// which case no context gauge is shown.
     fn context_window_tokens(&self) -> Option<u32> {
-        let driver =
-            crate::runtime::Provider::from_name(&self.model.provider_name())?.driver_id()?;
-        let profile =
-            everruns_contracts::model_profiles::get_model_profile(&driver, &self.model.model_id())?;
-        u32::try_from(profile.limits?.context).ok()
+        crate::event_usage::context_window(&self.model)
     }
 
     pub(crate) fn presentation_state(&self) -> PresentationState {

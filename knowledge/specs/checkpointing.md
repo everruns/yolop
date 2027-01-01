@@ -277,9 +277,8 @@ The controller is host-independent; presentation is not:
   explicit conversation/workspace/both selection, previews before confirmation,
   invalidates a cancelled preview, and exposes redo without typing a token.
 - ACP: advertise system commands through the existing
-  `available_commands_update` path, restricted to workspace restore. ACP cannot
-  replace the client transcript after conversation history is rewound, so
-  conversation and combined modes are not exposed. Restoration is a two-step
+  `available_commands_update` path, restricted to workspace restore. Clients that negotiate
+  ACP v2 rewind use a separate protocol request for conversation restore. Restoration is a two-step
   command: the first invocation returns a preview plus a confirmation token;
   the second supplies that token.
 - `--print`: the same model-facing tool is available. A restore still requires
@@ -296,8 +295,9 @@ checkpoint lifecycle hooks, private Git refs, preview policy and restore intent
 coordinating native conversation selection with filesystem changes. A shared
 read/write restore gate and the retained intent prevent claimed native execution
 from racing a restore. Active descendant tasks still block restoration.
-ACP keeps its workspace-only command surface because clients cannot replace
-transcripts. All hosts call one checkpoint controller.
+ACP keeps its workspace-only command surface. Negotiated conversation rewind
+uses a native checkpoint anchored before the selected user message. All hosts
+call one checkpoint controller.
 
 ## Acceptance criteria
 
