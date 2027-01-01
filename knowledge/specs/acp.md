@@ -86,7 +86,12 @@ identity without credentials only during resume validation and model sync.
 This lets the first load return commands so Paseo can reapply its picker
 before sending a prompt. Never replay a failed prompt automatically.
 
-Clients change either option with `session/set_config_option`. Yolop validates the selected provider, model, and reasoning effort, applies the change only to that live ACP session, and returns the complete refreshed `configOptions` list. After authentication, a `/setup` command, or a conversational model tool changes provider connectivity or selection, Yolop also pushes ACP's standard `config_option_update` to every affected open session. A background watcher re-reads `settings.toml` every second, so an edit from another yolop process or by hand pushes fresh `config_option_update`s to each open session whose options changed. Invalid option IDs and unsupported values return ACP `InvalidParams`.
+Clients change either option with `session/set_config_option`. Yolop checks the provider name, model syntax and reasoning effort locally,
+updates only the live session and returns the complete `configOptions` list.
+Paseo can reapply a saved selection before it shows any commands. ACP
+startup and picker changes must never query a provider catalog. A gateway
+can route a model it omits from discovery. Local commands remain usable
+even when inference fails. Explicit search and setup can still use discovery. After authentication, a `/setup` command, or a conversational model tool changes provider connectivity or selection, Yolop also pushes ACP's standard `config_option_update` to every affected open session. A background watcher re-reads `settings.toml` every second, so an edit from another yolop process or by hand pushes fresh `config_option_update`s to each open session whose options changed. Invalid option IDs and unsupported values return ACP `InvalidParams`.
 The watcher compares against the options actually sent to the client, so edits
 immediately after a new/load response remain visible even before its first poll.
 When the process was launched with `--profile`, that profile supplies the

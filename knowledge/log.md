@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-01, Keep ACP command discovery local
+
+- [ACP](specs/acp.md) accepts picker restoration without catalog access. [Interaction journeys](specs/interaction-journeys.md) verify command access and delivery to a model missing from discovery.
+
 ## 2027-01-01, Connect a provider before the first turn
 
 - [ACP](specs/acp.md) keeps an unsent draft through setup. [Interaction journeys](specs/interaction-journeys.md) verify the destination and explicit send in both protocol versions and exercise web setup from the terminal.

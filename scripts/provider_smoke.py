@@ -225,7 +225,9 @@ class RouterFixture(Fixture):
     """Echo a different challenge on each turn so replay cannot count as a reply."""
 
     def do_GET(self):
-        self.reply(json.dumps({"data": [{"id": MUSE, "name": "Muse Spark"}]}))
+        # The gateway can route Muse even though discovery omits it.
+        self.server.requests.append({"GET": self.path})
+        self.reply(json.dumps({"data": [{"id": "other/model", "name": "Other"}]}))
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length", 0))
@@ -291,6 +293,7 @@ def restart_acp(version, scenario):
             "codex-override": ("create", "override", "first", "second"),
         }[scenario]
         for phase in phases:
+            requests.clear()
             trace = []
             launch = env.copy()
             args = command.copy()
@@ -303,6 +306,7 @@ def restart_acp(version, scenario):
             a = Editor(args, launch, cwd, trace)
             try:
                 result = a.connect(cwd, version, session, allow_auth=True)
+                assert not requests, requests
                 if session is None:
                     expected = "openrouter:" if scenario == "codex-override" else "codex:"
                     assert model(result).startswith(expected), model(result)
@@ -330,17 +334,34 @@ def restart_acp(version, scenario):
                     if version == 2:
                         params["type"] = "id"
                     a.send("session/set_config_option", params, 2)
-                    result = a.response(2)["result"]
+                    selected = a.response(2)
+                    assert "result" in selected, selected
+                    result = selected["result"]
                 assert model(result) == f"openrouter:{MUSE}", model(result)
+                # Paseo restores the picker before exposing slash commands.
+                # Neither restoring the picker nor listing models needs a catalog.
+                if phase == "first":
+                    params.update(configId="reasoning_effort", value="medium")
+                    a.send("session/set_config_option", params, 7)
+                    effort = a.response(7)
+                    assert "result" in effort, effort
                 start = len(trace)
-                requests.clear()
+                a.prompt("/model", 8)
+                listed = a.response(8)["result"]
+                if version == 2:
+                    assert listed.get("messageId")
+                    listed = update(a.until(lambda e: update(e).get("state") == "idle"))
+                assert listed["stopReason"] == "end_turn"
+                assert MUSE in str(trace[start:]), trace[start:]
+                assert not requests, requests
+                start = len(trace)
                 a.prompt(f"{phase} challenge", 3)
                 response = a.response(3)["result"]
                 if version == 2:
                     assert response.get("messageId")
                     response = update(a.until(lambda e: update(e).get("state") == "idle"))
                 assert response["stopReason"] == "end_turn", response
-                assert requests and all(r["model"] == MUSE for r in requests)
+                assert requests and all(r.get("model") == MUSE for r in requests)
                 assert f"{phase} challenge" in str(requests[0]["input"])
                 replies = [
                     update(e["received"]) for e in trace[start:] if "received" in e

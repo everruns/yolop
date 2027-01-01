@@ -1152,17 +1152,21 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     let provider_was_explicit = cli.provider.is_some() || cli.model.is_some();
     let (mut provider, mut notes) = pick_provider(&cli, &settings)?;
     ensure_provider_is_built_in(&provider)?;
-    let snapshot = settings.snapshot();
-    let (reconciled, catalog_notes) =
-        capabilities::model_discovery::reconcile_provider_with_catalog(
-            provider,
-            &snapshot,
-            &settings,
-            cli.model.is_some(),
-        )
-        .await?;
-    provider = reconciled;
-    notes.extend(catalog_notes);
+    // Editors start ACP just to list local commands. Discovery must not
+    // delay this handshake or substitute a different model before it opens.
+    if !cli.acp {
+        let snapshot = settings.snapshot();
+        let (reconciled, catalog_notes) =
+            capabilities::model_discovery::reconcile_provider_with_catalog(
+                provider,
+                &snapshot,
+                &settings,
+                cli.model.is_some(),
+            )
+            .await?;
+        provider = reconciled;
+        notes.extend(catalog_notes);
+    }
     for note in notes {
         eprintln!("yolop: {note}");
     }

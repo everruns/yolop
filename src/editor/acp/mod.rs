@@ -1393,7 +1393,7 @@ mod tests {
     async fn openrouter_muse_accepts_xhigh_before_discovery() {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
-        settings.mock_catalog("openrouter", &["meta/muse-spark-1.3-contributor"]);
+        settings.mock_catalog("openrouter", &["other/model"]);
         settings
             .set_token("openrouter".to_string(), "test-token".to_string())
             .expect("mark OpenRouter configured");

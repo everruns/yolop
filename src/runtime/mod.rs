@@ -3693,15 +3693,16 @@ impl ModelState {
         let selected = resolve_for_settings(provider, &settings)?
             .choice
             .resolve_model_spec(&spec)?;
-        crate::capabilities::model_discovery::validate_selection(
-            &selected,
-            &settings,
-            &self.settings,
-        )
-        .await?;
-        let resolved = selected.model_with_provider(&settings)?;
+        crate::ensure_provider_is_built_in(&selected)?;
+        self.apply_selection(selected).await
+    }
+
+    // Paseo replays both options while opening the command menu. Keep
+    // selection local, including when a provider omits a routable model
+    // from discovery. ACP resolves credentials before admitting a prompt.
+    async fn apply_selection(&self, selected: ProviderChoice) -> Result<()> {
         self.provider_store
-            .set_default_model_spec(resolved.model_spec())
+            .set_default_model_spec(selected.model_without_stored_key().model_spec())
             .await?;
         *self.provider.write().expect("provider lock poisoned") = selected;
         Ok(())
@@ -3773,12 +3774,7 @@ impl ModelState {
             .expect("provider lock poisoned")
             .clone();
         let selected = current.resolve_model_spec(&format!("{} {effort}", current.model_id()))?;
-        let resolved = selected.model_with_provider(&self.settings.snapshot())?;
-        self.provider_store
-            .set_default_model_spec(resolved.model_spec())
-            .await?;
-        *self.provider.write().expect("provider lock poisoned") = selected;
-        Ok(())
+        self.apply_selection(selected).await
     }
 
     /// Snapshot of the current provider choice (including any custom base

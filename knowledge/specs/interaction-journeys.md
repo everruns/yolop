@@ -33,7 +33,9 @@ Run `python3 scripts/provider_smoke.py restart-acp` after building. Start on
 Codex, remove its credential between processes, and switch to an OpenRouter
 menu entry either before restart or after loading the same thread. Also
 start on OpenRouter, override the session with Codex, and remove Codex
-access. The first load must succeed before the picker is reapplied. Check the
+access. The first load must succeed before the picker is reapplied.
+Omit the selected model from the fixture catalog. Reapply the selection and
+run `/model` with zero catalog or inference requests before the first prompt. Check the
 commands, replay, model ID, incoming request and fresh reply in both ACP
 versions. A failed turn can still return `end_turn`. In Paseo Desktop,
 confirm the slash menu opens without Retry and the first message reaches the
