@@ -55,6 +55,7 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'scripts/provider_smoke.py'
+              - 'scripts/chatgpt_smoke.py'
               - 'scripts/interaction_lab.py'
               - '**/build.rs'
               - '.github/workflows/ci.yml'
@@ -284,8 +285,14 @@ jobs:
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
 
+      - name: Verify terminal onboarding and recovery after logout
+        run: python3 scripts/interaction_lab.py --out "$RUNNER_TEMP/provider-journeys" --hosts fullscreen light inline --cases first recover
+
       - name: Verify local controls and model delivery across provider failures
-        run: python3 scripts/provider_smoke.py native-auth first-acp catalog restart-acp
+        run: python3 scripts/provider_smoke.py
+
+      - name: Verify ChatGPT and Codex requests, recovery and tool execution
+        run: python3 scripts/chatgpt_smoke.py
 
       - name: Unit and integration tests with coverage
         # The live provider tests skip themselves here (no API keys and

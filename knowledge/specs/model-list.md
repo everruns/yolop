@@ -132,7 +132,8 @@ segment is also a provider name must include their gateway prefix, for example
 Ambiguous listed ids and malformed specs fail locally. Interactive startup
 and provider-only switches never query a catalog or substitute another model.
 For explicit print requests and model switches, an authoritative catalog
-can reject an unknown id. OpenRouter discovery is advisory. An omitted id
+can reject an unknown id. OpenRouter and Codex discovery are advisory. Codex can filter its list by
+client version or fail to serve it while inference works. An omitted id
 can still be selected and sent, and a denied turn leaves local controls usable.
 
 ### Service tiers are a setting, not entries

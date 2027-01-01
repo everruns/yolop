@@ -21,6 +21,8 @@ jobs:
         run: python3 scripts/interaction_lab.py --seed "$GITHUB_RUN_NUMBER" --out "$RUNNER_TEMP/journeys"
       - name: Verify ACP setup and conversational model menu edits
         run: python3 scripts/provider_smoke.py
+      - name: Verify ChatGPT and Codex requests, recovery and tool execution
+        run: python3 scripts/chatgpt_smoke.py
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

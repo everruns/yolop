@@ -693,6 +693,54 @@ def disconnected_picker(version):
             client.close()
 
 
+def first_cli():
+    """Configure the first provider through the actual CLI, then start fresh processes."""
+    import re
+    import select
+    import urllib.parse
+    import urllib.request
+
+    requests = []
+    with profile(Fixture, requests) as (cmd, env, cwd, path, endpoint):
+        def run(*args):
+            return subprocess.run(
+                cmd + list(args), env=env, cwd=cwd, timeout=30,
+                capture_output=True, check=True, text=True,
+            ).stdout
+
+        assert "provider=<unset>" in run("setup", "status")
+        page = subprocess.Popen(
+            cmd + ["setup", "web"], env=env, cwd=cwd, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert select.select([page.stderr], [], [], 15)[0], "setup URL timeout"
+            url = page.stderr.readline().strip().removeprefix("Open local setup: ")
+            assert re.fullmatch(r"http://127\.0\.0\.1:\d+/setup\?t=[\w-]+", url)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            fields = {"operation": "save", "provider": "custom", "model": "fixture",
+                      "token": "fixture-only", "base_url": endpoint}
+            with opener.open(url, urllib.parse.urlencode(fields).encode(), timeout=15) as response:
+                assert response.status == 200
+                assert b"fixture-only" not in response.read()
+            stdout, stderr = page.communicate(timeout=15)
+            assert page.returncode == 0 and "fixture-only" not in stdout + stderr
+        finally:
+            if page.poll() is None:
+                page.kill()
+            page.wait()
+        assert "provider=custom" in run("setup", "status")
+        assert not requests, requests
+        assert "Connected to the fixture." in run("-p", "First CLI challenge")
+        assert "First CLI challenge" in str(requests[0]["messages"])
+        count = len(requests)
+        run("setup", "logout", "custom")
+        assert "provider=<unset>" in run("setup", "status")
+        assert all(value not in path.read_text() for value in ("fixture-only", endpoint))
+        assert len(requests) == count
+        print("CLI first setup, delivery and logout verified.", flush=True)
+
+
 def first_acp(version):
     import re
     import urllib.parse
@@ -780,6 +828,7 @@ if __name__ == "__main__":
         "light",
         "inline",
         "acp",
+        "first-cli",
         "first-acp",
         "native-auth",
         "restart-acp",
@@ -795,6 +844,8 @@ if __name__ == "__main__":
             for version in (1, 2):
                 for scenario in ("saved-router", "codex-default", "codex-override"):
                     restart_acp(version, scenario)
+        elif h == "first-cli":
+            first_cli()
         elif h == "first-acp":
             for version in (1, 2):
                 first_acp(version)

@@ -1562,10 +1562,11 @@ impl ProviderChoice {
         }
     }
 
-    // OpenRouter can route IDs omitted from its public discovery feed.
+    // OpenRouter can route unlisted IDs. Codex filters discovery by client
+    // version and its list endpoint can fail independently of Responses.
     // Only inference can determine access for the current account.
     pub(crate) fn catalog_is_advisory(&self) -> bool {
-        matches!(self, Self::OpenRouter { .. })
+        matches!(self, Self::OpenRouter { .. } | Self::Codex { .. })
     }
 
     /// Short name used in settings and command suggestions.

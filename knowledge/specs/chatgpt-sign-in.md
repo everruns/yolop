@@ -208,3 +208,14 @@ The migration uses exact, aligned registry versions from the published 0.38
 batch. Shared provider and capability types come from `everruns-contracts`;
 retired provider and capability facade crates are not dependencies. Local path
 patches are not a distribution dependency.
+
+The debug transport in `scripts/chatgpt_smoke.py` uses synthetic grants in
+isolated settings. Only a loopback port is configurable. The fixture must
+reject real credentials even when the settings file changes mid-session.
+It tests both routes after login and cannot verify the OAuth exchange.
+
+For a real account check, sign in using a dedicated test configuration and
+run `python3 scripts/chatgpt_smoke.py --live-config /path/to/test-config`.
+This sends a CLI prompt and a random temporary file value to the signed-in
+provider and consumes account quota. It fails if the answer lacks that value.
+Run it separately for each login route. Automated CI never enables this mode.

@@ -22,6 +22,12 @@ the first turn. When a saved endpoint stops responding, logout and a new
 selection must work in that thread and after restart. Verify settings from
 outside the running process.
 
+Pull-request CI runs the full `python3 scripts/provider_smoke.py` suite,
+including conversational favorite edits checked from a new process.
+`first-cli` submits the real setup form, verifies delivery after restart,
+logs out and checks persisted state. Terminal first-run and recovery journeys
+also run on pull requests in fullscreen, light and inline modes.
+
 Run `python3 scripts/provider_smoke.py first-acp` to exercise both ACP
 versions from empty settings and with a disconnected favorite. Apply T3's
 picker membership check, restore the model and effort, and open both
@@ -54,6 +60,17 @@ and terminal effort selection before and after a simulated HTTP 403, with no
 provider traffic from the controls. Require a fresh reply on the next prompt
 and check every request for the saved OpenRouter id, even when discovery
 would omit it.
+
+Run `python3 scripts/chatgpt_smoke.py` after a debug build to exercise
+[ChatGPT sign-in](chatgpt-sign-in.md) request formats from the CLI, fullscreen,
+light, inline and ACP v1 and v2. A strict loopback server checks the actual
+tool list before returning a deliberate 400. Reopen model controls, then
+require a tool call, its matching output containing a fresh file challenge
+and a unique streamed answer visible to the user. ACP covers both an existing
+login and a grant arriving while the session is open. After logout, resume
+the same conversation and verify that the next draft stays local.
+A simulated successful
+response alone cannot pass. The suite runs on pull requests and nightly.
 
 ## Design references
 
