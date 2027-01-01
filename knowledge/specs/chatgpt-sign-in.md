@@ -170,7 +170,9 @@ single-registration experience and model menu.
 Both sign-in routes need request-contract coverage through Yolop's driver
 registry, with the session and harness metadata that real turns carry. Mocks
 must reject unsupported body fields rather than accepting every Responses
-request. The legacy route retains the session header while omitting body
+request. Exercise hosted web search alongside a local function. The plan
+route requires a nonempty description on the functions namespace as well
+as on the nested function. The legacy route retains the session header while omitting body
 metadata; host observability still retains that metadata.
 
 The Doppler live-provider job covers API-key providers, not ChatGPT sign-in.

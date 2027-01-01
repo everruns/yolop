@@ -202,6 +202,16 @@ mod tests {
             auth.access_token = "current-settings-token".into();
             settings.set_codex_auth(auth).unwrap();
             let mut call = LlmCallConfig::new("test-model");
+            call.tools
+                .push(everruns_contracts::ToolDefinition::function(
+                    "read_file",
+                    "Read a file",
+                    json!({"type":"object","properties":{}}),
+                ));
+            if plan {
+                call.driver_options
+                    .insert("openai/hosted_tools".into(), json!({"web_search":{}}));
+            }
             // Real runtime calls always carry session and harness metadata.
             call.metadata
                 .insert("session_id".into(), "session_test".into());
@@ -281,6 +291,25 @@ mod tests {
                     )
                 };
                 request.respond(response).unwrap();
+                let tools = &body["tools"];
+                let function = if plan {
+                    assert_eq!(tools[0]["type"], "web_search");
+                    let namespace = &tools[1];
+                    assert_eq!(namespace["type"], "namespace");
+                    assert_eq!(namespace["name"], "functions");
+                    assert!(
+                        namespace["description"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "missing tools[1].description in {tools}"
+                    );
+                    &namespace["tools"][0]
+                } else {
+                    &tools[0]
+                };
+                assert_eq!(function["type"], "function");
+                assert_eq!(function["name"], "read_file");
+                assert_eq!(function["description"], "Read a file");
             });
             let events: Vec<_> = driver
                 .chat_completion_stream(

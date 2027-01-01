@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-01, Check ChatGPT tool descriptions
+
+- [ChatGPT sign-in](specs/chatgpt-sign-in.md) covers hosted search and local tools together, including the required functions namespace description.
+
 ## 2027-01-01, Keep setup reachable after logout
 
 - [ACP](specs/acp.md) keeps disconnected choices visible to clients that validate the model before sending commands. [Interaction journeys](specs/interaction-journeys.md) cover setup and repeated restarts.

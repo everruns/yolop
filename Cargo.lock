@@ -1856,7 +1856,7 @@ dependencies = [
 [[package]]
 name = "everruns"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1887,7 +1887,7 @@ dependencies = [
 [[package]]
 name = "everruns-ard"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "async-trait",
  "everruns-contracts",
@@ -1902,7 +1902,7 @@ dependencies = [
 [[package]]
 name = "everruns-capabilities"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1927,7 +1927,7 @@ dependencies = [
 [[package]]
 name = "everruns-cli-contract"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "clap",
  "serde",
@@ -1937,7 +1937,7 @@ dependencies = [
 [[package]]
 name = "everruns-coding"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -1977,7 +1977,7 @@ dependencies = [
 [[package]]
 name = "everruns-contracts"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2023,7 +2023,7 @@ dependencies = [
 [[package]]
 name = "everruns-core"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2061,7 +2061,7 @@ dependencies = [
 [[package]]
 name = "everruns-drivers"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2087,7 +2087,7 @@ dependencies = [
 [[package]]
 name = "everruns-integrations"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2134,7 +2134,7 @@ dependencies = [
 [[package]]
 name = "everruns-integrations-experimental"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "async-trait",
  "everruns-contracts",
@@ -2146,7 +2146,7 @@ dependencies = [
 [[package]]
 name = "everruns-llmsim"
 version = "0.55.0"
-source = "git+https://github.com/everruns/everruns?branch=main#b61fa681ca1989790ec4beffecd06a9e1ee39c85"
+source = "git+https://github.com/everruns/everruns?rev=54172120a464121081c74ca17d268f4ddd24a867#54172120a464121081c74ca17d268f4ddd24a867"
 dependencies = [
  "anyhow",
  "async-trait",
