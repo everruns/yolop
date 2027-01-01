@@ -487,7 +487,11 @@ async fn repeated_read_reuse_runs_through_real_file_tools_and_invalidates_on_wri
             }]),
             SimTurn::ToolCalls(vec![SimToolCall {
                 name: "write_file".to_string(),
-                arguments: json!({ "path": "evidence.txt", "content": changed }),
+                arguments: json!({
+                    "path": "evidence.txt",
+                    "content": changed,
+                    "expected_hash": "sha256:373abca4197d56a777bfca06b9301d418487f1bcf54635e6f6be058ed161bf04",
+                }),
                 id: None,
             }]),
             SimTurn::ToolCalls(vec![SimToolCall {
