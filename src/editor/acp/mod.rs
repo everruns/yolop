@@ -3679,11 +3679,28 @@ mod tests {
         let other = &fork["result"]["sessionId"];
         assert!(other.is_string(), "{fork}");
         assert_ne!(other, id);
+        // A cursor is scoped to the source session. Fork at the second input
+        // to distinguish the prefix from the complete copy made above.
+        let at_cursor = |source: &Value| {
+            json!({
+                "jsonrpc":"2.0", "id":6, "method":"session/fork",
+                "params":{"sessionId":source,"cwd":root,"cursorId":cursor}
+            })
+        };
+        send_json(&mut w, at_cursor(other)).await;
+        let rejected = v2_until_response(&mut reader, 6).await.0;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        send_json(&mut w, at_cursor(id)).await;
+        let prefix = v2_until_response(&mut reader, 6).await.0;
+        let branch = &prefix["result"]["sessionId"];
+        assert!(branch.is_string(), "{prefix}");
+        assert_ne!(branch, id);
+        assert_ne!(branch, other);
         send_json(&mut w,json!({"jsonrpc":"2.0","id":4,"method":"session/rewind","params":{"sessionId":id,"cursorId":cursor}})).await;
         let (result, seen) = v2_until_response(&mut reader, 4).await;
         assert!(result["result"].is_object(), "{result}");
         assert_eq!(v2_updates(&seen, "session_rewound")[0]["cursorId"], cursor);
-        for target in [id, other] {
+        for target in [id, other, branch] {
             send_json(&mut w,json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":{"sessionId":target,"cwd":root,"replayFrom":{"type":"start"}}})).await;
             let (result, seen) = v2_until_response(&mut reader, 5).await;
             assert!(result["result"].is_object(), "{result}");
