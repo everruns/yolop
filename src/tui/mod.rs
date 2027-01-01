@@ -668,11 +668,6 @@ const PROVIDER_OPTIONS: &[ProviderOption] = &[
         label: "Custom endpoint",
         hint: "any OpenAI-compatible URL",
     },
-    ProviderOption {
-        name: "llmsim",
-        label: "Offline demo mode",
-        hint: "canned offline responses",
-    },
 ];
 
 pub(crate) struct CredentialOption {
@@ -2276,7 +2271,7 @@ impl App {
 
         // 3a) drain finished models API fetches so an open picker refreshes.
         let mut applied_model_discovery = false;
-        if self.apply_web_setup_result() {
+        if self.apply_web_setup_result().await {
             return Ok(());
         }
         while let Ok(discovery) = self.models_rx.try_recv() {
@@ -3213,6 +3208,19 @@ impl App {
 
     async fn submit_input(&mut self) {
         let raw = self.input_text();
+        // Keep the composer, chips and attachments intact through first setup.
+        if !self.busy
+            && !raw.trim_start().starts_with(['/', '!'])
+            && self.model.provider_name() != "llmsim"
+            && self
+                .model
+                .provider_choice()
+                .model_with_provider(&self.settings.snapshot())
+                .is_err()
+        {
+            self.start_setup();
+            return;
+        }
         if self.busy
             && raw
                 .trim()
@@ -11819,13 +11827,9 @@ flowchart TD
 
         app.handle_command("setup").await;
 
-        let llmsim_index = PROVIDER_OPTIONS
-            .iter()
-            .position(|option| option.name == "llmsim")
-            .expect("llmsim provider option");
         assert!(matches!(
             app.setup,
-            Some(SetupStep::Provider { selected }) if selected == llmsim_index
+            Some(SetupStep::Provider { selected: 0 })
         ));
         assert!(
             app.lines.is_empty(),
@@ -11842,7 +11846,7 @@ flowchart TD
                 .any(|line| line.contains("Codex Subscription")),
             "provider picker should use the title-cased Codex Subscription label: {rendered:?}"
         );
-        assert!(rendered.iter().any(|line| line.contains("Offline demo")));
+        assert!(!rendered.iter().any(|line| line.contains("Offline demo")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11878,7 +11882,8 @@ flowchart TD
         app.setup = Some(SetupStep::Provider { selected: last });
         let rows = render_app_lines(app, 110, COMPOSER_VIEWPORT_HEIGHT);
         assert!(
-            rows.iter().any(|line| line.contains("Offline demo mode")),
+            rows.iter()
+                .any(|line| line.contains(PROVIDER_OPTIONS[last].label)),
             "selected last choice should scroll into view: {rows:?}"
         );
         assert!(
@@ -12138,35 +12143,13 @@ flowchart TD
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn setup_wizard_can_select_offline_provider() {
-        let mut fixture = app_with_llmsim().await;
-        let app = &mut fixture.app;
-        app.lines.clear();
-        let llmsim_index = PROVIDER_OPTIONS
-            .iter()
-            .position(|option| option.name == "llmsim")
-            .expect("llmsim provider option");
-        app.setup = Some(SetupStep::Provider {
-            selected: llmsim_index,
-        });
-
-        app.handle_setup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
-            .await;
-
-        assert!(app.setup.is_none());
-        assert_eq!(app.model.provider_label(), "llmsim/llmsim-yolop");
-        assert!(
-            app.lines
-                .iter()
-                .any(|line| line.text == "setup complete: offline demo mode")
-        );
-        assert!(
-            !app.lines
-                .iter()
-                .any(|line| line.text.starts_with("setup provider changed:")),
-            "wizard should hide internal setup command success output"
-        );
+    #[test]
+    fn setup_wizard_only_offers_real_providers() {
+        let names: Vec<_> = PROVIDER_OPTIONS.iter().map(|o| o.name).collect();
+        assert!(!names.contains(&"llmsim"));
+        for provider in crate::runtime::SETUP_PROVIDERS {
+            assert!(names.contains(provider), "missing {provider}");
+        }
     }
 
     // See setup_provider_picker_enters_credential_panel for why the env
@@ -12569,7 +12552,7 @@ flowchart TD
             .unwrap();
         assert_eq!(app.setup_page.wait().await.unwrap(), "Setup closed");
         tokio::time::timeout(Duration::from_secs(3), async {
-            while !app.apply_web_setup_result() {
+            while !app.apply_web_setup_result().await {
                 tokio::task::yield_now().await;
             }
         })
@@ -12578,7 +12561,7 @@ flowchart TD
         assert!(
             app.lines
                 .iter()
-                .any(|line| line.text.contains("Setup closed") && line.text.contains("/model"))
+                .any(|line| line.text.contains("Setup closed"))
         );
         assert!(app.web_result.is_none());
     }

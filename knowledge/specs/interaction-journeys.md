@@ -22,6 +22,24 @@ the first turn. When a saved endpoint stops responding, logout and a new
 selection must work in that thread and after restart. Verify settings from
 outside the running process.
 
+Run `python3 scripts/provider_smoke.py first-acp` to exercise both ACP
+versions from empty settings. Send a message before setup, connect the
+loopback provider and verify automatic selection. No completion request
+may reach the endpoint before `/send`, and repeating the command must
+not send the same message twice. In terminal journeys, use the web form
+and verify a reply from the local fixture after setup and after recovery.
+
+Run `python3 scripts/provider_smoke.py restart-acp` after building. Start on
+Codex, remove its credential between processes, and switch to an OpenRouter
+menu entry either before restart or after loading the same thread. Also
+start on OpenRouter, override the session with Codex, and remove Codex
+access. The first load must succeed before the picker is reapplied. Check the
+commands, replay, model ID, incoming request and fresh reply in both ACP
+versions. A failed turn can still return `end_turn`. In Paseo Desktop,
+confirm the slash menu opens without Retry and the first message reaches the
+selected endpoint. Distinguish a client reapplying its picker from Yolop
+restoring the saved selection without a client request.
+
 ## Design references
 
 - [Codex chat widget](https://github.com/openai/codex/blob/main/codex-rs/tui/src/chatwidget.rs)

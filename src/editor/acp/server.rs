@@ -99,6 +99,11 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         false
     }
 
+    // Test runtimes and explicit simulations intentionally run scripted replies.
+    fn implicit_setup(&self) -> bool {
+        false
+    }
+
     fn simulation_enabled(&self) -> bool {
         false
     }
@@ -324,6 +329,9 @@ struct Session {
     acp_id: String,
     handles: RuntimeHandles,
     model: ModelState,
+    implicit_setup: bool,
+    // Only the most recent unsent message lives in memory, scoped to this session.
+    draft: StdMutex<Option<InputMessage>>,
     commands: StdMutex<Vec<CommandDescriptor>>,
     skill_commands: Vec<CommandDescriptor>,
     cancel: StdMutex<Option<oneshot::Sender<()>>>,
@@ -485,6 +493,7 @@ where
                             responder.respond(AuthenticateResult::new())?;
                             let peer = Peer::v1(cx.clone(), next_tool_id.clone());
                             for session in server.sessions() {
+                                session.activate_saved_model(&peer, &method_id).await;
                                 emit_config_options(&peer, &session).await;
                             }
                         }
@@ -536,6 +545,9 @@ where
                                 *session.last_config_options.lock().unwrap() = config_options;
                                 let commands = session.commands.lock().unwrap().clone();
                                 notify_available_commands(&peer, &session_id, &commands);
+                                if session.needs_setup() {
+                                    offer_setup_page(&server, &peer, &session).await;
+                                }
                             }
                             maybe_spawn_settings_watcher(&server, &peer);
                         }
@@ -817,12 +829,17 @@ fn register_session<F: RuntimeFactory>(
     let mut commands = built.startup.capability_commands.clone();
     let skill_commands = built.startup.skill_commands;
     add_setup_commands(&mut commands);
+    if server.factory.implicit_setup() && built.model.provider_name() == "llmsim" {
+        add_send_command(&mut commands);
+    }
     commands.extend(skill_commands.clone());
     let task_registry = built.task_registry.clone();
     let session = Arc::new(Session {
         acp_id: acp_id.clone(),
         handles: built.handles,
         model: built.model,
+        implicit_setup: server.factory.implicit_setup(),
+        draft: StdMutex::new(None),
         commands: StdMutex::new(commands.clone()),
         skill_commands,
         cancel: StdMutex::new(None),
@@ -1030,6 +1047,9 @@ fn spawn_background_wake_drain(
             // Specific notice first: the client shows facts even when the wake
             // turn below emits no text of its own.
             mark_background_reported(&session, &message);
+            if session.needs_setup() {
+                continue;
+            }
             let input = crate::runtime::background_wake::input_for_wake(&message);
             peer.work_started(&session.acp_id).await;
             let stop = run_prompt(peer.clone(), session.clone(), input).await;
@@ -1065,8 +1085,60 @@ const REASONING_EFFORT_CONFIG_ID: &str = "reasoning_effort";
 /// prefer them over `modes`, which v1 keeps sending for older clients.
 const MODE_CONFIG_ID: &str = "mode";
 
+impl Session {
+    fn needs_setup(&self) -> bool {
+        self.implicit_setup
+            && (self.model.provider_name() == "llmsim"
+                || self
+                    .model
+                    .provider_choice()
+                    .model_with_provider(&self.settings.snapshot())
+                    .is_err())
+    }
+
+    fn say(&self, peer: &Peer, text: impl Into<String>) {
+        peer.session_update(
+            &self.acp_id,
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(text.into())),
+        );
+    }
+
+    async fn activate_saved_model(&self, peer: &Peer, method: &str) {
+        if !self.needs_setup() {
+            return;
+        }
+        let settings = self.settings.snapshot();
+        let provider = match method {
+            "codex_browser" | "codex_device" => "codex",
+            "openrouter_browser" => "openrouter",
+            super::SETUP_PAGE_AUTH_METHOD => match settings.default_provider.as_deref() {
+                Some(provider) => provider,
+                None => return,
+            },
+            _ => return,
+        };
+        if provider == "llmsim" {
+            return;
+        }
+        let Ok(resolved) = crate::runtime::resolve_for_settings(provider, &settings) else {
+            return;
+        };
+        let value = format!("{provider}:{}", resolved.choice.model_id());
+        if self.model.select_model_id(&value).await.is_ok() {
+            let next = if self.draft.lock().unwrap().is_some() {
+                " Use `/send` to send your saved message or type a new one to replace it."
+            } else {
+                ""
+            };
+            self.say(peer, format!("Selected {value}.{next}"));
+        } else {
+            self.say(peer, "Choose a model in the model picker to finish setup.");
+        }
+    }
+}
+
 async fn session_config_options(session: &Session) -> Vec<SessionConfigOption> {
-    let mut options = model_config_options(&session.model).await;
+    let mut options = model_config_options(session).await;
     let state = modes::session_mode_state(session.settings.snapshot().approval_mode());
     options.push(
         SessionConfigOption::select(
@@ -1087,16 +1159,37 @@ async fn session_config_options(session: &Session) -> Vec<SessionConfigOption> {
     options
 }
 
-async fn model_config_options(model: &ModelState) -> Vec<SessionConfigOption> {
-    let model_options = model
+async fn model_config_options(session: &Session) -> Vec<SessionConfigOption> {
+    let model = &session.model;
+    let waiting = session.needs_setup();
+    let settings = session.settings.snapshot();
+    let mut model_options = model
         .model_options()
         .await
         .into_iter()
+        .filter(|(_, _, group)| {
+            !session.implicit_setup
+                || (group != "llmsim"
+                    && (!waiting
+                        || crate::capabilities::model_discovery::provider_is_usable(
+                            &settings, group,
+                        )))
+        })
         .map(|(value, name, group)| {
             SessionConfigSelectOption::new(value, format!("{group}: {name}"))
         })
         .collect::<Vec<_>>();
-    let selected_model = format!("{}:{}", model.provider_name(), model.model_id());
+    let selected_model = if waiting {
+        let label = if model_options.is_empty() {
+            "Connect a provider"
+        } else {
+            "Choose a model"
+        };
+        model_options.insert(0, SessionConfigSelectOption::new("setup", label));
+        "setup".to_string()
+    } else {
+        format!("{}:{}", model.provider_name(), model.model_id())
+    };
     let mut options = vec![
         SessionConfigOption::select(
             SessionConfigId::new(MODEL_CONFIG_ID),
@@ -1108,7 +1201,7 @@ async fn model_config_options(model: &ModelState) -> Vec<SessionConfigOption> {
     ];
 
     let efforts = model.reasoning_effort_options();
-    if !efforts.is_empty() {
+    if !waiting && !efforts.is_empty() {
         let selected = model
             .reasoning_effort()
             .or_else(|| model.default_reasoning_effort())
@@ -1154,6 +1247,10 @@ async fn set_config_value(
     value: &str,
 ) -> std::result::Result<(), agent_client_protocol::Error> {
     match config_id {
+        MODEL_CONFIG_ID if value == "setup" && session.needs_setup() => Ok(()),
+        MODEL_CONFIG_ID if session.implicit_setup && value.starts_with("llmsim:") => {
+            return Err(invalid_params("Choose a connected model."));
+        }
         MODEL_CONFIG_ID => session.model.select_model_id(value).await,
         REASONING_EFFORT_CONFIG_ID => session.model.select_reasoning_effort(value).await,
         MODE_CONFIG_ID => {
@@ -1241,7 +1338,33 @@ async fn run_client_turn_locked<F: RuntimeFactory>(
     });
     let stop_reason = match parsed_command {
         Some(command) => run_slash_command(server, peer, session.clone(), command).await,
-        None => run_prompt(peer, session.clone(), input).await,
+        None if !observed && session.needs_setup() => {
+            let replaced = session.draft.lock().unwrap().replace(input).is_some();
+            let action = if replaced {
+                "Replaced the previous unsent message."
+            } else {
+                "Message saved in this session."
+            };
+            let setup = if crate::capabilities::model_discovery::any_provider_connected(
+                &session.settings.snapshot(),
+            ) {
+                "Choose a model in the picker.".to_string()
+            } else if let Some(url) = server.factory.setup_page_url().await {
+                watch_setup_page(server, &peer);
+                format!("[Connect a provider]({url}).")
+            } else {
+                "Run `/login openrouter` or `/login codex`.".to_string()
+            };
+            session.say(
+                &peer,
+                format!("{action} {setup} Then use `/send` to send it."),
+            );
+            StopReason::EndTurn
+        }
+        None => {
+            session.draft.lock().unwrap().take();
+            run_prompt(peer, session.clone(), input).await
+        }
     };
     // A level changed mid-turn (the `set_approval_mode` tool, `/setup approval`)
     // must reach the client's mode picker, not just the settings file.
@@ -1324,6 +1447,15 @@ async fn respond_prompt<F: RuntimeFactory>(
             let _ = responder.respond_with_error(err);
         }
     }
+}
+
+fn add_send_command(commands: &mut Vec<CommandDescriptor>) {
+    commands.push(CommandDescriptor {
+        name: "send".into(),
+        description: "Send the message saved during provider setup to the selected model.".into(),
+        source: CommandSource::System,
+        args: vec![],
+    });
 }
 
 fn add_setup_commands(commands: &mut Vec<CommandDescriptor>) {
@@ -1504,6 +1636,26 @@ async fn run_slash_command<F: RuntimeFactory>(
     session: Arc<Session>,
     command: ParsedCommand,
 ) -> StopReason {
+    if command.name == "send"
+        && command.args.is_empty()
+        && session.implicit_setup
+        && !session
+            .skill_commands
+            .iter()
+            .any(|skill| skill.name == "send")
+    {
+        if session.needs_setup() {
+            session.say(&peer, "Choose a model or run `/setup` before sending.");
+        } else {
+            let draft = session.draft.lock().unwrap().take();
+            if let Some(input) = draft {
+                refresh_available_commands(&peer, &session).await;
+                return run_prompt(peer, session, input).await;
+            }
+            session.say(&peer, "No unsent message in this session.");
+        }
+        return StopReason::EndTurn;
+    }
     let name = command.name;
     let args = command.args;
     let title = command.title;
@@ -1644,6 +1796,13 @@ async fn run_slash_command<F: RuntimeFactory>(
             }
             StopReason::EndTurn
         }
+        CommandSource::Skill if session.needs_setup() => {
+            session.say(
+                &peer,
+                "Connect a provider with `/setup` before running a skill.",
+            );
+            StopReason::EndTurn
+        }
         CommandSource::Skill => {
             let text = if args.is_empty() {
                 format!("/{name}")
@@ -1718,6 +1877,15 @@ async fn run_setup_login<F: RuntimeFactory>(
 ) -> Option<StopReason> {
     let mut parts = args.split_whitespace();
     let (requested, device) = match parts.next() {
+        None if session.needs_setup()
+            && server
+                .factory
+                .auth_methods()
+                .iter()
+                .any(|m| m.id().to_string() == super::SETUP_PAGE_AUTH_METHOD) =>
+        {
+            (Some(super::SETUP_PAGE_AUTH_METHOD), false)
+        }
         None => (None, false),
         Some("web") => (Some(super::SETUP_PAGE_AUTH_METHOD), false),
         Some("login" | "reauthenticate") => {
@@ -1799,7 +1967,7 @@ async fn run_setup_login<F: RuntimeFactory>(
     }
     let tool_call_id = start_setup_login_call(peer, session, json!(method_id), "/setup login");
     let result = server.factory.authenticate(&method_id).await;
-    finish_setup_login_call(server, peer, session, tool_call_id, result).await;
+    finish_setup_login_call(server, peer, session, tool_call_id, result, &method_id).await;
     Some(StopReason::EndTurn)
 }
 
@@ -1830,7 +1998,7 @@ async fn run_codex_device_login<F: RuntimeFactory>(
         }
     });
     let result = server.factory.codex_device_login(on_code).await;
-    finish_setup_login_call(server, peer, session, tool_call_id, result).await;
+    finish_setup_login_call(server, peer, session, tool_call_id, result, "codex_device").await;
     StopReason::EndTurn
 }
 
@@ -1864,12 +2032,10 @@ async fn finish_setup_login_call<F: RuntimeFactory>(
     session: &Arc<Session>,
     tool_call_id: String,
     result: Result<()>,
+    method: &str,
 ) {
     let (success, message) = match &result {
-        Ok(()) => (
-            true,
-            "Authentication refreshed. Retry your request.".to_string(),
-        ),
+        Ok(()) => (true, "Sign-in complete.".to_string()),
         Err(err) => (false, format!("Authentication failed: {err}")),
     };
     peer.session_update(
@@ -1887,6 +2053,7 @@ async fn finish_setup_login_call<F: RuntimeFactory>(
         )),
     );
     if success {
+        session.activate_saved_model(peer, method).await;
         for open_session in server.sessions() {
             emit_config_options(peer, &open_session).await;
         }
@@ -1902,7 +2069,13 @@ async fn offer_setup_page<F: RuntimeFactory>(
     peer: &Arc<Peer>,
     session: &Arc<Session>,
 ) {
+    if session.implicit_setup && !session.needs_setup() {
+        return;
+    }
     if crate::capabilities::model_discovery::any_provider_connected(&session.settings.snapshot()) {
+        if session.needs_setup() {
+            session.say(peer, "Your previous provider is unavailable. Choose a connected model in the picker or run `/setup`.");
+        }
         return;
     }
     let Some(url) = server.factory.setup_page_url().await else {
@@ -1911,10 +2084,13 @@ async fn offer_setup_page<F: RuntimeFactory>(
     peer.session_update(
         &session.acp_id,
         SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
-            "No AI provider is connected, so this session can only run the offline `llmsim` model. \
-             Open {url} to connect one, then pick its model in this client."
+            "[Connect a provider]({url}) to start chatting. You can also use `/login codex` or `/login openrouter`."
         ))),
     );
+    watch_setup_page(server, peer);
+}
+
+fn watch_setup_page<F: RuntimeFactory>(server: &Arc<Server<F>>, peer: &Arc<Peer>) {
     // One watcher per process, not per session: the page writes global settings,
     // and every open session is refreshed when it saves.
     if server.setup_page_watch.swap(true, Ordering::Relaxed) {
@@ -1936,6 +2112,9 @@ async fn offer_setup_page<F: RuntimeFactory>(
             server.setup_page_watch.store(false, Ordering::Relaxed);
             if connected {
                 for session in server.sessions() {
+                    session
+                        .activate_saved_model(&peer, super::SETUP_PAGE_AUTH_METHOD)
+                        .await;
                     emit_config_options(&peer, &session).await;
                 }
             }
@@ -2003,6 +2182,9 @@ async fn refresh_available_commands(peer: &Arc<Peer>, session: &Arc<Session>) {
         Ok(commands) => {
             let mut commands = crate::runtime::session::command_descriptors(commands);
             add_setup_commands(&mut commands);
+            if session.needs_setup() || session.draft.lock().unwrap().is_some() {
+                add_send_command(&mut commands);
+            }
             commands.extend(session.skill_commands.clone());
             *session.commands.lock().unwrap() = commands.clone();
             notify_available_commands(peer, &session.acp_id, &commands);

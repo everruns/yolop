@@ -1113,6 +1113,7 @@ pub(super) fn agent<F: RuntimeFactory>(
                             responder.respond(s::LoginAuthResponse::new())?;
                             let (_, peer) = peer_for(&cx);
                             for session in server.sessions() {
+                                session.activate_saved_model(&peer, &method_id).await;
                                 emit_config_options(&peer, &session).await;
                             }
                             Ok(())
@@ -1299,6 +1300,9 @@ pub(super) fn agent<F: RuntimeFactory>(
                                 &commands,
                             ))),
                     )?;
+                    if session.needs_setup() {
+                        offer_setup_page(&server, &peer, &session).await;
+                    }
                     super::maybe_spawn_settings_watcher(&server, &peer);
                     Ok(())
                 }

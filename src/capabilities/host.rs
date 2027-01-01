@@ -4,7 +4,7 @@
 use crate::config::service::ConfigService;
 use crate::config::{ApprovalMode, SettingsStore};
 use crate::exec::tools::{BashTool, Workspace};
-use crate::runtime::{Provider, ProviderChoice, SUPPORTED_PROVIDERS, resolve_for_settings};
+use crate::runtime::{Provider, ProviderChoice, SETUP_PROVIDERS, resolve_for_settings};
 use async_trait::async_trait;
 use chrono::Local;
 use everruns_core::command::{
@@ -817,7 +817,7 @@ impl Capability for ModelsCapability {
                     name: "provider".into(),
                     description: "Provider name".into(),
                     required: false,
-                    suggestions: SUPPORTED_PROVIDERS.iter().map(|p| p.to_string()).collect(),
+                    suggestions: SETUP_PROVIDERS.iter().map(|p| p.to_string()).collect(),
                 }],
             });
         }
@@ -909,12 +909,12 @@ fn setup_command_arg() -> CommandArg {
             .flat_map(|provider| [format!("url {provider} "), format!("url {provider} clear")]),
     );
     suggestions.extend(
-        SUPPORTED_PROVIDERS
+        SETUP_PROVIDERS
             .iter()
             .map(|provider| format!("provider {provider}")),
     );
     suggestions.extend(
-        SUPPORTED_PROVIDERS
+        SETUP_PROVIDERS
             .iter()
             .flat_map(|provider| ProviderChoice::model_suggestions_for_provider(provider))
             .copied()
@@ -967,9 +967,13 @@ impl SetupController {
                 let settings = self.settings.snapshot();
                 let mut rows = vec![format!(
                     "Current: {}. /provider <name> · /login <name> · /logout <name> · /setup web",
-                    current.provider_name()
+                    if matches!(current, ProviderChoice::Sim) {
+                        "none"
+                    } else {
+                        current.provider_name()
+                    }
                 )];
-                for name in SUPPORTED_PROVIDERS {
+                for name in SETUP_PROVIDERS {
                     let state = if *name == "local" {
                         "inference suspended"
                     } else if super::model_discovery::provider_is_usable(&settings, name) {
@@ -1031,8 +1035,16 @@ impl SetupController {
             success: true,
             message: format!(
                 "setup: provider={} model={} saved={saved} attribution={} approval={} stored tokens={stored_label} env keys present={}",
-                current.provider_name(),
-                current.label(),
+                if matches!(current, ProviderChoice::Sim) {
+                    "none"
+                } else {
+                    current.provider_name()
+                },
+                if matches!(current, ProviderChoice::Sim) {
+                    "none".to_string()
+                } else {
+                    current.label()
+                },
                 on_off(snapshot.attribution_enabled()),
                 snapshot.approval_mode(),
                 env_credential_present()
@@ -1072,7 +1084,7 @@ impl SetupController {
         if name.is_empty() {
             return Ok(failed_result(format!(
                 "setup provider failed: choose one of {}",
-                SUPPORTED_PROVIDERS.join(", ")
+                SETUP_PROVIDERS.join(", ")
             )));
         }
 

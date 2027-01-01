@@ -95,6 +95,11 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         crate::runtime::saved_sessions::exists(&session_dir, session_id).await
     }
 
+    fn implicit_setup(&self) -> bool {
+        !(self.simulation.enabled()
+            || self.provider_was_explicit && matches!(self.provider, ProviderChoice::Sim))
+    }
+
     fn simulation_enabled(&self) -> bool {
         self.simulation.enabled()
     }
@@ -188,10 +193,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
             return false;
         };
         match page.wait().await {
-            Ok(summary) => {
-                tracing::info!(%summary, "acp: setup page connected a provider");
-                true
-            }
+            Ok(summary) => summary.starts_with("setup: provider="),
             Err(err) => {
                 tracing::debug!(%err, "acp: setup page closed without saving");
                 false
@@ -228,7 +230,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
                 simulation: self.simulation.clone(),
                 client_ui: ClientUiContext::Acp,
                 ask_user_responder: Some(ask_user),
-                acp_allow_hosted_provider_fallback: !self.provider_was_explicit,
+                acp_restore_session_model: !self.provider_was_explicit,
                 client_mcp_servers,
                 tool_observer: extras.tool_observer,
                 client_system_prompt: extras.system_prompt,
@@ -2130,7 +2132,7 @@ mod tests {
         assert!(
             completed["content"][0]["content"]["text"]
                 .as_str()
-                .is_some_and(|text| text.contains("Authentication refreshed")),
+                .is_some_and(|text| text == "Sign-in complete."),
             "expected authentication recovery output, got: {completed:?}"
         );
         let config_update = run

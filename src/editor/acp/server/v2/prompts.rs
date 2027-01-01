@@ -219,14 +219,17 @@ async fn process<F: RuntimeFactory>(
             .await;
         return;
     }
-    let command =
-        super::super::parse_command_prompt(&super::super::protocol::prompt_text(&pending.blocks))
-            .is_some_and(|command| {
-                !session.commands.lock().unwrap().iter().any(|descriptor| {
-                    descriptor.name == command.name
-                        && descriptor.source == everruns_core::command::CommandSource::Skill
-                })
-            });
+    // Setup drafts must never reach native admission (which starts execution).
+    let command = session.needs_setup()
+        || super::super::parse_command_prompt(&super::super::protocol::prompt_text(
+            &pending.blocks,
+        ))
+        .is_some_and(|command| {
+            !session.commands.lock().unwrap().iter().any(|descriptor| {
+                descriptor.name == command.name
+                    && descriptor.source == everruns_core::command::CommandSource::Skill
+            })
+        });
     if !command {
         let admitted = tokio::select! {
             biased;

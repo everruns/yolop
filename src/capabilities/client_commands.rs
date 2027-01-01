@@ -271,7 +271,7 @@ pub(crate) fn login_command() -> CommandDescriptor {
         &[opt_with_suggestions(
             "provider",
             "Provider name",
-            crate::runtime::SUPPORTED_PROVIDERS,
+            crate::runtime::SETUP_PROVIDERS,
         )],
     )
 }

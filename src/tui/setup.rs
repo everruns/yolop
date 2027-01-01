@@ -44,7 +44,7 @@ impl App {
                     self.web_result = Some(rx);
                     tokio::spawn(async move {
                         let message = match page.wait().await {
-                            Ok(summary) => format!("{summary}. Use /model to switch this session."),
+                            Ok(summary) => summary,
                             Err(err) => format!("Web setup: {err}"),
                         };
                         let _ = tx.send(message);
@@ -54,7 +54,7 @@ impl App {
         }
     }
 
-    pub(super) fn apply_web_setup_result(&mut self) -> bool {
+    pub(super) async fn apply_web_setup_result(&mut self) -> bool {
         use tokio::sync::oneshot::error::TryRecvError;
         let Some(rx) = &mut self.web_result else {
             return false;
@@ -66,7 +66,19 @@ impl App {
         };
         self.web_result = None;
         self.model_catalog.clear();
-        self.push_system(message);
+        if message.starts_with("setup: provider=")
+            && let Some(provider) = self.settings.snapshot().default_provider
+        {
+            match self
+                .run_setup_command(Some(&format!("provider {provider}")))
+                .await
+            {
+                Ok(()) => self.push_system(format!("Selected {}", self.model.provider_label())),
+                Err(error) => self.push_system(format!("Choose a model with /model. {error}")),
+            }
+        } else {
+            self.push_system(message);
+        }
         true
     }
 
@@ -626,12 +638,7 @@ impl App {
             ],
             // No preset list exists for an arbitrary endpoint; only the
             // trailing "Custom..." free-form entry is offered.
-            "custom" => Vec::new(),
-            _ => vec![ModelOption {
-                spec: Some("llmsim-yolop".to_string()),
-                label: "llmsim-yolop".to_string(),
-                hint: "offline demo model".to_string(),
-            }],
+            _ => Vec::new(),
         };
         models.push(custom_model_option());
         models
@@ -1004,20 +1011,6 @@ impl App {
         let option = PROVIDER_OPTIONS
             .get(selected)
             .unwrap_or(&PROVIDER_OPTIONS[0]);
-        if option.name == "llmsim" {
-            match self.run_setup_command(Some("provider llmsim")).await {
-                Ok(()) => {
-                    self.setup = None;
-                    self.push_system("setup complete: offline demo mode".into());
-                }
-                Err(error) => {
-                    self.setup = Some(SetupStep::Provider { selected });
-                    self.push_system(format!("setup failed: {error}"));
-                }
-            }
-            return;
-        }
-
         let (connected, _) = Self::provider_status(&self.settings.snapshot(), option.name);
         if !connected {
             self.open_provider_config(selected);
@@ -1036,7 +1029,6 @@ impl App {
             .get(selected)
             .unwrap_or(&PROVIDER_OPTIONS[0]);
         match option.name {
-            "llmsim" => {}
             "local" => {
                 self.setup = None;
                 self.push_system("Local inference is suspended. Choose another /provider.".into());

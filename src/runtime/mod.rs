@@ -1322,6 +1322,12 @@ pub const SUPPORTED_PROVIDERS: &[&str] = &[
     Provider::Sim.as_str(),
 ];
 
+/// Setup offers only actual providers. The final simulator entry remains
+/// available to explicit CLI launches and scripted tests.
+pub const SETUP_PROVIDERS: &[&str] = SUPPORTED_PROVIDERS
+    .split_at(SUPPORTED_PROVIDERS.len() - 1)
+    .0;
+
 impl ProviderChoice {
     /// Pick a default from env vars or settings-stored tokens. CLI flags
     /// override this in `main`. OpenAI is preferred when both an OpenAI
@@ -3866,10 +3872,8 @@ pub struct BuildOptions {
     /// that exercise it). ACP and `--print` leave it `false`.
     pub client_commands: bool,
     pub client_ui: ClientUiContext,
-    /// Whether ACP may replace an unavailable provider with another hosted
-    /// provider. Explicit CLI selections disable this so their trust boundary
-    /// is preserved; local llmsim remains available for session startup.
-    pub acp_allow_hosted_provider_fallback: bool,
+    /// Restore a connected session override unless CLI flags pin the model.
+    pub acp_restore_session_model: bool,
     /// MCP servers supplied by the client for this session (ACP `session/new`
     /// `mcpServers`). Merged over the file-based `.mcp.json`/global config, so a
     /// client-configured server wins on a name collision. Empty for hosts that
@@ -3930,7 +3934,7 @@ impl Default for BuildOptions {
             extensions_dir_override: None,
             client_commands: false,
             client_ui: ClientUiContext::None,
-            acp_allow_hosted_provider_fallback: true,
+            acp_restore_session_model: true,
             client_mcp_servers: ScopedMcpServers::new(),
             tool_observer: None,
             client_system_prompt: None,
@@ -4015,6 +4019,7 @@ impl CommandDispatch for RuntimeCommandDispatch {
 struct YolopProviderStore {
     provider: Arc<std::sync::RwLock<ProviderChoice>>,
     agent_driver: std::sync::OnceLock<DriverId>,
+    resume_driver: std::sync::RwLock<Option<DriverId>>,
     settings: Arc<SettingsStore>,
 }
 
@@ -4092,6 +4097,14 @@ impl everruns_core::ProviderStore for YolopProviderStore {
                 .get()
                 .filter(|driver| driver.to_string() == provider.as_str())
                 .cloned()
+                .or_else(|| {
+                    self.resume_driver
+                        .read()
+                        .expect("resume driver lock poisoned")
+                        .as_ref()
+                        .filter(|driver| driver.to_string() == provider.as_str())
+                        .cloned()
+                })
                 .map(everruns_contracts::ProviderConfig::new));
         };
         if resolved.provider_type == DriverId::LlmSim {
@@ -4501,10 +4514,77 @@ pub async fn build_with_options(
 
     // Bootstrap presentation only. Native synchronization replaces this view.
     event_bus_typed.seed_replayed(active_events).await;
+    // Restore a model selected in this ACP conversation before sync_model
+    // can overwrite it with the process default. Only use a connected menu
+    // entry with the exact provider identity, never credentials from history.
+    let saved_configuration = if native_resume && matches!(options.client_ui, ClientUiContext::Acp)
+    {
+        Some(
+            native_hosting
+                .query_snapshot(session_id)
+                .await?
+                .configuration,
+        )
+    } else {
+        None
+    };
+    let saved_model = saved_configuration
+        .as_ref()
+        .and_then(|c| c.model.as_ref()?.as_ref());
+    let provider = if options.acp_restore_session_model && !options.simulation.enabled() {
+        saved_model
+            .and_then(|saved| {
+                // The OpenAI wire driver also represents local and custom
+                // endpoints. Its identity alone cannot authorize a destination.
+                if saved.spec.provider.as_str() == "openai" {
+                    return None;
+                }
+                let entry = settings_snapshot.model_list().into_iter().find(|entry| {
+                    entry.model == saved.spec.model
+                        && Provider::from_name(&entry.provider)
+                            .and_then(|provider| provider.driver_id())
+                            .is_some_and(|driver| {
+                                driver.to_string() == saved.spec.provider.as_str()
+                            })
+                })?;
+                let choice = resolve_for_settings(&entry.provider, &settings_snapshot)
+                    .ok()?
+                    .choice
+                    .resolve_model_spec(&entry.spec())
+                    .ok()?;
+                let resolved = choice.model_with_provider(&settings_snapshot).ok()?;
+                if resolved.model_spec() != saved.spec {
+                    return None;
+                }
+                Some(
+                    saved_configuration
+                        .as_ref()
+                        .and_then(|c| c.reasoning_effort.as_ref()?.as_ref())
+                        .and_then(|effort| choice.resolve_reasoning_effort(effort.as_str()).ok())
+                        .unwrap_or(choice),
+                )
+            })
+            .unwrap_or_else(|| {
+                // A disconnected session override is not consent to send this
+                // conversation to the process default on another account.
+                if saved_model.is_some_and(|saved| {
+                    saved.spec.provider.as_str() != "llmsim"
+                        && saved.spec.provider
+                            != provider.model_without_stored_key().model_spec().provider
+                }) {
+                    ProviderChoice::Sim
+                } else {
+                    provider
+                }
+            })
+    } else {
+        provider
+    };
     let provider_state = Arc::new(std::sync::RwLock::new(provider.clone()));
     let runtime_cell = Arc::new(std::sync::OnceLock::new());
     let provider_store = Arc::new(YolopProviderStore {
         agent_driver: Default::default(),
+        resume_driver: Default::default(),
         provider: provider_state.clone(),
         settings: settings.clone(),
     });
@@ -5060,52 +5140,12 @@ pub async fn build_with_options(
             match active_provider.model_with_provider(&settings_snapshot) {
                 Ok(model) => model,
                 Err(err) if matches!(options.client_ui, ClientUiContext::Acp) => {
-                    // ACP must return a session before the client can present its
-                    // model picker. Never install a disconnected provider as the
-                    // live runtime model. Saved preferences may choose another
-                    // connected provider, while explicit CLI choices fall back
-                    // only to the always-local simulator.
-                    let fallback = options
-                        .acp_allow_hosted_provider_fallback
-                        .then(|| {
-                            SUPPORTED_PROVIDERS
-                                .iter()
-                                .filter(|name| **name != active_provider.provider_name())
-                                .filter(|name| {
-                                    crate::capabilities::model_discovery::provider_is_usable(
-                                        &settings_snapshot,
-                                        name,
-                                    )
-                                })
-                                .filter_map(|name| {
-                                    resolve_for_settings(name, &settings_snapshot).ok()
-                                })
-                                .filter(|resolved| !resolved.choice.model_id().trim().is_empty())
-                                .find_map(|resolved| {
-                                    resolved
-                                        .choice
-                                        .model_with_provider(&settings_snapshot)
-                                        .ok()
-                                        .map(|model| (resolved.choice, model))
-                                })
-                        })
-                        .flatten()
-                        .unwrap_or_else(|| {
-                            let choice = ProviderChoice::Sim;
-                            let model = choice
-                                .model_with_provider(&settings_snapshot)
-                                .expect("llmsim provider is always available");
-                            (choice, model)
-                        });
-                    tracing::warn!(
-                        error = %err,
-                        provider = active_provider.provider_name(),
-                        fallback = fallback.0.provider_name(),
-                        "provider unavailable; starting ACP with a usable fallback"
-                    );
+                    // ACP needs a runtime for local commands before a client
+                    // can select a model. Never route to another paid account.
+                    tracing::warn!(error = %err, provider = active_provider.provider_name(), "waiting for provider selection");
                     setup_recommended = true;
-                    *provider_state.write().expect("provider lock poisoned") = fallback.0;
-                    fallback.1
+                    *provider_state.write().expect("provider lock poisoned") = ProviderChoice::Sim;
+                    ProviderChoice::Sim.model_without_stored_key()
                 }
                 Err(err) if matches!(options.client_ui, ClientUiContext::Tui) => {
                     // Preferred provider is set but credentials are missing
@@ -5280,6 +5320,18 @@ pub async fn build_with_options(
             .agent_driver
             .set(driver)
             .expect("one agent per provider store");
+    }
+    // The engine validates the old session override before it accepts a
+    // replacement. This can differ from both the agent and the new picker.
+    // Allow only its registered driver identity until sync_model completes.
+    if let Some(saved) = saved_model {
+        *provider_store
+            .resume_driver
+            .write()
+            .expect("resume driver lock poisoned") = model_driver_registry
+            .registered_providers()
+            .into_iter()
+            .find(|driver| driver.to_string() == saved.spec.provider.as_str());
     }
     let native_agent = everruns::Agent::builder()
         .name("Yolop")
@@ -5489,6 +5541,11 @@ pub async fn build_with_options(
     checkpoints.recover_restore().await?;
     runtime.observe_pending_admissions().await?;
     runtime.sync_model(session_id).await?;
+    provider_store
+        .resume_driver
+        .write()
+        .expect("resume driver lock poisoned")
+        .take();
     let context = session.command_context().await?;
     let replayed_events_count = runtime.session_events(session_id).await?.len();
     runtime.start_supervisor();
@@ -5732,6 +5789,7 @@ mod tests {
         };
         let store = YolopProviderStore {
             agent_driver: Default::default(),
+            resume_driver: Default::default(),
             provider: Arc::new(std::sync::RwLock::new(choice)),
             settings: settings.clone(),
         };
@@ -5785,6 +5843,7 @@ mod tests {
         let settings = Arc::new(SettingsStore::open(path.clone()));
         let store = YolopProviderStore {
             agent_driver: Default::default(),
+            resume_driver: Default::default(),
             provider: Arc::new(RwLock::new(ProviderChoice::Codex {
                 model: "gpt-5.3-codex".to_string(),
                 reasoning_effort: None,
@@ -6350,7 +6409,7 @@ mod tests {
             settings,
             BuildOptions {
                 client_ui: ClientUiContext::Acp,
-                acp_allow_hosted_provider_fallback: false,
+                acp_restore_session_model: false,
                 ..BuildOptions::default()
             },
         )
@@ -9810,6 +9869,7 @@ mod tests {
         settings.save_chatgpt_login(None, auth).unwrap();
         let store = YolopProviderStore {
             agent_driver: Default::default(),
+            resume_driver: Default::default(),
             provider: Arc::new(RwLock::new(choice)),
             settings,
         };

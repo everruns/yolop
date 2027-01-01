@@ -9,7 +9,7 @@ use crate::config::SettingsStore;
 use crate::control::{
     CliCapability, ControlCapability, ControlRequest, ControlResponse, ControlRoute,
 };
-use crate::runtime::{Provider, SUPPORTED_PROVIDERS};
+use crate::runtime::{Provider, SETUP_PROVIDERS};
 use crate::tui::host_ui::{HostUi, UiCommand};
 use everruns_core::{Capability, CapabilityStatus, ToolExecutionResult};
 use std::io::{IsTerminal, Write};
@@ -202,7 +202,7 @@ impl SetupCliCapability {
                 snapshot.approval_mode
             ),
         ];
-        for provider in SUPPORTED_PROVIDERS {
+        for provider in SETUP_PROVIDERS {
             let stored = if *provider == "codex" {
                 snapshot.has_codex_auth()
             } else {
@@ -234,7 +234,7 @@ impl SetupCliCapability {
         let Some(provider) = Provider::from_name(&normalized) else {
             return ToolExecutionResult::tool_error(format!(
                 "unknown provider '{provider_raw}'. Supported providers: {}",
-                SUPPORTED_PROVIDERS.join(", ")
+                SETUP_PROVIDERS.join(", ")
             ));
         };
         let name = provider.as_str();

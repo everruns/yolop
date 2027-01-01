@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use crate::auth::oauth_flow::{callback_page, html_escape, open_browser, random_token};
 use crate::capabilities::model_discovery::provider_is_usable;
 use crate::config::SettingsStore;
-use crate::runtime::SUPPORTED_PROVIDERS;
+use crate::runtime::SETUP_PROVIDERS;
 
 /// The only path the page answers on; everything else is a 404.
 const PAGE_PATH: &str = "/setup";
@@ -295,7 +295,7 @@ async fn apply_setup_with(
 ) -> std::result::Result<String, String> {
     let field = |name: &str| form.get(name).map(|v| v.trim()).unwrap_or_default();
     let provider = field("provider");
-    if !SUPPORTED_PROVIDERS.contains(&provider) {
+    if !SETUP_PROVIDERS.contains(&provider) {
         return Err(format!("unknown provider `{provider}`"));
     }
     let token = field("token");
@@ -387,7 +387,6 @@ fn provider_label(provider: &str) -> &'static str {
         "ollama" => "Ollama local",
         "local" => "Local (in-process)",
         "custom" => "Custom OpenAI-compatible endpoint",
-        "llmsim" => "Offline demo mode",
         _ => "Provider",
     }
 }
@@ -512,7 +511,7 @@ fn denied_page(reason: &str) -> String {
 /// The form itself. Kept deliberately plain: one select, three fields, no
 /// scripts, nothing fetched from the network.
 fn form_page(settings: &crate::config::Settings, token: &str, error: Option<&str>) -> String {
-    let options = SUPPORTED_PROVIDERS
+    let options = SETUP_PROVIDERS
         .iter()
         .map(|provider| {
             let connected = if provider_is_usable(settings, provider) {
@@ -634,7 +633,8 @@ mod tests {
             .set_token("openai".to_string(), "sk-secret-value".to_string())
             .expect("save token");
         let page = form_page(&store.snapshot(), "page-token", None);
-        for provider in SUPPORTED_PROVIDERS {
+        assert!(!page.contains("llmsim"));
+        for provider in SETUP_PROVIDERS {
             assert!(
                 page.contains(&format!(r#"value="{provider}""#)),
                 "provider {provider} missing from the form"

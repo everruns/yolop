@@ -1,5 +1,13 @@
 # Knowledge Log
 
+## 2027-01-01, Connect a provider before the first turn
+
+- [ACP](specs/acp.md) keeps an unsent draft through setup. [Interaction journeys](specs/interaction-journeys.md) verify the destination and explicit send in both protocol versions and exercise web setup from the terminal.
+
+## 2027-01-01, Verify ACP model selection across restarts
+
+- [ACP](specs/acp.md) and [interaction journeys](specs/interaction-journeys.md) cover restoring a saved model and verifying delivery after losing Codex credentials.
+
 ## 2026-12-30, Permission cards stay out of Yolop
 
 - [Approval](specs/approval.md): Everruns' `permissions` capability is not

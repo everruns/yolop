@@ -70,13 +70,21 @@ advertises: an editor's model menu holds the handful a user switches between.
 Entries whose provider is not currently usable are filtered out, so a stale
 preference is never presented as a connected model, and an option value is
 `provider:model` so selecting one switches both. If the preferred provider is unusable,
-ACP starts with another usable provider and falls back to local `llmsim` when
-none is connected. An explicit CLI `--provider` is a trust boundary: if that
-provider is unavailable, ACP starts on local `llmsim` rather than silently
-sending prompts to a different hosted provider. The client may still offer
-other connected providers for explicit selection. Session creation therefore
-never fails only because a provider lost its credentials, while one-shot print
+ACP keeps local commands available and waits for selection. The picker
+shows **Connect a provider** when empty or **Choose a model** when other
+accounts are available. A client can reapply a connected selection. No prompt
+may start paid work on a different account solely because a credential went
+missing. Explicit simulator launches keep their scripted behavior. Print
 mode remains fail-fast.
+
+When reopening a session without explicit provider or model flags, restore a
+saved model override and its supported effort if the connected menu entry
+still matches its dedicated driver and model. Shared OpenAI-compatible
+driver identities cannot identify the intended endpoint on their own.
+When a saved override has lost its credentials, allow its registered driver
+identity without credentials only during resume validation and model sync.
+This lets the first load return commands so Paseo can reapply its picker
+before sending a prompt. Never replay a failed prompt automatically.
 
 Clients change either option with `session/set_config_option`. Yolop validates the selected provider, model, and reasoning effort, applies the change only to that live ACP session, and returns the complete refreshed `configOptions` list. After authentication, a `/setup` command, or a conversational model tool changes provider connectivity or selection, Yolop also pushes ACP's standard `config_option_update` to every affected open session. A background watcher re-reads `settings.toml` every second, so an edit from another yolop process or by hand pushes fresh `config_option_update`s to each open session whose options changed. Invalid option IDs and unsupported values return ACP `InvalidParams`.
 The watcher compares against the options actually sent to the client, so edits
@@ -152,8 +160,7 @@ advertised.
 - The form writes provider, API key, base URL, and model into the same settings
   the TUI overlay writes, then makes that provider the default. The credential
   goes over loopback into the settings store, never through the ACP transcript
-  or the session log. A submission that leaves the provider still unusable keeps
-  what it wrote but does not become the default: the form says what is missing,
+  or the session log. An invalid submission leaves settings intact. The form says what is missing,
   judged by the same predicate that builds the ACP model list.
 - Plain `/setup` and `/setup login` fall back to this method when the active
   provider advertises no browser login of its own, and `/setup token` points at
@@ -163,12 +170,14 @@ advertised.
   cannot drive it by DNS rebinding, and teardown once a provider is saved or
   after ten minutes.
 
-When no provider is connected at all, `session/new` also posts the page URL as
-an `agent_message_chunk`. Without it, a client with no key in its environment
-gets a silently `llmsim`-only session and no way to fix it from the editor.
-Environment-provided keys count as connected, so a configured host is never
-nagged. When the page saves, open sessions receive `config_option_update` with
-the newly usable models.
+With no usable provider, a new or resumed session offers setup in chat.
+A message sent during setup remains an in-memory draft for the open session.
+It bypasses model execution, including v2 native admission. Only the most
+recent unsent message is retained. Closing the session discards it.
+Saving a provider refreshes the picker and activates the model in sessions
+waiting for setup. Existing working selections stay put. The user sends
+the draft once with `/send`, or replaces it with a new message. A completed
+or failed turn is never queued for resubmission.
 
 The gate is runtime rather than a Cargo feature on purpose. The page adds no
 dependencies, so a compile-time gate would buy nothing but would keep it out of

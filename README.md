@@ -208,6 +208,12 @@ From a shell, run `yolop setup web`. The temporary link opens on the machine
 running Yolop. Keep it private. In an editor, use `/setup web` unless the
 agent runs with `--no-acp-setup-page`.
 
+In Paseo or another ACP editor, choose **Connect a provider** in the chat
+to set up your first model. If you already typed a message, Yolop keeps it
+in the open session. Check the selected model, then type `/send` to send
+that message. A new message replaces the draft. Closing the session discards
+it. If a provider becomes unavailable, choose another model in the picker.
+
 These commands work in the terminal and ACP editor chat even when the
 current model cannot answer.
 

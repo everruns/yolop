@@ -1,7 +1,7 @@
 """Exercise saved menu changes and ACP setup against a loopback model.
 
-Run from the repository root after cargo build. The model only chooses
-between two fixed calls. Check changes through a separate CLI process.
+Run from the repository root after cargo build. Menu checks use two fixed
+tool calls. The restart check verifies each request and the streamed reply.
 """
 
 import json
@@ -58,6 +58,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         req = json.loads(self.rfile.read(size))
+        if self.server.requests is not None:
+            self.server.requests.append(req)
         history = req["messages"]
         last = next(
             (
@@ -132,12 +134,13 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def profile():
+def profile(handler=Fixture, requests=None):
     binary = Path("target/debug/yolop").resolve()
     with (
-        ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server,
+        ThreadingHTTPServer(("127.0.0.1", 0), handler) as server,
         sandbox(binary, "conversation", 1) as (_, env, cwd),
     ):
+        server.requests = requests
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env["PATH"] = str(binary.parent) + os.pathsep + env["PATH"]
         config = cwd.parent / "cfg"
@@ -215,28 +218,189 @@ def execute(host):
                 client.close()
 
 
-def first_acp():
+MUSE = "meta/muse-spark-1.3-contributor"
+
+
+class RouterFixture(Fixture):
+    """Echo a different challenge on each turn so replay cannot count as a reply."""
+
+    def do_GET(self):
+        self.reply(json.dumps({"data": [{"id": MUSE, "name": "Muse Spark"}]}))
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", 0))
+        if self.path != "/v1/responses" or not 0 < size <= 8 * 1024 * 1024:
+            self.send_error(400)
+            return
+        request = json.loads(self.rfile.read(size))
+        self.server.requests.append(request)
+        if request.get("model") != MUSE:
+            self.send_error(400)
+            return
+        body = str(request.get("input"))
+        text = "second receipt" if "second challenge" in body else "first receipt"
+        if "in_progress" in str(request) and "achieved" in str(request):
+            text = json.dumps({"state": "achieved", "reason": "Answered."})
+        events = [
+            {"type": "response.output_text.delta", "delta": text},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_test", "object": "response", "status": "completed",
+                    "created_at": 0, "model": MUSE, "output": [],
+                },
+            },
+        ]
+        self.reply(
+            "".join(f"data: {json.dumps(event)}\n\n" for event in events),
+            "text/event-stream",
+        )
+
+
+def restart_acp(version, scenario):
+    """Cold-load by ID after losing Codex and verify the first prompt."""
+    print(f"ACP v{version} restart: {scenario}", flush=True)
+    requests = []
+    with profile(RouterFixture, requests) as (command, env, cwd, path, endpoint):
+        path.write_text(
+            'default_provider = "codex"\n'
+            '[[models]]\nprovider = "codex"\nmodel = "gpt-5.4"\n'
+            f'[[models]]\nprovider = "openrouter"\nmodel = "{MUSE}"\n'
+        )
+        env.update(OPENROUTER_API_KEY="fixture", OPENROUTER_BASE_URL=endpoint)
+
+        def model(response):
+            return next(
+                opt["currentValue"]
+                for opt in response["configOptions"]
+                if opt["category"] == "model"
+            )
+
+        def update(event):
+            return event.get("params", {}).get("update", {})
+
+        def menu(event):
+            return update(event).get("availableCommands")
+
+        session = None
+        # Paseo cannot reapply its picker until load succeeds. Codex may
+        # be either the immutable agent default or a later session override.
+        phases = {
+            "saved-router": ("first", "second"),
+            "codex-default": ("create", "first", "second"),
+            "codex-override": ("create", "override", "first", "second"),
+        }[scenario]
+        for phase in phases:
+            trace = []
+            launch = env.copy()
+            args = command.copy()
+            if session is None or phase == "override":
+                launch["CODEX_ACCESS_TOKEN"] = "fixture"
+            if scenario == "codex-override" and phase == "create":
+                args += ["--provider", "openrouter", "--model", MUSE]
+            if phase == "override":
+                args += ["--provider", "codex", "--model", "gpt-5.4"]
+            a = Editor(args, launch, cwd, trace)
+            try:
+                result = a.connect(cwd, version, session, allow_auth=True)
+                if session is None:
+                    expected = "openrouter:" if scenario == "codex-override" else "codex:"
+                    assert model(result).startswith(expected), model(result)
+                    session = a.session
+                    if phase == "create":
+                        continue
+                elif phase == "override":
+                    assert model(result) == "codex:gpt-5.4", model(result)
+                    continue
+                else:
+                    commands = result.get("availableCommands")
+                    if version == 1:
+                        seen = (menu(e["received"]) for e in trace if "received" in e)
+                        commands = next(filter(None, seen), None) or menu(a.until(menu))
+                    assert any(c.get("name") == "provider" for c in commands), commands
+                    if phase == "second":
+                        assert "first receipt" in str(trace), "missing history"
+                if phase == "first" and scenario != "saved-router":
+                    assert model(result) == "setup", "silently changed providers"
+                    assert not requests
+                if phase == "first":
+                    params = dict(
+                        sessionId=session, configId="model", value=f"openrouter:{MUSE}"
+                    )
+                    if version == 2:
+                        params["type"] = "id"
+                    a.send("session/set_config_option", params, 2)
+                    result = a.response(2)["result"]
+                assert model(result) == f"openrouter:{MUSE}", model(result)
+                start = len(trace)
+                requests.clear()
+                a.prompt(f"{phase} challenge", 3)
+                response = a.response(3)["result"]
+                if version == 2:
+                    assert response.get("messageId")
+                    response = update(a.until(lambda e: update(e).get("state") == "idle"))
+                assert response["stopReason"] == "end_turn", response
+                assert requests and all(r["model"] == MUSE for r in requests)
+                assert f"{phase} challenge" in str(requests[0]["input"])
+                replies = [
+                    update(e["received"]) for e in trace[start:] if "received" in e
+                ]
+                assert f"{phase} receipt" in str(replies), replies
+                assert "turn failed" not in str(replies), replies
+                print(f"ACP v{version} {phase} turn verified on {MUSE}", flush=True)
+            finally:
+                a.close()
+
+        # A saved hosted model must not defeat an explicit local launch.
+        requests.clear()
+        a = Editor(command + ["--provider", "llmsim"], env, cwd, [])
+        try:
+            result = a.connect(cwd, version, session, allow_auth=True)
+            assert model(result).startswith("llmsim:"), model(result)
+            assert not requests
+        finally:
+            a.close()
+
+
+def first_acp(version):
     import re
     import urllib.parse
     import urllib.request
 
-    with profile() as (command, env, cwd, path, endpoint):
+    requests = []
+    with profile(requests=requests) as (command, env, cwd, path, endpoint):
         trace = []
         a = Editor(command, env, cwd, trace)
+        def prompt(text, request):
+            start = len(trace)
+            a.prompt(text, request)
+            response = a.response(request)["result"]
+            if version == 2:
+                assert response.get("messageId")
+                event = a.until(lambda e: e.get("params", {}).get("update", {}).get("state") == "idle")
+                response = event["params"]["update"]
+            assert response["stopReason"] == "end_turn", response
+            return str(trace[start:])
+
         try:
-            a.send("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, 0)
-            assert "local_setup_page" in [
-                m["id"] for m in a.response(0)["result"]["authMethods"]
-            ]
-            a.send("session/new", {"cwd": str(cwd), "mcpServers": []}, 1)
-            a.session = a.response(1)["result"]["sessionId"]
+            result = a.connect(cwd, version, allow_auth=True)
+            assert "Connect a provider" in str(result)
+            assert "llmsim" not in str(result)
+            if version == 1:
+                assert "local_setup_page" in str(trace)
             pattern = re.compile(r"http://127\.0\.0\.1:\d+/setup\?t=[\w-]+")
             if not pattern.search(json.dumps(trace)):
                 a.until(lambda event: pattern.search(json.dumps(event)))
             url = pattern.search(json.dumps(trace))[0]
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(url, timeout=10) as page:
-                assert b'name="provider"' in page.read()
+                html = page.read()
+                assert b'name="provider"' in html and b"llmsim" not in html
+            assert "/send" in prompt("Hello from setup", 2)
+            assert "llmsim" not in str(trace)
+            assert "llmsim" not in prompt("/provider", 11)
+            assert "llmsim" not in prompt("/model", 12)
+            assert not requests
             print("Empty ACP profile offered a working setup page.", flush=True)
 
             def submit(**fields):
@@ -257,36 +421,16 @@ def first_acp():
             )
             assert b"not-a-real-key" not in result
             assert endpoint in path.read_text()
-            # The page changes defaults. Open sessions have an independent
-            # model selection. Exercise that handshake before claiming success.
-            a.prompt("/model add custom/fixture", 4)
-            assert "result" in a.response(4)
-            a.send(
-                "session/set_config_option",
-                {
-                    "sessionId": a.session,
-                    "configId": "model",
-                    "value": "custom:fixture",
-                },
-                5,
-            )
-            assert "result" in a.response(5)
-            start = len(trace)
-            a.prompt("Hello", 6)
-            assert a.response(6)["result"]["stopReason"] == "end_turn"
-            updates = (
-                event.get("received", {}).get("params", {}).get("update", {})
-                for event in trace[start:]
-            )
-            text = "".join(
-                update["content"]["text"]
-                for update in updates
-                if update.get("sessionUpdate") == "agent_message_chunk"
-            )
-            assert "Connected to the fixture." in text
-            print("ACP selection and first reply verified.")
-            a.prompt("/logout custom", 3)
-            assert "result" in a.response(3)
+            # No test-side picker change. The page alone activates the model.
+            a.until(lambda e: "custom:fixture" in str(e) and "currentValue" in str(e))
+            assert not requests, "saving credentials sent the draft without consent"
+            assert "Connected to the fixture." in prompt("/send", 6)
+            assert "Hello from setup" in str(requests[0]["messages"])
+            count = len(requests)
+            assert "No unsent" in prompt("/send", 7)
+            assert len(requests) == count
+            print(f"ACP v{version} setup, automatic selection and draft delivery verified.", flush=True)
+            prompt("/logout custom", 3)
             assert all(
                 t not in path.read_text()
                 for t in ["not-a-real-key", endpoint, 'default_provider = "custom"']
@@ -306,8 +450,14 @@ if __name__ == "__main__":
         "inline",
         "acp",
         "first-acp",
+        "restart-acp",
     ]:
-        if h == "first-acp":
-            first_acp()
+        if h == "restart-acp":
+            for version in (1, 2):
+                for scenario in ("saved-router", "codex-default", "codex-override"):
+                    restart_acp(version, scenario)
+        elif h == "first-acp":
+            for version in (1, 2):
+                first_acp(version)
         else:
             execute(h)
