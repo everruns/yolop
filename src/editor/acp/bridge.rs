@@ -48,6 +48,7 @@ pub struct Translator {
     /// transient `tool.started` events used by the live bridge.
     started_tool_calls: HashSet<String>,
     previewed_shell_calls: HashSet<String>,
+    running: std::collections::BTreeMap<String, String>,
     /// Replay mode is used only for `session/load`, where ACP requires the
     /// agent to stream the historical user turns back to the client. Live
     /// `session/prompt` handling leaves this off because the client already
@@ -56,6 +57,23 @@ pub struct Translator {
 }
 
 impl Translator {
+    pub fn progress(&self, elapsed: u64) -> Option<String> {
+        if self.running.is_empty() || self.current_message_streamed {
+            return None;
+        }
+        let names = self
+            .running
+            .values()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "\n\nTurn elapsed {elapsed}s. Running tools ({}): {names}.\n\n",
+            self.running.len()
+        ))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -208,6 +226,7 @@ impl Translator {
                             {
                                 Some(SessionUpdate::ToolCall(
                                     ToolCall::new(call.id.clone(), call.name.clone())
+                                        .name(call.name.clone())
                                         .kind(tool_kind(&call.name))
                                         .status(ToolCallStatus::InProgress)
                                         .raw_input(non_null(call.arguments.clone())),
@@ -258,6 +277,8 @@ impl Translator {
                 if !self.started_tool_calls.insert(data.tool_call.id.clone()) {
                     return Vec::new();
                 }
+                self.running
+                    .insert(data.tool_call.id.clone(), name.to_string());
                 let title = data
                     .narration
                     .as_deref()
@@ -266,6 +287,7 @@ impl Translator {
                     .to_string();
                 vec![SessionUpdate::ToolCall(
                     ToolCall::new(data.tool_call.id.clone(), title)
+                        .name(name.to_string())
                         .kind(tool_kind(name))
                         .status(ToolCallStatus::InProgress)
                         .raw_input(non_null(data.tool_call.arguments.clone())),
@@ -290,6 +312,7 @@ impl Translator {
                 ))]
             }
             EventData::ToolCompleted(data) => {
+                self.running.remove(&data.tool_call_id);
                 if data.tool_name == WRITE_TODOS {
                     // The result echoes the authoritative todo list with
                     // updated statuses; re-emit the plan so the client's view
@@ -327,15 +350,27 @@ impl Translator {
                 {
                     updates.push(SessionUpdate::ToolCall(
                         ToolCall::new(data.tool_call_id.clone(), title.clone())
+                            .name(data.tool_name.clone())
                             .kind(tool_kind(&data.tool_name))
                             .status(ToolCallStatus::InProgress),
                     ));
                 }
                 let mut fields = ToolCallUpdateFields::new().status(status).content(content);
+                if let Some(raw) = result
+                    .as_ref()
+                    .and_then(|v| structured_result(&data.tool_name, v))
+                {
+                    fields = fields.raw_output(raw);
+                }
                 if let Some(error) = data.error.as_deref() {
                     // ACP clients may derive the failure reason from rawOutput
                     // separately from the human-facing summary content.
-                    fields = fields.raw_output(serde_json::json!({ "message": error }));
+                    let mut raw = fields
+                        .raw_output
+                        .take()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    raw["message"] = error.into();
+                    fields = fields.raw_output(raw);
                 }
                 if self.replay_history {
                     fields = fields.title(title);
@@ -456,6 +491,66 @@ fn plan_from_value(value: &Value) -> Option<Vec<PlanEntry>> {
     Some(entries)
 }
 
+// Keep the diagnostic and stream limits intact. Never export an arbitrary tool payload.
+fn structured_result(name: &str, result: &Value) -> Option<Value> {
+    use serde_json::json;
+    match name {
+        "grep" | "grep_files" => {
+            let hits = result["matches"]
+                .as_array()?
+                .iter()
+                .filter_map(|hit| {
+                    let (path, line) = if let Some(text) = hit.as_str() {
+                        let mut pieces = text.splitn(3, ':');
+                        (pieces.next()?, pieces.next()?.parse::<u32>().ok()?)
+                    } else {
+                        (
+                            hit["path"].as_str()?,
+                            u32::try_from(hit["line_number"].as_u64()?).ok()?,
+                        )
+                    };
+                    (!path.is_empty() && path.len() <= 4096 && line > 0)
+                        .then(|| json!({"path":path,"line":line}))
+                })
+                .take(64)
+                .collect::<Vec<_>>();
+            (!hits.is_empty()).then(|| json!({"matches":hits}))
+        }
+        "bash" => Some(json!({"exitCode": result["exit_code"].as_i64()?})),
+        "web_fetch" => Some(json!({"status":result["status"].as_u64()?})),
+        "web_search" | "search_web" | "duckduckgo_instant_answer" => {
+            let rows = result
+                .get("results")
+                .or_else(|| result.get("sources"))
+                .unwrap_or(result)
+                .as_array()?;
+            let sources = rows
+                .iter()
+                .filter_map(|row| {
+                    let url = row["url"].as_str()?;
+                    if url.len() > 2048
+                        || !url.starts_with("https://") && !url.starts_with("http://")
+                    {
+                        return None;
+                    }
+                    let title = row
+                        .get("title")
+                        .unwrap_or(&row["text"])
+                        .as_str()
+                        .unwrap_or(url)
+                        .chars()
+                        .take(256)
+                        .collect::<String>();
+                    Some(json!({"url":url,"title":title}))
+                })
+                .take(32)
+                .collect::<Vec<_>>();
+            (!sources.is_empty()).then(|| json!({"sources":sources}))
+        }
+        _ => None,
+    }
+}
+
 /// Decode the JSON payload a tool returned, if any. Mirrors the runtime's
 /// convention of stashing structured results as JSON text in the first
 /// content part.
@@ -502,6 +597,20 @@ mod tests {
             tags: None,
             sequence: None,
         }
+    }
+
+    #[test]
+    fn only_publish_safe_structured_fields() {
+        assert_eq!(
+            structured_result("bash", &json!({"exit_code":2,"stdout":"secret"})),
+            Some(json!({"exitCode":2}))
+        );
+        let search = json!({"results":[{"title":"Docs","url":"https://example.com","internal":"omit"},{"url":"file:///private"}]});
+        assert_eq!(
+            structured_result("web_search", &search),
+            Some(json!({"sources":[{"title":"Docs","url":"https://example.com"}]}))
+        );
+        assert!(structured_result("unknown", &search).is_none());
     }
 
     #[test]
@@ -835,6 +944,7 @@ mod tests {
             updates,
             vec![SessionUpdate::ToolCall(
                 protocol::ToolCall::new("call_1", "Listing files")
+                    .name("bash")
                     .kind(ToolKind::Execute)
                     .status(ToolCallStatus::InProgress)
                     .raw_input(json!({ "command": "ls" })),
@@ -881,6 +991,12 @@ mod tests {
             side_effect_class: None,
         })));
 
+        assert!(
+            translator
+                .progress(60)
+                .unwrap()
+                .contains("mcp_paseo__build_repo_map")
+        );
         let serialized = serde_json::to_value(&updates[0]).unwrap();
         assert_eq!(serialized["title"], "Build repo map: src");
         assert_eq!(serialized["kind"], "search");
@@ -1137,6 +1253,7 @@ mod tests {
             updates,
             vec![SessionUpdate::ToolCall(
                 protocol::ToolCall::new("call_1", "bash")
+                    .name("bash")
                     .kind(ToolKind::Execute)
                     .status(ToolCallStatus::InProgress)
                     .raw_input(json!({ "command": "ls" })),

@@ -121,7 +121,17 @@ yolop --acp        # speak ACP over stdio, for any other ACP client
 
 `yolop --acp` speaks ACP v1 and v2 Preview, picking whichever the client asks for, so clients that only accept v2 agents, such as Zed's Delta, can run it too. V2 prompt retries reuse the original native message identity, including after reconnecting, and history replay preserves those identities.
 
-The same agent, hosted where your code already is.
+Both versions can list saved sessions and show changes to workspace files.
+Where the client supports it, you can inspect a delegated agent's conversation
+and cancel that agent separately. Set **Progress** to **Quiet** to suppress
+periodic reminders about running tools. Use `/editor-plan <Markdown>` to show
+a design alongside the task checklist. Clients without a plan view get the
+text in chat.
+
+A fork starts an independent conversation with the visible text and images
+from an open session. It shares the working directory you select. Rewinding
+to a checkpoint in the editor changes conversation history and leaves files
+alone. Use the workspace checkpoint commands to restore files separately.
 
 ### Interactive TUI
 

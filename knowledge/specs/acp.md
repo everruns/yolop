@@ -311,10 +311,48 @@ the live set instead of assuming it exists.
 Secrets belong in environment placeholders such as `${MCP_TOKEN}`; literals at the CLI are the operator's
 explicit choice. Browser OAuth remains available through `yolop mcp login` and, in the terminal only, `/mcp login`.
 
-ACP cannot replace or retract the transcript already displayed by its client.
-Checkpoint commands and `manage_checkpoint` therefore expose workspace restore
-only. Conversation and combined restore remain available in hosts that can
-replace their active transcript.
+Checkpoint commands and `manage_checkpoint` expose workspace restore only.
+Clients that negotiate session rewind can separately request conversation
+restore at an announced cursor.
+
+### Editor presentation and history
+
+Both versions expose `session/list` with the same workspace filter and saved
+session order. Tool calls keep their narrated title and carry their machine
+name. File locations use absolute workspace paths. Search matches and web
+sources are bounded. Shell exit codes stay separate from the output preview.
+V1 compares pre-tool and post-tool text for up to 32 paths per edit, omitting
+symlinks, files over 1 MiB, binary files and unchanged files. The old and new
+text budget is 2 MiB per call. Loading history never compares against today's
+files. V2 retains its patch format.
+
+The context gauge uses the latest non-auxiliary generation's input including
+cache reads and writes, or a reported post-compaction size. Unknown model
+limits suppress the gauge. The session-local `progress` selector suppresses
+minute reminders for running tools in quiet mode. Clients that negotiate
+notices, compaction, Markdown plans or subagents receive their native updates.
+V2 supports these by default. `/editor-plan` displays supplied Markdown under
+the design plan ID. It leaves the task checklist alone. Editor instructions
+suggest Mermaid, comparison tables, verification summaries and ordinary chat
+questions where forms are unavailable. An explicit system prompt override
+wins. Paseo coordination uses the host's existing configured MCP tools.
+
+Direct delegated tasks with child session links announce the child before
+streaming its retained history. Clients can cancel active children through the
+parent's task registry. Child updates never create a promptable root session.
+Clients without subagent support keep the existing tool and wake messages.
+
+The SDK's experimental `session/fork` seeds a fresh session from an open,
+idle conversation through the native history API. It copies user and assistant
+text and images up to the requested cursor or current end. The native limit is
+4096 messages and 4 MiB. Tool execution, credentials, approval state, request
+receipts and running tasks are not cloned. Files stay in the requested workspace.
+V2 emits cursors before checkpointed inputs. V1 emits them on negotiated
+history replay where the client has the native user message IDs.
+`session/rewind` requires a negotiated, previously announced cursor, stops
+foreground work, and uses conversation-only restore. Older active tasks
+block restore. Later tasks are cancelled before restore. The client receives
+`session_rewound` before the response.
 
 ### Stop reasons
 
@@ -369,8 +407,8 @@ stop reason and the foreground work's token `usage` before the next held prompt
 is inserted. Failed work ends with `stopReason: error` and a JSON-RPC error object. Background wake turns therefore show up in the client as work the
 agent started on its own, which v1 could not express.
 
-Every state update lists running background tasks (subagents, background
-tools, monitors) in `background`, as tool calls with id `task_<id>`: each is
+State updates list announced running children as subagents and other background
+work in `background` as tool calls with id `task_<id>`: each is
 announced with a `tool_call_update` (name `background_task`) when first
 listed, and settled with its status and summary when it ends. A task that ends
 while the session is idle triggers a fresh `idle` with the shorter list.

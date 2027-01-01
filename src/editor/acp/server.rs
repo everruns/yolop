@@ -44,7 +44,12 @@ use crate::runtime::background_wake::{
 use crate::runtime::{BuiltRuntime, ModelState, RuntimeHandles};
 use crate::tui::input::image_input::{MAX_IMAGE_BYTES, image_part_from_base64};
 
+mod children;
+mod history;
+mod presentation;
 pub(super) mod v2;
+use agent_client_protocol::v1::schema as wire;
+use presentation::{Features, Presentation};
 
 use super::bridge::Translator;
 use super::modes;
@@ -321,6 +326,9 @@ impl Peer {
 /// State for one open ACP session: the runtime handles plus a one-shot cancel
 /// channel armed for the duration of each in-flight prompt.
 struct Session {
+    cursors: StdMutex<HashMap<String, String>>,
+    children: tokio::sync::Mutex<HashMap<String, children::Child>>,
+    view: Arc<Presentation>,
     acp_id: String,
     handles: RuntimeHandles,
     model: ModelState,
@@ -354,6 +362,15 @@ struct Session {
 }
 
 impl Session {
+    fn notice(&self, peer: &Peer, message: String) {
+        let update = if self.view.features.notices {
+            SessionUpdate::Notice(wire::Notice::new(wire::NoticeSeverity::Info, message))
+        } else {
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(message))
+        };
+        peer.session_update(&self.acp_id, update);
+    }
+
     /// Arm a fresh cancel channel for a new prompt, returning the receiver the
     /// prompt loop selects on. Replaces any stale sender.
     fn arm_cancel(&self) -> oneshot::Receiver<()> {
@@ -390,6 +407,7 @@ struct Server<F: RuntimeFactory> {
     settings_watch: AtomicBool,
     /// Whether the client advertised form elicitation in `initialize`, which
     /// is what lets structured questions reach the person.
+    features: StdMutex<Features>,
     elicitation_forms: Arc<AtomicBool>,
 }
 
@@ -426,6 +444,7 @@ where
         poller_handles: StdMutex::new(HashMap::new()),
         setup_page_watch: AtomicBool::new(false),
         settings_watch: AtomicBool::new(false),
+        features: StdMutex::default(),
         elicitation_forms: Arc::new(AtomicBool::new(false)),
     });
     let next_tool_id = Arc::new(AtomicI64::new(1));
@@ -451,6 +470,22 @@ where
                 async move |params: InitializeParams, responder, _cx| {
                     let identity =
                         detect_client_identity(params.client_info.as_ref(), params.meta.as_ref());
+                    let caps = &params.client_capabilities;
+                    *server.features.lock().unwrap() = Features {
+                        notices: caps.session.as_ref().is_some_and(|s| s.notices.is_some()),
+                        compaction: caps
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.compaction.is_some()),
+                        children: caps.subagents.is_some(),
+                        plans: caps.plan.is_some(),
+                        cursors: caps.session.as_ref().is_some_and(|s| s.cursors.is_some()),
+                        rewind: caps
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.cursors.is_some() && s.rewind.is_some()),
+                        paseo: identity.is_paseo,
+                    };
                     server.factory.note_client_identity(identity);
                     let forms = params
                         .client_capabilities
@@ -459,6 +494,91 @@ where
                         .is_some_and(|elicitation| elicitation.supports_form());
                     server.elicitation_forms.store(forms, Ordering::Release);
                     responder.respond(handle_initialize(params, server.factory.auth_methods()))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                let next = next_tool_id.clone();
+                async move |params: wire::ForkSessionRequest, responder, cx| {
+                    let peer = Arc::new(Peer::v1(cx.clone(), next.clone()));
+                    if !params.additional_directories.is_empty() || params.system_prompt.is_some() {
+                        return responder
+                            .respond_with_error(invalid_params("unsupported v1 fork environment"));
+                    }
+                    let mcp = match scoped_mcp_servers_from_acp(&params.mcp_servers) {
+                        Ok(mcp) => mcp,
+                        Err(e) => return responder.respond_with_error(e),
+                    };
+                    match history::fork(
+                        &server,
+                        &peer,
+                        params.session_id.to_string(),
+                        params.cursor_id.map(|id| id.to_string()),
+                        params.cwd,
+                        mcp,
+                        SessionExtras::default(),
+                    )
+                    .await
+                    {
+                        Ok(session) => {
+                            let response = wire::ForkSessionResponse::new(session.acp_id.clone())
+                                .modes(modes::session_mode_state(
+                                    session.settings.snapshot().approval_mode(),
+                                ))
+                                .config_options(session_config_options(&session).await);
+                            responder.respond(response)?;
+                            let commands = session.commands.lock().unwrap().clone();
+                            notify_available_commands(&peer, &session.acp_id, &commands);
+                            Ok(())
+                        }
+                        Err(e) => responder.respond_with_error(e),
+                    }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                let next = next_tool_id.clone();
+                async move |params: wire::RewindSessionRequest, responder, cx| {
+                    let Some(session) = server.session(&params.session_id.to_string()) else {
+                        return responder.respond_with_error(invalid_params("unknown session"));
+                    };
+                    let peer = Peer::v1(cx.clone(), next.clone());
+                    match session.rewind(&peer, params.cursor_id.to_string()).await {
+                        Ok(()) => responder.respond(wire::RewindSessionResponse::new()),
+                        Err(e) => responder.respond_with_error(e),
+                    }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                async move |params: wire::ListSessionsRequest, responder, _cx| {
+                    let sessions = server
+                        .factory
+                        .list_sessions(params.cwd.as_deref())
+                        .await
+                        .into_iter()
+                        .map(|saved| {
+                            let mut info = wire::SessionInfo::new(saved.session_id, saved.cwd)
+                                .title(saved.title);
+                            if let Some(time) = saved.updated_at {
+                                let updated: chrono::DateTime<chrono::Utc> = time.into();
+                                info = info.updated_at(
+                                    updated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                );
+                            }
+                            info
+                        })
+                        .collect();
+                    responder.respond(wire::ListSessionsResponse::new(sessions))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -595,6 +715,8 @@ where
                 async move |params: protocol::CancelNotification, _cx| {
                     if let Some(session) = server.session(&params.session_id.to_string()) {
                         session.trigger_cancel();
+                    } else {
+                        server.cancel_child(&params.session_id.to_string()).await;
                     }
                     Ok(())
                 }
@@ -678,6 +800,11 @@ fn handle_initialize(params: InitializeParams, auth_methods: Vec<AuthMethod>) ->
         .agent_capabilities(
             AgentCapabilities::new()
                 .load_session(true)
+                .session_capabilities(
+                    wire::SessionCapabilities::new()
+                        .fork(wire::SessionForkCapabilities::new())
+                        .list(wire::SessionListCapabilities::new()),
+                )
                 .prompt_capabilities(
                     PromptCapabilities::new()
                         .image(true)
@@ -726,6 +853,8 @@ async fn open_session<F: RuntimeFactory>(
     client_mcp_servers: ScopedMcpServers,
     extras: SessionExtras,
 ) -> std::result::Result<Arc<Session>, agent_client_protocol::Error> {
+    let mut extras = extras;
+    let view = Presentation::attach(*server.features.lock().unwrap(), &mut extras);
     let built = server
         .factory
         .build(
@@ -738,7 +867,7 @@ async fn open_session<F: RuntimeFactory>(
         .await
         .map_err(|e| internal_error(format!("build runtime: {e}")))?;
 
-    let acp_id = register_session(server, peer, built);
+    let acp_id = register_session(server, peer, built, view);
     server
         .session(&acp_id)
         .ok_or_else(|| internal_error("new session was not registered"))
@@ -791,6 +920,8 @@ async fn reopen_session<F: RuntimeFactory>(
             "unknown session id `{requested_id}`"
         )));
     }
+    let mut extras = extras;
+    let view = Presentation::attach(*server.features.lock().unwrap(), &mut extras);
     let built = server
         .factory
         .build(
@@ -802,7 +933,7 @@ async fn reopen_session<F: RuntimeFactory>(
         )
         .await
         .map_err(|e| internal_error(format!("load runtime: {e}")))?;
-    let acp_id = register_session(server, peer, built);
+    let acp_id = register_session(server, peer, built, view);
     server
         .session(&acp_id)
         .ok_or_else(|| internal_error("loaded session was not registered"))
@@ -812,6 +943,7 @@ fn register_session<F: RuntimeFactory>(
     server: &Arc<Server<F>>,
     peer: &Arc<Peer>,
     built: BuiltRuntime,
+    view: Arc<Presentation>,
 ) -> String {
     let acp_id = built.handles.session_id.to_string();
     let mut commands = built.startup.capability_commands.clone();
@@ -819,7 +951,11 @@ fn register_session<F: RuntimeFactory>(
     add_setup_commands(&mut commands);
     commands.extend(skill_commands.clone());
     let task_registry = built.task_registry.clone();
+    let _ = view.worktree.set(built.worktree.clone());
     let session = Arc::new(Session {
+        children: Default::default(),
+        cursors: Default::default(),
+        view,
         acp_id: acp_id.clone(),
         handles: built.handles,
         model: built.model,
@@ -954,6 +1090,16 @@ fn spawn_background_wake_drain(
         loop {
             let message = tokio::select! {
                 _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)), if session.view.live_children.load(Ordering::Acquire) => {
+                    if let Ok(_turn) = session.turn_lock.try_lock() {
+                        if session.closed.load(Ordering::Acquire) {break}
+                        session.refresh_children(&peer,false).await;
+                        if !session.view.live_children.load(Ordering::Acquire) {
+                            peer.background_changed(&session.acp_id).await;
+                        }
+                    }
+                    continue;
+                }
                 recv = wake_rx.recv() => match recv {
                     Some(message) => message,
                     None => break,
@@ -971,6 +1117,7 @@ fn spawn_background_wake_drain(
             // lock are one observation point, not separate model obligations.
             let message = coalesce_pending_wakes(message, &mut wake_rx)
                 .resolve_artifacts(session.handles.host.files.clone().as_ref());
+            session.refresh_children(&peer, false).await;
             peer.background_changed(&session.acp_id).await;
             if let Some(id) = message.admission()
                 && let Ok(engine_session) = session
@@ -1015,18 +1162,13 @@ fn spawn_background_wake_drain(
                 continue;
             }
             if !message.is_coordination() && !session.settings.snapshot().proactive_wake_enabled() {
-                peer.session_update(
-                    &session.acp_id,
-                    SessionUpdate::AgentMessageChunk(protocol::text_chunk(
-                        "✓ background task finished — see /background (proactive wake off)",
-                    )),
+                session.notice(
+                    &peer,
+                    "Background task finished. See /background (proactive wake off).".into(),
                 );
                 continue;
             }
-            peer.session_update(
-                &session.acp_id,
-                SessionUpdate::AgentMessageChunk(protocol::text_chunk(message.notice_text())),
-            );
+            session.notice(&peer, message.notice_text());
             // Specific notice first: the client shows facts even when the wake
             // turn below emits no text of its own.
             mark_background_reported(&session, &message);
@@ -1053,8 +1195,10 @@ async fn replay_session_history(
         if event.session_id != session.handles.session_id {
             continue;
         }
-        forward_event(peer, &session.acp_id, &mut translator, &event);
+        forward_event(peer, session, &mut translator, &event);
     }
+    session.announce_cursors(peer, true).await;
+    session.refresh_children(peer, true).await;
     Ok(())
 }
 
@@ -1084,6 +1228,19 @@ async fn session_config_options(session: &Session) -> Vec<SessionConfigOption> {
         )
         .category(SessionConfigOptionCategory::Mode),
     );
+    options.push(SessionConfigOption::select(
+        SessionConfigId::new("progress"),
+        "Progress",
+        if session.view.quiet.load(Ordering::Relaxed) {
+            "quiet"
+        } else {
+            "normal"
+        },
+        vec![
+            SessionConfigSelectOption::new("normal", "Normal"),
+            SessionConfigSelectOption::new("quiet", "Quiet"),
+        ],
+    ));
     options
 }
 
@@ -1154,6 +1311,13 @@ async fn set_config_value(
     value: &str,
 ) -> std::result::Result<(), agent_client_protocol::Error> {
     match config_id {
+        "progress" if matches!(value, "normal" | "quiet") => {
+            session
+                .view
+                .quiet
+                .store(value == "quiet", Ordering::Relaxed);
+            Ok(())
+        }
         MODEL_CONFIG_ID => session.model.select_model_id(value).await,
         REASONING_EFFORT_CONFIG_ID => session.model.select_reasoning_effort(value).await,
         MODE_CONFIG_ID => {
@@ -1327,6 +1491,19 @@ async fn respond_prompt<F: RuntimeFactory>(
 }
 
 fn add_setup_commands(commands: &mut Vec<CommandDescriptor>) {
+    if !commands.iter().any(|c| c.name == "editor-plan") {
+        commands.push(CommandDescriptor {
+            name: "editor-plan".into(),
+            description: "Show a Markdown plan alongside the task checklist.".into(),
+            source: CommandSource::System,
+            args: vec![CommandArg {
+                name: "markdown".into(),
+                description: "Plan text".into(),
+                required: true,
+                suggestions: vec![],
+            }],
+        });
+    }
     if !commands.iter().any(|c| c.name == "setup") {
         return;
     }
@@ -1507,6 +1684,17 @@ async fn run_slash_command<F: RuntimeFactory>(
     let name = command.name;
     let args = command.args;
     let title = command.title;
+    if name == "editor-plan" && !args.is_empty() {
+        let update = if session.view.features.plans {
+            SessionUpdate::PlanUpdate(wire::PlanUpdate::new(wire::PlanUpdateContent::markdown(
+                "design", args,
+            )))
+        } else {
+            SessionUpdate::AgentMessageChunk(protocol::text_chunk(args))
+        };
+        peer.session_update(&session.acp_id, update);
+        return StopReason::EndTurn;
+    }
     // Slash commands must honor the same isolation as ACP authentication.
     if server.factory.simulation_enabled()
         && matches!(
@@ -2124,15 +2312,12 @@ async fn run_prompt_once(
     let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let turn_recovered = recovered.clone();
     let turn_peer = peer.clone();
-    let turn_acp_id = acp_id.clone();
+    let notice_session = session.clone();
     let cancellation = scope.cancellation();
     let turn = tokio::spawn(async move {
         let notice = move |text: String| {
             turn_recovered.store(true, std::sync::atomic::Ordering::SeqCst);
-            turn_peer.session_update(
-                &turn_acp_id,
-                SessionUpdate::AgentMessageChunk(protocol::text_chunk(text)),
-            );
+            notice_session.notice(&turn_peer, text);
         };
         turn_handles
             .run_turn_with_reasoning_recovery(&turn_model, input, cancellation, &notice)
@@ -2142,6 +2327,11 @@ async fn run_prompt_once(
     let mut translator = Translator::new();
     translator.provider = session.model.provider_name();
     let mut cancelled = false;
+    let mut children_at = tokio::time::Instant::now();
+    let mut poll = tokio::time::interval(TURN_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let started = tokio::time::Instant::now();
+    let mut next_progress = tokio::time::Instant::now() + Duration::from_secs(60);
 
     loop {
         tokio::select! {
@@ -2156,20 +2346,31 @@ async fn run_prompt_once(
             recv = live.recv() => match recv {
                 Ok(event) => {
                     if event.session_id == session_id && scope.accepts(&handles.session, &event).await {
-                        forward_event(&peer, &acp_id, &mut translator, &event);
+                        forward_event(&peer, &session, &mut translator, &event);
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // Overflow: catch up from the canonical event log and
                     // resubscribe at the current head.
                     live = handles.events.subscribe();
-                    drain_events(&peer, &handles, events_before, &mut scope, &mut translator, &acp_id).await;
+                    drain_events(&peer, &handles, events_before, &mut scope, &mut translator, &session).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
-            _ = tokio::time::sleep(TURN_POLL_INTERVAL) => {
+            _ = poll.tick() => {
                 if turn.is_finished() {
                     break;
+                }
+                if tokio::time::Instant::now() >= children_at {
+                    session.refresh_children(&peer,false).await;
+                    children_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                }
+                if tokio::time::Instant::now() >= next_progress {
+                    next_progress += Duration::from_secs(60);
+                    if !session.view.quiet.load(Ordering::Relaxed)
+                        && let Some(progress)=translator.progress(started.elapsed().as_secs()) {
+                        session.notice(&peer,progress);
+                    }
                 }
             }
         }
@@ -2183,10 +2384,15 @@ async fn run_prompt_once(
         events_before,
         &mut scope,
         &mut translator,
-        &acp_id,
+        &session,
     )
     .await;
 
+    if let Some(update) = session.view.finish_turn() {
+        peer.session_update(&acp_id, update);
+    }
+    session.announce_cursors(&peer, false).await;
+    session.refresh_children(&peer, false).await;
     if cancelled {
         // Reply only after native cancellation and lifecycle finalization commit.
         let _ = turn.await;
@@ -2199,10 +2405,7 @@ async fn run_prompt_once(
         emit_config_options(&peer, &session).await;
     }
     if let Some(notice) = handles.checkpoints.take_notice() {
-        peer.session_update(
-            &acp_id,
-            SessionUpdate::AgentMessageChunk(protocol::text_chunk(notice)),
-        );
+        session.notice(&peer, notice);
     }
     match outcome {
         Ok(Ok(result)) if result.success => (StopReason::EndTurn, Some(result)),
@@ -2324,14 +2527,14 @@ async fn drain_events(
     events_before: usize,
     scope: &mut crate::runtime::turn_scope::TurnScope,
     translator: &mut Translator,
-    acp_id: &str,
+    session: &Session,
 ) {
     let events = handles.host.events().await.unwrap_or_default();
     for event in events.iter().skip(events_before) {
         if event.session_id != handles.session_id || !scope.accepts(&handles.session, event).await {
             continue;
         }
-        forward_event(peer, acp_id, translator, event);
+        forward_event(peer, session, translator, event);
     }
 }
 
@@ -2340,7 +2543,7 @@ async fn drain_events(
 /// diffs, usage, message replacement).
 fn forward_event(
     peer: &Peer,
-    acp_id: &str,
+    session: &Session,
     translator: &mut Translator,
     event: &everruns_core::events::Event,
 ) {
@@ -2348,8 +2551,24 @@ fn forward_event(
         return;
     }
     translator.terminal_updates = matches!(peer.link, PeerLink::V2(_));
+    let acp_id = &session.acp_id;
+    if let Some(update) = session.view.activity(event, &session.model) {
+        peer.session_update(acp_id, update);
+    }
+    if let everruns_core::EventData::ContextCompacted(compacted) = &event.data
+        && let (Some(used), Some(size)) = (
+            compacted.tokens_after,
+            crate::event_usage::context_window(&session.model),
+        )
+    {
+        peer.session_update(
+            acp_id,
+            SessionUpdate::UsageUpdate(wire::UsageUpdate::new(used, size.into())),
+        );
+    }
     peer.before_event(acp_id, event);
-    for update in translator.on_event(event) {
+    for mut update in translator.on_event(event) {
+        session.view.enrich(&mut update);
         peer.session_update(acp_id, update);
     }
     peer.after_event(acp_id, event);

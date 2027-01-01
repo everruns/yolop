@@ -3567,6 +3567,145 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn editor_v1_list_edit_plan_and_fork() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let root = cwd.path().canonicalize().unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "before").unwrap();
+        let script = LlmSimConfig::scripted(vec![
+            SimTurn::ToolCalls(vec![SimToolCall {
+                name: "write_file".into(),
+                arguments: json!({"path":"notes.txt","content":"after"}),
+                id: Some("edit".into()),
+            }]),
+            SimTurn::Assistant("done".into()),
+        ]);
+        let (mut w, mut reader, _server) = start_raw_server(script, sessions.path().into());
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"plan":{}}}})).await;
+        let init = v2_until_response(&mut reader, 0).await.0;
+        assert!(
+            init["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object(),
+            "{init}"
+        );
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":root,"mcpServers":[]}})).await;
+        let created = v2_until_response(&mut reader, 1).await.0;
+        let id = &created["result"]["sessionId"];
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"edit"}]}})).await;
+        let (_, seen) = v2_until_response(&mut reader, 2).await;
+        let edit = v2_updates(&seen, "tool_call")[0];
+        assert_eq!(edit["name"], "write_file");
+        assert_eq!(edit["locations"][0]["path"], json!(file));
+        assert_eq!(
+            v2_updates(&seen, "tool_call_update")[0]["content"][0],
+            json!({"type":"diff","path":file,"oldText":"before","newText":"after"}),
+            "{seen:?}"
+        );
+        send_json(
+            &mut w,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/list","params":{"cwd":root}}),
+        )
+        .await;
+        let listed = v2_until_response(&mut reader, 3).await.0;
+        assert_eq!(
+            listed["result"]["sessions"][0]["sessionId"], *id,
+            "{listed}"
+        );
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"/editor-plan # Design"}]}})).await;
+        let (_, seen) = v2_until_response(&mut reader, 4).await;
+        assert_eq!(
+            v2_updates(&seen, "plan_update")[0]["plan"]["content"],
+            "# Design"
+        );
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":5,"method":"session/fork","params":{"sessionId":id,"cwd":root,"mcpServers":[]}})).await;
+        let fork = v2_until_response(&mut reader, 5).await.0;
+        assert!(fork["result"]["sessionId"].is_string(), "{fork}");
+        assert_ne!(fork["result"]["sessionId"], *id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn editor_v2_fork_and_rewind_preserve_independent_history() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let root = cwd.path().canonicalize().unwrap();
+        let (mut w, mut reader, _server) =
+            start_raw_server(fixed("answer"), sessions.path().into());
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"zed","version":"test"},"capabilities":{"session":{"rewind":{}}}}})).await;
+        v2_until_response(&mut reader, 0).await;
+        let created = v2_new_session(&mut w, &mut reader, &root).await;
+        let id = &created["result"]["sessionId"];
+        let mut cursor = Value::Null;
+        for text in ["alpha", "beta"] {
+            send_json(&mut w,json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":text}]}})).await;
+            let (accepted, mut seen) = v2_until_response(&mut reader, 2).await;
+            seen.extend(v2_until_idle(&mut reader).await);
+            let updates = v2_updates(&seen, "cursor_update");
+            assert_eq!(updates.len(), 1, "{seen:?}");
+            assert_eq!(
+                updates[0]["anchor"]["messageId"],
+                accepted["result"]["messageId"]
+            );
+            cursor = updates[0]["cursorId"].clone();
+        }
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":3,"method":"session/fork","params":{"sessionId":id,"cwd":root}})).await;
+        let fork = v2_until_response(&mut reader, 3).await.0;
+        let other = &fork["result"]["sessionId"];
+        assert!(other.is_string(), "{fork}");
+        assert_ne!(other, id);
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":4,"method":"session/rewind","params":{"sessionId":id,"cursorId":cursor}})).await;
+        let (result, seen) = v2_until_response(&mut reader, 4).await;
+        assert!(result["result"].is_object(), "{result}");
+        assert_eq!(v2_updates(&seen, "session_rewound")[0]["cursorId"], cursor);
+        for target in [id, other] {
+            send_json(&mut w,json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":{"sessionId":target,"cwd":root,"replayFrom":{"type":"start"}}})).await;
+            let (result, seen) = v2_until_response(&mut reader, 5).await;
+            assert!(result["result"].is_object(), "{result}");
+            let history = json!(v2_updates(&seen, "user_message_chunk")).to_string();
+            assert!(history.contains("alpha"), "{seen:?}");
+            assert_eq!(history.contains("beta"), target == other, "{history}");
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn editor_v2_announces_child_before_its_messages() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let root = cwd.path().canonicalize().unwrap();
+        let script = LlmSimConfig::scripted(vec![
+            SimTurn::ToolCalls(vec![SimToolCall {
+                name: "spawn_agent".into(),
+                arguments: json!({"name":"Scout","instructions":"Check the workspace.","wait":true}),
+                id: None,
+            }]),
+            SimTurn::Assistant("Workspace inspected.".into()),
+            SimTurn::Assistant("Scout completed.".into()),
+        ]);
+        let (mut w, mut reader, _server) = start_raw_server(script, sessions.path().into());
+        v2_initialize(&mut w, &mut reader).await;
+        let created = v2_new_session(&mut w, &mut reader, &root).await;
+        let id = &created["result"]["sessionId"];
+        send_json(&mut w,json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"Delegate the inspection"}]}})).await;
+        let (_, mut seen) = v2_until_response(&mut reader, 2).await;
+        seen.extend(v2_until_idle(&mut reader).await);
+        let index = seen
+            .iter()
+            .position(|m| m["params"]["update"]["sessionUpdate"] == "subagent_update")
+            .unwrap_or_else(|| panic!("{seen:?}"));
+        let child = &seen[index]["params"]["update"]["sessionId"];
+        assert_ne!(child, id);
+        assert!(
+            seen[..index]
+                .iter()
+                .all(|m| m["params"]["sessionId"] != *child)
+        );
+        assert!(
+            seen[index + 1..]
+                .iter()
+                .any(|m| m["params"]["sessionId"] == *child
+                    && m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"),
+            "{seen:?}"
+        );
+    }
     async fn v2_initialize(
         w: &mut DuplexStream,
         reader: &mut Lines<BufReader<DuplexStream>>,

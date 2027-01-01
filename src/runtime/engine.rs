@@ -36,7 +36,7 @@ pub struct SessionHost {
     refresh: tokio::sync::Mutex<()>,
     registered: std::sync::RwLock<std::collections::HashSet<String>>,
     shutdown: everruns::CancellationToken,
-    supervisor: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    supervisor: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Drop for SessionHost {
@@ -115,6 +115,17 @@ impl SessionHost {
             .unwrap_or(0))
     }
 
+    /// ACP close can be followed immediately by reopening or removing the
+    /// session directory. Let SQLite supervision finish its last write first.
+    pub(crate) async fn stop_supervisor(&self) -> Result<()> {
+        self.shutdown.cancel();
+        let supervisor = self.supervisor.lock().expect("supervisor lock").take();
+        if let Some(supervisor) = supervisor {
+            supervisor.await?;
+        }
+        Ok(())
+    }
+
     pub fn start_supervisor(self: &Arc<Self>) {
         let hosting = self.profile.native.clone();
         let engine = self.engine.clone();
@@ -124,7 +135,7 @@ impl SessionHost {
                 tracing::error!(%error, "Engine supervisor stopped");
             }
         });
-        *self.supervisor.lock().expect("supervisor lock") = Some(supervisor.abort_handle());
+        *self.supervisor.lock().expect("supervisor lock") = Some(supervisor);
     }
 
     pub(super) async fn turn_result(

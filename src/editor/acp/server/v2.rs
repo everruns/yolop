@@ -19,7 +19,7 @@
 //!
 //! See `knowledge/specs/acp.md`, "Protocol v2".
 
-mod activity;
+pub(super) mod activity;
 mod prompts;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -34,7 +34,6 @@ use agent_client_protocol::v1::schema as v1s;
 use agent_client_protocol::v2::schema as s;
 use agent_client_protocol::v2::{self as acp2, ConnectionTo};
 use agent_client_protocol::{Agent, Client, ConnectTo};
-use everruns_contracts::runtime::session_task::SessionTask;
 use everruns_contracts::tool_types::ToolCall as RuntimeToolCall;
 use everruns_contracts::typed_id::SessionId as RuntimeSessionId;
 use everruns_core::events::Event as RuntimeEvent;
@@ -107,6 +106,8 @@ struct LinkSession {
     runtime_session: Option<RuntimeSessionId>,
     /// Background tasks listed in the last snapshot, by task id.
     background: Vec<String>,
+    children: HashSet<String>,
+    detached: Vec<String>,
     /// Shell tool calls shown as terminals: output received so far.
     terminals: HashMap<String, Vec<u8>>,
     /// Files each edit tool call is about to change, captured before it ran.
@@ -224,6 +225,9 @@ impl Link {
 
     pub(super) fn session_update(&self, session_id: &str, update: v1s::SessionUpdate) {
         let translated = self.with_state(session_id, |state| {
+            if let v1s::SessionUpdate::SubagentUpdate(child) = &update {
+                state.children.insert(child.session_id.to_string());
+            }
             translate_update(state, update, || self.new_id("msg"))
         });
         match translated {
@@ -436,10 +440,17 @@ impl Link {
         };
         let updates = self.with_state(session_id, |state| {
             let mut updates = Vec::new();
-            let running: Vec<&SessionTask> = all
-                .iter()
-                .filter(|task| !task.state.is_terminal())
-                .collect();
+            let mut running = Vec::new();
+            state.detached.clear();
+            for task in all.iter().filter(|task| !task.state.is_terminal()) {
+                if let Some(id) = task.links.child_session_id.map(|id| id.to_string())
+                    && state.children.contains(&id)
+                {
+                    state.detached.push(id);
+                } else {
+                    running.push(task);
+                }
+            }
             for task in &running {
                 updates.push(activity::task_update(task));
             }
@@ -477,6 +488,9 @@ impl Link {
                             activity::task_tool_call_id(task),
                         ))
                     })
+                    .chain(state.detached.iter().map(|id| {
+                        s::BackgroundWork::Subagent(s::BackgroundSubagent::new(id.clone()))
+                    }))
                     .collect(),
             )
         })
@@ -601,7 +615,12 @@ impl Link {
     }
 
     fn forget(&self, session_id: &str) {
-        self.sessions.lock().unwrap().remove(session_id);
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(state) = sessions.remove(session_id) {
+            for child in state.children {
+                sessions.remove(&child);
+            }
+        }
     }
 
     /// `tool_call/cancel` and `terminal/cancel` (a terminal's id is its
@@ -836,7 +855,14 @@ fn translate_update(
                 }
             }
         }
-        "session_info_update" | "usage_update" => {}
+        "session_info_update"
+        | "usage_update"
+        | "notice"
+        | "compaction_update"
+        | "subagent_update"
+        | "cursor_update"
+        | "session_rewound"
+        | "plan_update" => {}
         // v2 removed modes; the `mode` config option carries the level.
         "current_mode_update" => return Ok(Vec::new()),
         other => {
@@ -1029,6 +1055,7 @@ fn initialize_response(auth_methods: Vec<v1s::AuthMethod>) -> s::InitializeRespo
                         .stdio(s::McpStdioCapabilities::new())
                         .http(s::McpHttpCapabilities::new()),
                 )
+                .fork(s::SessionForkCapabilities::new())
                 .delete(s::SessionDeleteCapabilities::new())
                 .additional_directories(s::SessionAdditionalDirectoriesCapabilities::new())
                 .system_prompt(
@@ -1080,6 +1107,19 @@ pub(super) fn agent<F: RuntimeFactory>(
                         )),
                         params.meta.as_ref(),
                     );
+                    *server.features.lock().unwrap() = super::Features {
+                        notices: true,
+                        compaction: true,
+                        plans: true,
+                        cursors: true,
+                        rewind: params
+                            .capabilities
+                            .session
+                            .as_ref()
+                            .is_some_and(|c| c.rewind.is_some()),
+                        children: true,
+                        paseo: identity.is_paseo,
+                    };
                     server.factory.note_client_identity(identity);
                     let forms = params
                         .capabilities
@@ -1288,6 +1328,9 @@ pub(super) fn agent<F: RuntimeFactory>(
                     }
                     // Current state, never history: the snapshot follows the
                     // replay and precedes the response.
+                    if !replay {
+                        session.refresh_children(&peer, false).await;
+                    }
                     link.state_snapshot(&session_id).await;
                     let options = session_config_options(&session).await;
                     *session.last_config_options.lock().unwrap() = Some(options.clone());
@@ -1301,6 +1344,87 @@ pub(super) fn agent<F: RuntimeFactory>(
                     )?;
                     super::maybe_spawn_settings_watcher(&server, &peer);
                     Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                let peer_for = peer_for.clone();
+                async move |params: s::ForkSessionRequest, responder: acp2::Responder<_>, cx| {
+                    let (link, peer) = peer_for(&cx);
+                    let environment = json!({
+                        "cwd": params.cwd, "mcpServers": params.mcp_servers,
+                        "additionalDirectories": params.additional_directories,
+                        "systemPrompt": params.system_prompt,
+                    });
+                    let extras = match session_extras(
+                        &link,
+                        params.system_prompt.as_ref(),
+                        &params.additional_directories,
+                    ) {
+                        Ok(extras) => extras,
+                        Err(e) => return responder.respond_with_error(e),
+                    };
+                    let mcp = match scoped_mcp_servers(&params.mcp_servers) {
+                        Ok(mcp) => mcp,
+                        Err(e) => return responder.respond_with_error(e),
+                    };
+                    let directories = extras.additional_directories.clone();
+                    match super::history::fork(
+                        &server,
+                        &peer,
+                        params.session_id.to_string(),
+                        params.cursor_id.map(|id| id.to_string()),
+                        params.cwd.0,
+                        mcp,
+                        extras,
+                    )
+                    .await
+                    {
+                        Ok(session) => {
+                            link.set_directories(&session.acp_id, directories);
+                            link.with_state(&session.acp_id, |state| {
+                                state.environment = Some(environment)
+                            });
+                            let options = session_config_options(&session).await;
+                            *session.last_config_options.lock().unwrap() = Some(options.clone());
+                            let commands = session.commands.lock().unwrap().clone();
+                            responder.respond(
+                                s::ForkSessionResponse::new(session.acp_id.clone())
+                                    .config_options(config_options(options))
+                                    .available_commands(available_commands(
+                                        super::available_commands(&commands),
+                                    )),
+                            )
+                        }
+                        Err(e) => responder.respond_with_error(e),
+                    }
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let server = server.clone();
+                let peer_for = peer_for.clone();
+                async move |params: s::RewindSessionRequest, responder: acp2::Responder<_>, cx| {
+                    let (link, peer) = peer_for(&cx);
+                    let id = params.session_id.to_string();
+                    let Some(session) = server.session(&id) else {
+                        return responder.respond_with_error(session_not_found(&id));
+                    };
+                    let gate = link.with_state(&id, |s| s.enqueue_gate.clone());
+                    let _gate = gate.lock().await;
+                    match session.rewind(&peer, params.cursor_id.to_string()).await {
+                        Ok(()) => {
+                            link.close_messages(&id);
+                            link.state_snapshot(&id).await;
+                            responder.respond(s::RewindSessionResponse::new())
+                        }
+                        Err(e) => responder.respond_with_error(e),
+                    }
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -1471,6 +1595,8 @@ pub(super) fn agent<F: RuntimeFactory>(
                     if let Some(session) = server.session(&id) {
                         link.cancel_pending(&id);
                         session.trigger_cancel();
+                    } else {
+                        server.cancel_child(&id).await;
                     }
                     Ok(())
                 }
@@ -1510,6 +1636,29 @@ async fn close_live_session<F: RuntimeFactory>(
         poller.abort();
         let _ = poller.await;
     }
+    stop_tasks(session, None).await?;
+    session
+        .handles
+        .host
+        .stop_supervisor()
+        .await
+        .map_err(|e| internal_error(e.to_string()))?;
+    link.state_snapshot(&session.acp_id).await;
+    server.sessions.lock().unwrap().remove(&session.acp_id);
+    session.handles.flush_trace_exporters().await;
+    // Capture only after the worker has settled: a command accepted while
+    // resume began must retain its live receipt through the internal rebuild.
+    let commands = link.with_state(&session.acp_id, |state| {
+        std::mem::take(&mut state.command_messages)
+    });
+    link.forget(&session.acp_id);
+    Ok(commands)
+}
+
+pub(super) async fn stop_tasks(
+    session: &super::Session,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), agent_client_protocol::Error> {
     let stop_background = async {
         loop {
             let tasks = session
@@ -1522,6 +1671,13 @@ async fn close_live_session<F: RuntimeFactory>(
                 .collect();
             if live.is_empty() {
                 break;
+            }
+            if let Some(start) = since
+                && live.iter().any(|task| task.created_at < start)
+            {
+                return Err(everruns_contracts::AgentLoopError::store(
+                    "a task from before the rewind point is still running".to_string(),
+                ));
             }
             for task in live {
                 if task.kind == everruns_core::session_task::TASK_KIND_MONITOR {
@@ -1544,18 +1700,9 @@ async fn close_live_session<F: RuntimeFactory>(
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), stop_background)
         .await
-        .map_err(|_| internal_error("background cancellation did not finish; retry session/close"))?
+        .map_err(|_| internal_error("background cancellation did not finish"))?
         .map_err(|error| internal_error(error.to_string()))?;
-    link.state_snapshot(&session.acp_id).await;
-    server.sessions.lock().unwrap().remove(&session.acp_id);
-    session.handles.flush_trace_exporters().await;
-    // Capture only after the worker has settled: a command accepted while
-    // resume began must retain its live receipt through the internal rebuild.
-    let commands = link.with_state(&session.acp_id, |state| {
-        std::mem::take(&mut state.command_messages)
-    });
-    link.forget(&session.acp_id);
-    Ok(commands)
+    Ok(())
 }
 
 /// What a v2 session adds to its runtime: the link's file snapshot observer
@@ -1638,13 +1785,14 @@ pub(in crate::editor::acp) async fn delete_saved_session(
 
 /// A saved session, as `session/list` reports it.
 pub(crate) struct SavedSession {
+    pub title: Option<String>,
     pub session_id: String,
     pub cwd: PathBuf,
     pub updated_at: Option<std::time::SystemTime>,
 }
 
 fn session_info(saved: SavedSession) -> s::SessionInfo {
-    let mut info = s::SessionInfo::new(saved.session_id, saved.cwd);
+    let mut info = s::SessionInfo::new(saved.session_id, saved.cwd).title(saved.title);
     if let Some(updated) = saved.updated_at {
         let updated: chrono::DateTime<chrono::Utc> = updated.into();
         info = info.updated_at(updated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
@@ -1670,14 +1818,16 @@ pub(in crate::editor::acp) fn list_saved_sessions(
                 .parse::<everruns_contracts::typed_id::SessionId>()
                 .ok()?;
             let dir = entry.path();
-            let workspace = crate::runtime::session_log::read_session_workspace(&dir)
+            let metadata = crate::runtime::session_log::read_session_workspace_metadata(&dir)
                 .ok()
                 .flatten()?;
+            let workspace = metadata.active_root;
             if !workspace.is_absolute() || cwd.is_some_and(|cwd| cwd != workspace) {
                 return None;
             }
             let modified = crate::runtime::saved_sessions::modified(&dir, id);
             Some(SavedSession {
+                title: metadata.title,
                 session_id: name,
                 cwd: workspace,
                 updated_at: Some(modified),
@@ -1818,6 +1968,29 @@ mod tests {
         assert_eq!(option["configId"], "mode");
         assert_eq!(option["category"], "mode");
         assert_eq!(option["currentValue"], "normal");
+    }
+
+    #[test]
+    fn editor_updates_survive_v2_translation() {
+        let updates = [
+            v1s::SessionUpdate::UsageUpdate(v1s::UsageUpdate::new(131, 200)),
+            v1s::SessionUpdate::CompactionUpdate(v1s::CompactionUpdate::new(
+                "compact",
+                v1s::CompactionStatus::Completed,
+            )),
+            v1s::SessionUpdate::Notice(v1s::Notice::new(
+                v1s::NoticeSeverity::Info,
+                "checkpoint saved",
+            )),
+            v1s::SessionUpdate::PlanUpdate(v1s::PlanUpdate::new(v1s::PlanUpdateContent::markdown(
+                "design", "# Design",
+            ))),
+        ];
+        for update in updates {
+            let expected = json!(&update);
+            let actual = translate(&mut LinkSession::default(), update);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

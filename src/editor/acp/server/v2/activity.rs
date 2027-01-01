@@ -24,7 +24,7 @@ pub(super) struct FileSnapshot {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) enum Snapshot {
+pub(in crate::editor::acp::server) enum Snapshot {
     Missing,
     Text(String),
     /// Too large or not UTF-8: the change is listed, the patch omitted.
@@ -51,7 +51,11 @@ pub(super) fn read_snapshot(path: &Path) -> Snapshot {
 
 /// The files a tool call is about to change, resolved against the workspace
 /// root, or `None` for tools that do not edit files.
-pub(super) fn edited_paths(name: &str, arguments: &Value, root: &Path) -> Option<Vec<PathBuf>> {
+pub(in crate::editor::acp::server) fn edited_paths(
+    name: &str,
+    arguments: &Value,
+    root: &Path,
+) -> Option<Vec<PathBuf>> {
     let paths = match name {
         "write_file" | "edit_file" | "delete_file" => {
             vec![arguments.get("path")?.as_str()?.to_string()]
@@ -109,7 +113,7 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// File tools take paths relative to the workspace, often written with a
 /// leading `/` (the session filesystem's root), or absolute host paths.
-pub(super) fn resolve(root: &Path, path: &str) -> PathBuf {
+pub(in crate::editor::acp::server) fn resolve(root: &Path, path: &str) -> PathBuf {
     let candidate = Path::new(path);
     if !candidate.is_absolute() {
         return root.join(candidate);

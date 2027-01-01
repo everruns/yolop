@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-01, Editor activity and conversation history
+
+- [ACP](specs/acp.md) covers file diffs, context usage, child sessions, plans, fork and negotiated [rewind](specs/checkpointing.md).
+
 ## 2026-12-30, Permission cards stay out of Yolop
 
 - [Approval](specs/approval.md): Everruns' `permissions` capability is not
