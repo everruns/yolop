@@ -3776,11 +3776,8 @@ mod tests {
         v2_until_response(reader, 1).await.0
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_close_stops_listed_background_work_before_responding() {
-        let sessions = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
-        let config = LlmSimConfig::scripted(vec![
+    fn watcher_script() -> LlmSimConfig {
+        LlmSimConfig::scripted(vec![
             SimTurn::ToolCalls(vec![SimToolCall {
                 name: "spawn_background".into(),
                 id: None,
@@ -3790,7 +3787,81 @@ mod tests {
             SimTurn::Assistant(
                 r#"{"state":"waiting_on_background","reason":"watcher running"}"#.into(),
             ),
-        ]);
+            SimTurn::Assistant("Still watching.".into()),
+            SimTurn::Assistant(
+                r#"{"state":"waiting_on_background","reason":"watcher running"}"#.into(),
+            ),
+        ])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn editor_v2_rewind_protects_older_tasks_and_stops_later_ones() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let (mut w, mut reader, _server) =
+            start_raw_server(watcher_script(), sessions.path().into());
+        send_json(
+            &mut w,
+            json!({
+                "jsonrpc":"2.0","id":0,"method":"initialize",
+                "params":{"protocolVersion":2,"info":{"name":"test","version":"1"},
+                          "capabilities":{"session":{"rewind":{}}}}
+            }),
+        )
+        .await;
+        v2_until_response(&mut reader, 0).await;
+        let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
+        let id = &created["result"]["sessionId"];
+        let mut cursors = Vec::new();
+        for text in ["start a watcher", "is it running?"] {
+            send_json(
+                &mut w,
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"session/prompt",
+                    "params":{"sessionId":id,"prompt":[{"type":"text","text":text}]}
+                }),
+            )
+            .await;
+            let (_, mut seen) = v2_until_response(&mut reader, 2).await;
+            seen.extend(v2_until_idle(&mut reader).await);
+            let idle = v2_updates(&seen, "state_update").pop().unwrap();
+            assert!(!idle["background"].as_array().unwrap().is_empty(), "{idle}");
+            cursors.push(v2_updates(&seen, "cursor_update")[0]["cursorId"].clone());
+        }
+        let rewind = |cursor: &Value| {
+            json!({
+                "jsonrpc":"2.0","id":3,"method":"session/rewind",
+                "params":{"sessionId":id,"cursorId":cursor}
+            })
+        };
+        send_json(&mut w, rewind(&cursors[1])).await;
+        let (rejected, seen) = v2_until_response(&mut reader, 3).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        assert!(rejected.to_string().contains("before the rewind point"));
+        assert!(v2_updates(&seen, "session_rewound").is_empty());
+        send_json(&mut w, rewind(&cursors[0])).await;
+        let (restored, seen) = v2_until_response(&mut reader, 3).await;
+        assert!(restored["result"].is_object(), "{restored}");
+        assert_eq!(
+            v2_updates(&seen, "session_rewound")[0]["cursorId"],
+            cursors[0]
+        );
+        assert_eq!(
+            v2_updates(&seen, "state_update").last().unwrap()["background"],
+            json!([])
+        );
+        assert!(
+            v2_updates(&seen, "tool_call_update")
+                .iter()
+                .any(|update| update["status"] == "cancelled")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_close_stops_listed_background_work_before_responding() {
+        let sessions = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = watcher_script();
         let (mut w, mut reader, _server) = start_raw_server(config, sessions.path().to_path_buf());
         v2_initialize(&mut w, &mut reader).await;
         let created = v2_new_session(&mut w, &mut reader, cwd.path()).await;
