@@ -67,12 +67,12 @@ Yolop uses ACP's standard session configuration mechanism for model selection. `
 The `model` option serves the user's model list (see
 [`model-list.md`](./model-list.md)), not every model every credentialed provider
 advertises: an editor's model menu holds the handful a user switches between.
-Entries whose provider is not currently usable are filtered out, so a stale
-preference is never presented as a connected model, and an option value is
-`provider:model` so selecting one switches both. If the preferred provider is unusable,
-ACP keeps local commands available and waits for selection. The picker
-shows **Connect a provider** when empty or **Choose a model** when other
-accounts are available. A client can reapply a connected selection. No prompt
+The picker keeps explicit favorites, saved defaults and the session model
+when credentials disappear. T3 can reject a missing ID before forwarding
+even `/setup`. Mark disconnected choices as requiring sign-in and acknowledge
+their exact `provider:model` value and effort locally. Show **Connect a provider**
+or **Choose a model** while waiting for a selection. Opening setup must never
+overwrite a retained model with the internal placeholder. No prompt
 may start paid work on a different account solely because a credential went
 missing. Explicit simulator launches keep their scripted behavior. Print
 mode remains fail-fast.

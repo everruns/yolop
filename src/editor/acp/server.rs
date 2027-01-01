@@ -1213,26 +1213,32 @@ async fn session_config_options(session: &Session) -> Vec<SessionConfigOption> {
 
 async fn model_config_options(session: &Session) -> Vec<SessionConfigOption> {
     let model = &session.model;
-    let waiting = session.needs_setup();
+    // Keep the editor's selected identity separate from turn readiness.
+    // A disconnected selection is valid for local commands and effort changes.
+    let current = model.provider_choice();
+    let waiting = session.implicit_setup && current.provider_name() == "llmsim";
     let settings = session.settings.snapshot();
+    let mut connected = false;
     let mut model_options = model
         .model_options()
         .await
         .into_iter()
         .filter(|(_, _, group)| {
-            !session.implicit_setup
-                || (group != "llmsim"
-                    && (!waiting
-                        || crate::capabilities::model_discovery::provider_is_usable(
-                            &settings, group,
-                        )))
+            !session.implicit_setup || !matches!(group.as_str(), "llmsim" | "local")
         })
         .map(|(value, name, group)| {
-            SessionConfigSelectOption::new(value, format!("{group}: {name}"))
+            let suffix =
+                if crate::capabilities::model_discovery::provider_is_usable(&settings, &group) {
+                    connected = true;
+                    ""
+                } else {
+                    " (sign in required)"
+                };
+            SessionConfigSelectOption::new(value, format!("{group}: {name}{suffix}"))
         })
         .collect::<Vec<_>>();
     let selected_model = if waiting {
-        let label = if model_options.is_empty() {
+        let label = if !connected {
             "Connect a provider"
         } else {
             "Choose a model"
@@ -1240,7 +1246,7 @@ async fn model_config_options(session: &Session) -> Vec<SessionConfigOption> {
         model_options.insert(0, SessionConfigSelectOption::new("setup", label));
         "setup".to_string()
     } else {
-        format!("{}:{}", model.provider_name(), model.model_id())
+        format!("{}:{}", current.provider_name(), current.model_id())
     };
     let mut options = vec![
         SessionConfigOption::select(

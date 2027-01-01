@@ -23,7 +23,12 @@ selection must work in that thread and after restart. Verify settings from
 outside the running process.
 
 Run `python3 scripts/provider_smoke.py first-acp` to exercise both ACP
-versions from empty settings. Send a message before setup, connect the
+versions from empty settings and with a disconnected favorite. Apply T3's
+picker membership check, restore the model and effort, and open both
+`/setup` and `/setup web` without contacting the provider. Reopen a saved
+session twice after removing the favorite and credential in `restart-acp`.
+
+From empty settings, send a message before setup, connect the
 loopback provider and verify automatic selection. No completion request
 may reach the endpoint before `/send`, and repeating the command must
 not send the same message twice. In terminal journeys, use the web form

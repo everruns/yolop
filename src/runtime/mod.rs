@@ -3538,6 +3538,8 @@ pub struct ModelState {
     settings: Arc<SettingsStore>,
     driver_registry: DriverRegistry,
     validated_models: Arc<AsyncRwLock<HashSet<ValidationKey>>>,
+    // Picker identity only. This must never authorize a destination for inference.
+    acp_restore_option: Option<(&'static str, String)>,
 }
 
 impl ModelState {
@@ -3546,6 +3548,7 @@ impl ModelState {
         provider_store: Arc<dyn RuntimeProviderStore>,
         settings: Arc<SettingsStore>,
         driver_registry: DriverRegistry,
+        acp_restore_option: Option<(&'static str, String)>,
     ) -> Self {
         Self {
             provider,
@@ -3553,6 +3556,7 @@ impl ModelState {
             settings,
             driver_registry,
             validated_models: Arc::new(AsyncRwLock::new(HashSet::new())),
+            acp_restore_option,
         }
     }
 
@@ -3732,8 +3736,9 @@ impl ModelState {
 
     /// The models this session offers, for ACP's model config option.
     ///
-    /// This is the user's model list (`[[models]]`), not every model every
-    /// credentialed provider advertises: an editor's model menu should hold the
+    /// This includes favorites, saved defaults and the session choice,
+    /// even when disconnected. It excludes the full catalog that each
+    /// credentialed provider advertises. An editor's model menu should hold the
     /// handful a user switches between. Browsing the full catalog is
     /// `search_models` and the `/model` picker's "browse all models" path.
     /// Entries are `(value, name, group)` where the value is `provider:model`,
@@ -3762,11 +3767,31 @@ impl ModelState {
             Self::push_model_option(&mut options, &entry.provider, &entry.model, &name);
         }
 
-        // The installed session model remains usable even if its credential is
-        // later removed from persistent settings; the runtime already owns the
-        // resolved credential for this session. Startup never installs a stale
-        // disconnected provider in ACP, so the current option is connection
-        // truth rather than a persisted preference.
+        // A client can validate its saved model before even sending /setup.
+        // Keep explicit favorites and saved defaults addressable after logout.
+        for entry in &settings.models {
+            Self::push_model_option(
+                &mut options,
+                &entry.provider,
+                &entry.model,
+                entry.label.as_deref().unwrap_or(&entry.model),
+            );
+        }
+        for (provider, spec) in &settings.default_models {
+            if let Ok(choice) = ProviderChoice::default_for_provider_name(provider)
+                .and_then(|choice| choice.resolve_model_spec(spec))
+            {
+                Self::push_model_option(
+                    &mut options,
+                    choice.provider_name(),
+                    choice.model_id(),
+                    choice.model_id(),
+                );
+            }
+        }
+        if let Some((provider, model)) = &self.acp_restore_option {
+            Self::push_model_option(&mut options, provider, model, model);
+        }
         Self::push_model_option(
             &mut options,
             current.provider_name(),
@@ -4536,6 +4561,19 @@ pub async fn build_with_options(
     let saved_model = saved_configuration
         .as_ref()
         .and_then(|c| c.model.as_ref()?.as_ref());
+    // A removed favorite can still be the client's saved session choice.
+    // Never guess an endpoint for the shared OpenAI-compatible driver.
+    let acp_restore_option = saved_model
+        .filter(|_| options.acp_restore_session_model && !options.simulation.enabled())
+        .and_then(|saved| {
+            let driver = saved.spec.provider.as_str();
+            Provider::ALL
+                .into_iter()
+                .find(|p| {
+                    driver != "openai" && p.driver_id().is_some_and(|id| id.to_string() == driver)
+                })
+                .map(|p| (p.as_str(), saved.spec.model.clone()))
+        });
     let provider = if options.acp_restore_session_model && !options.simulation.enabled() {
         saved_model
             .and_then(|saved| {
@@ -5529,7 +5567,7 @@ pub async fn build_with_options(
         engine,
         hosting,
         files,
-        provider_state.clone(),
+        provider_store.clone(),
         selection.clone(),
         event_bus_typed.clone(),
         capabilities
@@ -5545,12 +5583,17 @@ pub async fn build_with_options(
     checkpoints.attach_engine(&runtime);
     checkpoints.recover_restore().await?;
     runtime.observe_pending_admissions().await?;
-    runtime.sync_model(session_id).await?;
-    provider_store
-        .resume_driver
-        .write()
-        .expect("resume driver lock poisoned")
-        .take();
+    // Opening setup must not persist the placeholder over the last real
+    // model. The first admitted turn syncs its selection and clears the
+    // temporary driver identity, just as a connected startup does.
+    if acp_restore_option.is_none()
+        || !matches!(
+            *provider_state.read().expect("provider lock poisoned"),
+            ProviderChoice::Sim
+        )
+    {
+        runtime.sync_model(session_id).await?;
+    }
     let context = session.command_context().await?;
     let replayed_events_count = runtime.session_events(session_id).await?.len();
     runtime.start_supervisor();
@@ -5625,6 +5668,7 @@ pub async fn build_with_options(
             provider_store,
             settings.clone(),
             model_driver_registry,
+            acp_restore_option,
         ),
         settings,
         ui_rx,

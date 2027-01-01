@@ -488,6 +488,22 @@ def restart_acp(version, scenario):
             finally:
                 a.close()
 
+        # T3 validates its saved choice against the resumed menu before /setup.
+        if scenario == "saved-router":
+            path.write_text('default_provider = "codex"\n')
+            requests.clear()
+            launch = env.copy()
+            del launch["OPENROUTER_API_KEY"]
+            for _ in range(2):
+                a = Editor(command, launch, cwd, [])
+                try:
+                    result = a.connect(cwd, version, session, allow_auth=True)
+                    assert model(result) == "setup", result
+                    assert_disconnected_muse(result)
+                    assert not requests, requests
+                finally:
+                    a.close()
+
         # A saved hosted model must not defeat an explicit local launch.
         requests.clear()
         a = Editor(command + ["--provider", "llmsim"], env, cwd, [])
@@ -497,6 +513,14 @@ def restart_acp(version, scenario):
             assert not requests
         finally:
             a.close()
+
+
+def assert_disconnected_muse(result):
+    picker = next(o for o in result["configOptions"] if o["category"] == "model")
+    assert any(
+        choice["value"] == f"openrouter:{MUSE}" and "sign in" in choice["name"]
+        for choice in picker["options"]
+    ), picker
 
 
 def native_auth(version):
@@ -610,6 +634,65 @@ def native_auth(version):
             client.close()
 
 
+def disconnected_picker(version):
+    """A client may require exact picker acknowledgement before sending /setup."""
+    import re
+    import urllib.request
+
+    requests = []
+    with profile(RouterFixture, requests) as (command, env, cwd, path, endpoint):
+        env["OPENROUTER_BASE_URL"] = endpoint
+        path.write_text(
+            'default_provider = "codex"\n'
+            f'[[models]]\nprovider = "openrouter"\nmodel = "{MUSE}"\n'
+        )
+        trace = []
+        client = Editor(command, env, cwd, trace)
+        model = f"openrouter:{MUSE}"
+
+        def option(result, key):
+            category = "model" if key == "model" else "thought_level"
+            return next(o for o in result["configOptions"] if o["category"] == category)
+
+        def select(key, value, number):
+            params = dict(sessionId=client.session, configId=key, value=value)
+            if version == 2:
+                params["type"] = "id"
+            client.send("session/set_config_option", params, number)
+            result = client.response(number)["result"]
+            assert option(result, key)["currentValue"] == value, result
+            assert option(result, "model")["currentValue"] == model, result
+
+        try:
+            initial = client.connect(cwd, version, allow_auth=True)
+            assert_disconnected_muse(initial)
+            for number, command_text in [(2, "/setup"), (5, "/setup web")]:
+                select("model", model, number)
+                select("reasoning_effort", "medium", number + 1)
+                client.prompt(command_text, number + 2)
+                if version == 2:
+                    assert "result" in client.response(number + 2)
+                link = client.until(lambda event: "Open local setup: " in str(event))
+                url = re.search(r"http://127\.0\.0\.1:\d+/setup\?t=[\w-]+", str(link))[0]
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(url, b"operation=done", timeout=10) as page:
+                    assert b"Setup closed" in page.read()
+                if version == 1:
+                    assert "result" in client.response(number + 2)
+                else:
+                    client.until(lambda e: e.get("params", {}).get("update", {}).get("state") == "idle")
+            start = len(trace)
+            client.prompt("Hold this draft", 8)
+            assert "result" in client.response(8)
+            if version == 2:
+                client.until(lambda e: e.get("params", {}).get("update", {}).get("state") == "idle")
+            assert "/send" in str(trace[start:])
+            assert not requests, requests
+            print(f"ACP v{version} disconnected picker and both setup commands passed.", flush=True)
+        finally:
+            client.close()
+
+
 def first_acp(version):
     import re
     import urllib.parse
@@ -715,5 +798,6 @@ if __name__ == "__main__":
         elif h == "first-acp":
             for version in (1, 2):
                 first_acp(version)
+                disconnected_picker(version)
         else:
             execute(h)

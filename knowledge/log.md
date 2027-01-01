@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-01, Keep setup reachable after logout
+
+- [ACP](specs/acp.md) keeps disconnected choices visible to clients that validate the model before sending commands. [Interaction journeys](specs/interaction-journeys.md) cover setup and repeated restarts.
+
 ## 2027-01-01, Native editor authentication
 
 - [ACP](specs/acp.md) supports terminal login and connection-wide authentication status in both protocol versions. Clients without terminal authentication keep chat setup.

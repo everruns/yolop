@@ -58,16 +58,12 @@ job".
 |---|---|
 | `/model`, status-bar click | Opens the list. A trailing "Browse all models…" row falls through to the provider picker and that provider's catalog. |
 | `/model <id>` | Applies the entry directly when the id is on the list; otherwise the pre-list per-provider picker, as before. |
-| ACP `configOptions` | The `model` select option serves the list, filtered to entries whose provider is usable, plus the model in use. |
+| ACP `configOptions` | The `model` select option serves the list, including disconnected favorites, saved defaults and the session model. |
 | `yolop config models …` | Shows and edits the list: bare `models` or `list`, plus `add`, `rm`, `move`, `reset`, catalog `search`, and a model `test`. |
 
-Credential filtering differs by surface on purpose. ACP hides entries whose
-provider has no credential, because an editor cannot run a login wizard and an
-unusable option is a dead end there. The TUI picker and both catalog-list forms,
-`yolop config models` and `yolop config models list`, show them marked instead:
-picking a model you have not signed in to yet is a
-legitimate way to start using it, and hiding rows from the command that edits
-them is how a user loses track of their own list.
+The TUI, CLI model list and ACP picker mark disconnected favorites.
+ACP keeps explicit IDs available so clients can restore a selection before
+sending setup commands. Implicit suggestions still require a usable provider.
 
 ### Selecting an unauthenticated model authenticates
 
