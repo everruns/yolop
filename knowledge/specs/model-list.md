@@ -85,7 +85,7 @@ The TUI and ACP expose `/model list|add|remove|move|search|test` through the
 same menu operations as the CLI and loopback form. No working model is
 required. Only an explicit test sends a potentially paid inference request.
 The terminal provider field opens setup. Browsing another provider leaves
-the live model alone until confirmation. A model missing from a supported
+the live model alone until confirmation. A model missing from an authoritative
 catalog fails selection and leaves the previous selection intact.
 
 After setup or logout, the first command and turn must work with the new
@@ -133,10 +133,11 @@ Explicit `-m` selection shares reference resolution with the smoke test. A
 recognized provider prefix selects that provider; gateway model ids whose first
 segment is also a provider name must include their gateway prefix, for example
 `openrouter/openai/gpt-6.2-sol`. Bare provider-relative specs remain accepted.
-Ambiguous listed ids, malformed specs, and an explicit model missing from a
-successfully fetched catalog fail before session startup. Provider/model controls apply the same distinction when a model spec is
-supplied explicitly. Catalog reconciliation may repair implicit defaults, but
-never substitutes a different explicit model.
+Ambiguous listed ids and malformed specs fail locally. Interactive startup
+and provider-only switches never query a catalog or substitute another model.
+For explicit print requests and model switches, an authoritative catalog
+can reject an unknown id. OpenRouter discovery is advisory. An omitted id
+can still be selected and sent, and a denied turn leaves local controls usable.
 
 ### Service tiers are a setting, not entries
 

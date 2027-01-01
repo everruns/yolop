@@ -2260,8 +2260,10 @@ fn tui_setup_selects_model_for_connected_provider_in_real_pty() {
     assert!(tui.wait_for_output("type /help", TUI_STARTUP_TIMEOUT));
     tui.write_input(b"/provider\r");
     assert!(tui.wait_for_output("Set Up Yolop", Duration::from_secs(3)));
-    // Custom is immediately above the current offline provider.
-    tui.write_input(b"\x1b[A\r");
+    // The simulator is hidden. Move to the last row (navigation clamps).
+    tui.write_input(&[b'j'; 20]);
+    assert!(tui.wait_for_output("Custom endpoint", Duration::from_secs(3)));
+    tui.write_input(b"\r");
     assert!(
         tui.wait_for_output("fixture-chat", Duration::from_secs(5)),
         "{}",

@@ -42,6 +42,14 @@ confirm the slash menu opens without Retry and the first message reaches the
 selected endpoint. Distinguish a client reapplying its picker from Yolop
 restoring the saved selection without a client request.
 
+Run `python3 scripts/provider_smoke.py catalog` for fullscreen, light,
+inline, expanded work, CLI and both ACP versions. Pull-request CI runs this
+and `restart-acp` against the debug binary. Verify local model controls
+and terminal effort selection before and after a simulated HTTP 403, with no
+provider traffic from the controls. Require a fresh reply on the next prompt
+and check every request for the saved OpenRouter id, even when discovery
+would omit it.
+
 ## Design references
 
 - [Codex chat widget](https://github.com/openai/codex/blob/main/codex-rs/tui/src/chatwidget.rs)

@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-01, Keep the selected model through catalog gaps
+
+- [Model selection](specs/model-list.md) keeps startup local and treats OpenRouter discovery as advisory. [Interaction journeys](specs/interaction-journeys.md) verify access to controls after a denied turn.
+
 ## 2027-01-01, Keep ACP command discovery local
 
 - [ACP](specs/acp.md) accepts picker restoration without catalog access. [Interaction journeys](specs/interaction-journeys.md) verify command access and delivery to a model missing from discovery.

@@ -54,6 +54,8 @@ jobs:
               - '**/Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+              - 'scripts/provider_smoke.py'
+              - 'scripts/interaction_lab.py'
               - '**/build.rs'
               - '.github/workflows/ci.yml'
             eval-rust:
@@ -281,6 +283,9 @@ jobs:
 
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Verify local controls and model delivery across provider failures
+        run: python3 scripts/provider_smoke.py catalog restart-acp
 
       - name: Unit and integration tests with coverage
         # The live provider tests skip themselves here (no API keys and

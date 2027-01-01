@@ -1,7 +1,7 @@
 """Exercise saved menu changes and ACP setup against a loopback model.
 
 Run from the repository root after cargo build. Menu checks use two fixed
-tool calls. The restart check verifies each request and the streamed reply.
+tool calls. The restart and catalog checks verify requests and streamed replies.
 """
 
 import json
@@ -161,7 +161,14 @@ def profile(handler=Fixture, requests=None):
 
 def execute(host):
     trace = []
-    with profile() as (command, env, cwd, path, endpoint):
+    requests = []
+
+    class TrackedFixture(Fixture):
+        def do_GET(self):
+            requests.append({"GET": self.path})
+            super().do_GET()
+
+    with profile(TrackedFixture, requests) as (command, env, cwd, path, endpoint):
         path.write_text(
             f'default_provider = "custom"\n[base_urls]\ncustom = "{endpoint}"\n'
             '[default_models]\ncustom = "fixture"\n'
@@ -184,6 +191,7 @@ def execute(host):
                 }[host]
                 client = Terminal(command + flags, env, cwd, trace)
                 client.see("Enter to send", "fixture")
+            assert not requests, requests
             for i, prompt in enumerate((ADD, REMOVE), 2):
                 if host == "cli":
                     out = subprocess.run(
@@ -232,6 +240,7 @@ class RouterFixture(Fixture):
     def do_POST(self):
         size = int(self.headers.get("Content-Length", 0))
         if self.path != "/v1/responses" or not 0 < size <= 8 * 1024 * 1024:
+            self.server.requests.append({"unexpected POST": self.path})
             self.send_error(400)
             return
         request = json.loads(self.rfile.read(size))
@@ -240,6 +249,9 @@ class RouterFixture(Fixture):
             self.send_error(400)
             return
         body = str(request.get("input"))
+        if "denied challenge" in body and "second challenge" not in body:
+            self.send_error(403, "denied")
+            return
         text = "second receipt" if "second challenge" in body else "first receipt"
         if "in_progress" in str(request) and "achieved" in str(request):
             text = json.dumps({"state": "achieved", "reason": "Answered."})
@@ -257,6 +269,110 @@ class RouterFixture(Fixture):
             "".join(f"data: {json.dumps(event)}\n\n" for event in events),
             "text/event-stream",
         )
+
+
+def catalog_recovery(host):
+    """The catalog omits a routable ID. A denied turn must leave controls usable."""
+    print(f"{host} catalog recovery", flush=True)
+    requests = []
+    trace = []
+    with profile(RouterFixture, requests) as (command, env, cwd, path, endpoint):
+        env.update(OPENROUTER_BASE_URL=endpoint, OPENROUTER_API_KEY="fixture")
+        path.write_text(
+            'default_provider = "openrouter"\n'
+            f'[default_models]\nopenrouter = "{MUSE}"\n'
+            f'[[models]]\nprovider = "openrouter"\nmodel = "{MUSE}"\n'
+        )
+        client = None
+
+        def interact(message, number):
+            if host == "cli":
+                if message == "/model":
+                    args = ["config", "models", "list"]
+                elif message == "/provider":
+                    args = ["config", "model", "show"]
+                else:
+                    # Check both an explicit id and the saved default.
+                    args = ["-p", message]
+                    if message == "denied challenge":
+                        args = [
+                            "-m", f"openrouter/{MUSE}", "--reasoning-effort", "medium", *args
+                        ]
+                result = subprocess.run(
+                    command + args, env=env, cwd=cwd, timeout=40,
+                    capture_output=True, text=True,
+                )
+                assert (result.returncode != 0) == (message == "denied challenge"), result
+                return result.stdout + result.stderr
+            if host.startswith("acp"):
+                start = len(trace)
+                client.prompt(message, number)
+                response = client.response(number)
+                if message != "denied challenge":
+                    assert "result" in response, response
+                if host == "acp2" and "result" in response:
+                    client.until(
+                        lambda e: e.get("params", {}).get("update", {}).get("state") == "idle"
+                    )
+                return str([e["received"] for e in trace[start:] if "received" in e])
+            client.key(message, "Enter")
+            if message.startswith("/"):
+                title = "Browse all models" if message == "/model" else "Set Up Yolop"
+                frame = client.see(title)
+                # Confirm the favorite, then open and dismiss provider setup.
+                client.key("Enter" if message == "/model" else "Escape")
+                client.see("Enter to send", absent=(title,))
+                return frame
+            expected = "403" if message == "denied challenge" else "second receipt"
+            return client.see(expected, "Enter to send")
+
+        def controls(number):
+            before = len(requests)
+            menu = interact("/model", number)
+            assert MUSE in menu, menu
+            setup = interact("/provider", number + 1)
+            assert "openrouter" in setup.lower(), setup
+            if isinstance(client, Terminal):
+                client.key("/effort medium", "Enter")
+                client.see("Select Reasoning Effort")
+                client.key("Enter")
+                client.see(
+                    "Enter to send", "effort medium", absent=("Select Reasoning Effort",)
+                )
+            assert len(requests) == before, requests[before:]
+
+        def turn(message, number, expected):
+            before = len(requests)
+            result = interact(message, number)
+            assert expected in result, result
+            sent = requests[before:]
+            assert sent and all(r.get("model") == MUSE for r in sent), sent
+            assert message in str(sent[0]["input"]), sent
+
+        try:
+            if host.startswith("acp"):
+                client = Editor(command, env, cwd, trace)
+                client.connect(cwd, int(host[-1]), allow_auth=True)
+            elif host != "cli":
+                flags = {
+                    "fullscreen": [], "light": ["--theme", "light"],
+                    "inline": ["--inline"], "expanded": ["--no-compact-work"],
+                }[host]
+                client = Terminal(command + flags, env, cwd, trace)
+                client.resize(125, 36)
+                client.see("Enter to send")
+            controls(2)
+            assert not requests, requests
+            turn("denied challenge", 4, "403")
+            controls(5)
+            turn("second challenge", 7, "second receipt")
+        except Exception:
+            if trace and "frame" in trace[-1]:
+                print(trace[-1]["frame"])
+            raise
+        finally:
+            if client:
+                client.close()
 
 
 def restart_acp(version, scenario):
@@ -472,8 +588,12 @@ if __name__ == "__main__":
         "acp",
         "first-acp",
         "restart-acp",
+        "catalog",
     ]:
-        if h == "restart-acp":
+        if h == "catalog":
+            for host in ("cli", "fullscreen", "light", "inline", "expanded", "acp1", "acp2"):
+                catalog_recovery(host)
+        elif h == "restart-acp":
             for version in (1, 2):
                 for scenario in ("saved-router", "codex-default", "codex-override"):
                     restart_acp(version, scenario)

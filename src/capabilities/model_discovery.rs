@@ -14,7 +14,6 @@ use everruns_contracts::DiscoveredModel;
 use everruns_contracts::model_profiles::get_model_profile;
 use everruns_contracts::{DriverId, ProviderEndpoint};
 use futures::StreamExt;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -212,12 +211,7 @@ fn retain_chat_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
 
 const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn bare_model_id_from_spec(spec: &str) -> &str {
-    spec.split_whitespace().next().unwrap_or(spec)
-}
-
-/// Explicit switches must never silently substitute a fallback. Startup still
-/// permits offline configuration and recovery when discovery is down.
+/// Returns true only when an authoritative catalog confirmed the selection.
 pub(crate) async fn validate_selection(
     choice: &ProviderChoice,
     settings: &Settings,
@@ -225,6 +219,9 @@ pub(crate) async fn validate_selection(
 ) -> Result<bool> {
     crate::ensure_provider_is_built_in(choice)?;
     choice.model_with_provider(settings)?;
+    if choice.catalog_is_advisory() {
+        return Ok(false);
+    }
     let provider = choice.provider_name();
     let models = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
@@ -268,76 +265,29 @@ pub(crate) fn catalog_error(provider: &str, error: &anyhow::Error) -> anyhow::Er
     }
 }
 
-pub(crate) async fn reconcile_provider_with_catalog(
-    choice: ProviderChoice,
+/// Preserve offline print support when discovery is unavailable.
+pub(crate) async fn check_print_model(
+    choice: &ProviderChoice,
     settings: &Settings,
     store: &Arc<SettingsStore>,
-    explicit: bool,
-) -> Result<(ProviderChoice, Vec<String>)> {
-    let discovered = tokio::time::timeout(
+) -> Result<()> {
+    if choice.catalog_is_advisory() {
+        return Ok(());
+    }
+    if let Ok(Ok(Some(models))) = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
-        discover_provider_models(&choice, settings, store),
+        discover_provider_models(choice, settings, store),
     )
-    .await;
-
-    let Ok(Ok(Some(models))) = discovered else {
-        return Ok((choice, vec![]));
-    };
-    if models.is_empty() && !explicit {
-        return Ok((choice, vec![]));
-    }
-
-    let ids: HashSet<String> = models.iter().map(|m| m.model_id.clone()).collect();
-    let model_id = choice.model_id().to_string();
-    if ids.contains(&model_id) {
-        return Ok((choice, vec![]));
-    }
-
-    if explicit {
-        return Err(anyhow!(
-            "model `{model_id}` is not available from {}; use `yolop config models search <query> --provider {}` to choose an advertised model",
-            choice.provider_name(),
-            choice.provider_name()
-        ));
-    }
-    let fallback = pick_catalog_fallback(&choice, &ids, &models);
-    let note = format!(
-        "model \"{model_id}\" not available on {}; using {} instead",
-        choice.provider_name(),
-        fallback.label()
-    );
-    Ok((fallback, vec![note]))
-}
-
-fn pick_catalog_fallback(
-    choice: &ProviderChoice,
-    ids: &HashSet<String>,
-    models: &[DiscoveredProviderModel],
-) -> ProviderChoice {
-    let provider = choice.provider_name();
-    let default =
-        ProviderChoice::default_for_provider_name(provider).unwrap_or_else(|_| choice.clone());
-
-    if ids.contains(default.model_id()) {
-        return default;
-    }
-
-    for suggestion in ProviderChoice::model_suggestions_for_provider(provider) {
-        let bare = bare_model_id_from_spec(suggestion);
-        if ids.contains(bare)
-            && let Ok(resolved) = default.resolve_model_spec(suggestion)
-        {
-            return resolved;
-        }
-    }
-
-    if let Some(first) = models.first()
-        && let Ok(resolved) = default.resolve_model_spec(&first.model_id)
+    .await
     {
-        return resolved;
+        let model_id = choice.model_id();
+        let provider = choice.provider_name();
+        anyhow::ensure!(
+            models.iter().any(|model| model.model_id == model_id),
+            "model `{model_id}` is not available from {provider}; use `yolop config models search <query> --provider {provider}` to choose an advertised model"
+        );
     }
-
-    default
+    Ok(())
 }
 
 /// Merge each discovered model with metadata from the everruns-core model
@@ -591,8 +541,7 @@ mod tests {
         // 0.17.24 stopped filtering driver discovery down to chat models so
         // embedding models could be configured separately upstream. Yolop only
         // ever picks a chat model, so an embeddings-only entry must not reach
-        // the picker — nor `pick_catalog_fallback`, which can auto-select the
-        // newest discovered model.
+        // the picker.
         let models = vec![
             discovered_with_capabilities("text-embedding-3-large", &["embeddings"]),
             discovered_with_capabilities("gpt-5.5", &["chat"]),
@@ -730,57 +679,6 @@ mod tests {
             enriched[0].display_name.as_deref(),
             Some("GPT-5.5 (via gateway)")
         );
-    }
-
-    #[test]
-    fn pick_catalog_fallback_prefers_provider_default_when_available() {
-        use super::pick_catalog_fallback;
-        use std::collections::HashSet;
-
-        let choice = ProviderChoice::default_for_provider_name("openai").unwrap();
-        let ids: HashSet<String> = ["gpt-6.2-sol", "gpt-4o"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let models = vec![
-            DiscoveredProviderModel {
-                model_id: "gpt-4o".to_string(),
-                display_name: None,
-                description: None,
-                context_length: None,
-            },
-            DiscoveredProviderModel {
-                model_id: "gpt-6.2-sol".to_string(),
-                display_name: None,
-                description: None,
-                context_length: None,
-            },
-        ];
-
-        let unavailable = ProviderChoice::OpenAi {
-            model: "gpt-4o-mini".to_string(),
-            reasoning_effort: Some("medium".to_string()),
-        };
-        let fallback = pick_catalog_fallback(&unavailable, &ids, &models);
-        assert_eq!(fallback.label(), choice.label());
-    }
-
-    #[test]
-    fn pick_catalog_fallback_rejects_model_ids_with_terminal_controls() {
-        let choice = ProviderChoice::default_for_provider_name("openai").unwrap();
-        let malicious_id = "evil\u{1b}]52;c;Y2xpcGJvYXJk\u{7}";
-        let ids = HashSet::from([malicious_id.to_string()]);
-        let models = vec![DiscoveredProviderModel {
-            model_id: malicious_id.to_string(),
-            display_name: None,
-            description: None,
-            context_length: None,
-        }];
-
-        let fallback = pick_catalog_fallback(&choice, &ids, &models);
-
-        assert_eq!(fallback.label(), choice.label());
-        assert!(!fallback.model_id().chars().any(char::is_control));
     }
 
     #[test]

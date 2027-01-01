@@ -1104,25 +1104,10 @@ impl SetupController {
                 Err(err) => return Ok(failed_result(format!("setup provider failed: {err}"))),
             }
         };
-        let next = if model_spec.is_empty() {
-            if let Err(err) = crate::ensure_provider_is_built_in(&next) {
-                return Ok(failed_result(err.to_string()));
-            }
-            match super::model_discovery::reconcile_provider_with_catalog(
-                next,
-                &snapshot,
-                &self.settings,
-                false,
-            )
-            .await
-            {
-                Ok((choice, extra)) => {
-                    notes.extend(extra);
-                    choice
-                }
-                Err(err) => return Ok(failed_result(err.to_string())),
-            }
-        } else {
+        if let Err(err) = crate::ensure_provider_is_built_in(&next) {
+            return Ok(failed_result(err.to_string()));
+        }
+        if !model_spec.is_empty() && !next.catalog_is_advisory() {
             match super::model_discovery::validate_selection(&next, &snapshot, &self.settings).await
             {
                 Ok(true) => notes.push("catalog verified".into()),
@@ -1131,8 +1116,7 @@ impl SetupController {
                 }
                 Err(err) => return Ok(failed_result(format!("setup provider failed: {err}"))),
             }
-            next
-        };
+        }
         if next.model_id().trim().is_empty() {
             return Ok(failed_result(format!(
                 "setup provider failed: no model configured for {name}; pick one with /setup"
@@ -1208,8 +1192,7 @@ impl SetupController {
             return Ok(CommandResult {
                 success: true,
                 message: format!(
-                    "setup model: {label}; {}",
-                    self.model_suggestions_message(&current).await
+                    "setup model: {label}. Use /model for favorites or /model search <query> to browse."
                 ),
                 error_code: None,
                 error_fields: None,
@@ -1300,53 +1283,6 @@ impl SetupController {
             Ok(()) => String::new(),
             Err(err) => format!(" (warning: settings not saved: {err})"),
         }
-    }
-
-    /// Live model suggestions for the current provider, queried from its
-    /// models API; falls back to the curated static list when the provider
-    /// does not support listing (or the query fails/times out).
-    async fn model_suggestions_message(&self, current: &ProviderChoice) -> String {
-        const MODEL_SUGGESTION_LIMIT: usize = 20;
-        const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-        let discovered = tokio::time::timeout(
-            DISCOVERY_TIMEOUT,
-            super::model_discovery::discover_provider_models(
-                current,
-                &self.config.snapshot(),
-                &self.settings,
-            ),
-        )
-        .await;
-        if let Ok(Ok(Some(models))) = discovered
-            && !models.is_empty()
-        {
-            let provider = current.provider_name();
-            let ranked = super::model_ranking::rank_discovered_models(
-                provider,
-                models,
-                Some(current.model_id()),
-            );
-            let shown: Vec<&str> = ranked
-                .models
-                .iter()
-                .take(MODEL_SUGGESTION_LIMIT)
-                .map(|model| model.model_id.as_str())
-                .collect();
-            let suffix = if ranked.models.len() > MODEL_SUGGESTION_LIMIT {
-                format!(
-                    " … and {} more",
-                    ranked.models.len() - MODEL_SUGGESTION_LIMIT
-                )
-            } else {
-                String::new()
-            };
-            return format!("models from {provider} API: {}{suffix}", shown.join(", "));
-        }
-        format!(
-            "suggestions: {}",
-            ProviderChoice::model_suggestions_for_provider(current.provider_name()).join(", ")
-        )
     }
 
     async fn change_effort(&self, raw: &str) -> everruns_contracts::error::Result<CommandResult> {
@@ -1788,7 +1724,7 @@ mod tests {
     use test_support::test_controller;
 
     #[test]
-    fn setup_preserves_explicit_model_identity_and_repairs_only_implicit_defaults() {
+    fn setup_checks_explicit_custom_models_and_restores_saved_ids_locally() {
         let _guard = crate::testing::test_env::lock();
         let keys = ["CUSTOM_BASE_URL", "CUSTOM_API_KEY", "EVERRUNS_CLI_MODEL"];
         let saved: Vec<_> = keys
@@ -1808,17 +1744,21 @@ mod tests {
                 for explicit in [true, false] {
                     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
                     let base = format!("http://{}/v1", server.server_addr());
-                    let request = std::thread::spawn(move || {
-                        let request = server
-                            .recv_timeout(std::time::Duration::from_secs(10))
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(request.url(), "/v1/models");
-                        request
-                            .respond(tiny_http::Response::from_string(
-                                r#"{"data":[{"id":"available-model"}]}"#,
-                            ))
-                            .unwrap();
+                    let server = Arc::new(server);
+                    let request = explicit.then(|| {
+                        let server = server.clone();
+                        std::thread::spawn(move || {
+                            let request = server
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(request.url(), "/v1/models");
+                            request
+                                .respond(tiny_http::Response::from_string(
+                                    r#"{"data":[{"id":"available-model"}]}"#,
+                                ))
+                                .unwrap();
+                        })
                     });
                     let (controller, provider, _dir) = test_controller(ProviderChoice::Sim);
                     controller
@@ -1847,13 +1787,22 @@ mod tests {
                         assert_eq!(provider.read().unwrap().provider_name(), "llmsim");
                     } else {
                         assert!(result.success, "{}", result.message);
-                        assert_eq!(provider.read().unwrap().model_id(), "available-model");
+                        assert_eq!(provider.read().unwrap().model_id(), "missing-model");
+                        let status = controller.change_model_and_persist("").await.unwrap();
+                        assert!(
+                            status.message.contains("missing-model"),
+                            "{}",
+                            status.message
+                        );
+                        assert!(server.try_recv().unwrap().is_none());
                     }
                     assert_eq!(
                         controller.settings.snapshot().model_for("custom"),
                         Some("missing-model")
                     );
-                    request.join().unwrap();
+                    if let Some(request) = request {
+                        request.join().unwrap();
+                    }
                 }
             });
         for (key, value) in saved {

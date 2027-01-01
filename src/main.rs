@@ -1150,22 +1150,17 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         eprintln!("yolop: profile `{name}` loaded from {}", path.display());
     }
     let provider_was_explicit = cli.provider.is_some() || cli.model.is_some();
-    let (mut provider, mut notes) = pick_provider(&cli, &settings)?;
+    let (provider, notes) = pick_provider(&cli, &settings)?;
     ensure_provider_is_built_in(&provider)?;
-    // Editors start ACP just to list local commands. Discovery must not
-    // delay this handshake or substitute a different model before it opens.
-    if !cli.acp {
-        let snapshot = settings.snapshot();
-        let (reconciled, catalog_notes) =
-            capabilities::model_discovery::reconcile_provider_with_catalog(
-                provider,
-                &snapshot,
-                &settings,
-                cli.model.is_some(),
-            )
-            .await?;
-        provider = reconciled;
-        notes.extend(catalog_notes);
+    // Startup must leave local recovery controls reachable, even offline.
+    // Only an explicit print request needs validation before session creation.
+    if !cli.acp && cli.print.is_some() && cli.model.is_some() {
+        capabilities::model_discovery::check_print_model(
+            &provider,
+            &settings.snapshot(),
+            &settings,
+        )
+        .await?;
     }
     for note in notes {
         eprintln!("yolop: {note}");

@@ -1562,6 +1562,12 @@ impl ProviderChoice {
         }
     }
 
+    // OpenRouter can route IDs omitted from its public discovery feed.
+    // Only inference can determine access for the current account.
+    pub(crate) fn catalog_is_advisory(&self) -> bool {
+        matches!(self, Self::OpenRouter { .. })
+    }
+
     /// Short name used in settings and command suggestions.
     pub fn provider_name(&self) -> &'static str {
         self.provider().as_str()
@@ -3572,6 +3578,9 @@ impl ModelState {
             .expect("provider lock poisoned")
             .clone();
         let resolved = selected.model_with_provider(&self.settings.snapshot())?;
+        if selected.catalog_is_advisory() {
+            return Ok(());
+        }
         let provider_name = resolved.provider_type.to_string();
         let model_id = resolved.model.clone();
         let cache_key = resolved.validation_key();

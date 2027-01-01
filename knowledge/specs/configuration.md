@@ -57,13 +57,14 @@ Keys are addressed the way a human would name them:
 `default_provider` is persisted under that name on disk; the legacy `provider`
 key is still read (and accepted as an alias) so pre-rename settings files keep
 working. Model preferences are provider-scoped; a disconnected provider's
-preference is never treated as a usable active model. At startup and on `/setup provider`
-switches, yolop may also query the provider's models API when credentials
-exist. Before a turn is checkpointed or sent, Yolop validates the selected model
-against that API when available. Successful checks are cached by provider,
-model, endpoint and authentication identity. Unavailable models fail
-without persisting the ask, so the user can select an advertised model and
-submit the same turn. OpenAI-compatible endpoints with a base URL use their
+preference is never treated as a usable active model. Startup and provider-only
+switches resolve the configured model locally. Discovery must never silently
+replace it. OpenRouter can route models omitted from its public catalog, so
+its catalog is for browsing and search only. Inference determines access.
+Other providers with authoritative catalogs retain explicit selection checks
+and terminal turn preflight. Successful preflight checks are cached by
+provider, model, endpoint and authentication identity. OpenAI-compatible
+endpoints with a base URL use their
 `GET /models` fallback when the driver declines discovery. Providers without a
 driver catalog or a compatible models endpoint continue without preflight.
 
