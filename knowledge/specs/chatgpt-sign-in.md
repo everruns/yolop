@@ -170,7 +170,9 @@ single-registration experience and model menu.
 Both sign-in routes need request-contract coverage through Yolop's driver
 registry, with the session and harness metadata that real turns carry. Mocks
 must reject unsupported body fields rather than accepting every Responses
-request. The legacy route retains the session header while omitting body
+request. Exercise hosted web search alongside a local function. The plan
+route requires a nonempty description on the functions namespace as well
+as on the nested function. The legacy route retains the session header while omitting body
 metadata; host observability still retains that metadata.
 
 The Doppler live-provider job covers API-key providers, not ChatGPT sign-in.
@@ -206,3 +208,14 @@ The migration uses exact, aligned registry versions from the published 0.38
 batch. Shared provider and capability types come from `everruns-contracts`;
 retired provider and capability facade crates are not dependencies. Local path
 patches are not a distribution dependency.
+
+The debug transport in `scripts/chatgpt_smoke.py` uses synthetic grants in
+isolated settings. Only a loopback port is configurable. The fixture must
+reject real credentials even when the settings file changes mid-session.
+It tests both routes after login and cannot verify the OAuth exchange.
+
+For a real account check, sign in using a dedicated test configuration and
+run `python3 scripts/chatgpt_smoke.py --live-config /path/to/test-config`.
+This sends a CLI prompt and a random temporary file value to the signed-in
+provider and consumes account quota. It fails if the answer lacks that value.
+Run it separately for each login route. Automated CI never enables this mode.

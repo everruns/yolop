@@ -98,19 +98,19 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `everruns-*` tracks everruns main (owner, 2026-12-18) until the next release;
 # Cargo.lock pins the commit. Switch back to `version = "=X.Y.Z"` before publishing:
 # crates.io rejects git dependencies.
-everruns-contracts = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["definition"] }
-everruns-core = { git = "https://github.com/everruns/everruns", branch = "main", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
-everruns-drivers = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
-everruns-capabilities = { git = "https://github.com/everruns/everruns", branch = "main", features = ["hosted-integration-catalog"] }
+everruns-contracts = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", default-features = false, features = ["definition"] }
+everruns-core = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", features = ["host", "builtins", "mcp-stdio", "direct-egress"] }
+everruns-drivers = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", default-features = false, features = ["openai", "anthropic", "meta", "openrouter", "chatgpt", "codex", "mistral", "fireworks", "vercel", "cloudflare", "mai", "gemini"] }
+everruns-capabilities = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", features = ["hosted-integration-catalog"] }
 # Registered Engine hosting owns SQLite execution; legacy local stores are import-only.
 # TypeSafe supplies the Muse actionable-promise classifier.
-everruns = { git = "https://github.com/everruns/everruns", branch = "main", default-features = false, features = ["acp-v2", "local", "typesafe", "mcp-stdio"] }
+everruns = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", default-features = false, features = ["acp-v2", "local", "typesafe", "mcp-stdio"] }
 # LLMSim is a user-facing offline provider, so it remains a production dependency.
-everruns-llmsim = { git = "https://github.com/everruns/everruns", branch = "main", features = ["host"] }
+everruns-llmsim = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", features = ["host"] }
 # Language servers, structural search and repository maps. Shared with the
 # hosted coding harness; `local` works on this machine's disk.
-everruns-coding = { git = "https://github.com/everruns/everruns", branch = "main", features = ["local"] }
-everruns-integrations = { git = "https://github.com/everruns/everruns", branch = "main", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona"] }
+everruns-coding = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", features = ["local"] }
+everruns-integrations = { git = "https://github.com/everruns/everruns", rev = "40c2aa6353b36de34c5ed0f779a5a4c565eadb59", features = ["filesystem", "web-fetch", "web-search", "duckduckgo", "parallel", "daytona"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
 futures = "0.3"
 html-escape = "0.3"
@@ -162,4 +162,5 @@ debug = false
 [profile.dev-debuginfo]
 inherits = "dev"
 debug = true
+
 

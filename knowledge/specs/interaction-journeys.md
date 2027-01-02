@@ -22,6 +22,77 @@ the first turn. When a saved endpoint stops responding, logout and a new
 selection must work in that thread and after restart. Verify settings from
 outside the running process.
 
+Pull-request CI runs the full `python3 scripts/provider_smoke.py` suite,
+including conversational favorite edits checked from a new process.
+`first-cli` submits the real setup form, verifies delivery after restart,
+logs out and checks persisted state. Terminal first-run and recovery journeys
+also run on pull requests in fullscreen, light and inline modes.
+
+The scheduled workflow runs `python3 scripts/setup_web_smoke.py` with
+Playwright and Chromium. Use `--chromium /path/to/chromium` for an installed
+browser and `--out /tmp/setup` for screenshots. Exercise onboarding and settings
+at desktop and phone widths, reject truncated links, check that
+stored keys never appear in the page, edit the model menu, log out and
+connect a loopback endpoint. Capture the authorization URL locally and
+exercise OpenRouter denial and ChatGPT cancellation. No live credentials
+are needed. Terminal journeys visit all four connection paths, then open
+provider management and back out of a disconnect confirmation.
+
+Run `python3 scripts/provider_smoke.py first-acp` to exercise both ACP
+versions from empty settings and with a disconnected favorite. Apply T3's
+picker membership check, restore the model and effort, and open both
+`/setup` and `/setup ui` without contacting the provider. Reopen a saved
+session twice after removing the favorite and credential in `restart-acp`.
+
+From empty settings, send a message before setup, connect the
+loopback provider and verify automatic selection. No completion request
+may reach the endpoint before `/send`, and repeating the command must
+not send the same message twice. In terminal journeys, use the web form
+and verify a reply from the local fixture after setup and after recovery.
+
+Run `python3 scripts/provider_smoke.py restart-acp` after building. Start on
+Codex, remove its credential between processes, and switch to an OpenRouter
+menu entry either before restart or after loading the same thread. Also
+start on OpenRouter, override the session with Codex, and remove Codex
+access. The first load must succeed before the picker is reapplied.
+Omit the selected model from the fixture catalog. Reapply the selection and
+run `/model` with zero catalog or inference requests before the first prompt. Check the
+commands, replay, model ID, incoming request and fresh reply in both ACP
+versions. A failed turn can still return `end_turn`. In Paseo Desktop,
+confirm the slash menu opens without Retry and the first message reaches the
+selected endpoint. Distinguish a client reapplying its picker from Yolop
+restoring the saved selection without a client request.
+
+Run `python3 scripts/provider_smoke.py catalog` for fullscreen, light,
+inline, expanded work, CLI and both ACP versions. Pull-request CI runs this
+and `restart-acp` against the debug binary. Verify local model controls
+and terminal effort selection before and after a simulated HTTP 403, with no
+provider traffic from the controls. Require a fresh reply on the next prompt
+and check every request for the saved OpenRouter id, even when discovery
+would omit it.
+
+Run `python3 scripts/chatgpt_smoke.py` after a debug build to exercise
+[ChatGPT sign-in](chatgpt-sign-in.md) request formats from the CLI, fullscreen,
+light, inline and ACP v1 and v2. A strict loopback server checks the actual
+tool list before returning a deliberate 400. Reopen model controls, then
+require a tool call, its matching output containing a fresh file challenge
+and a unique streamed answer visible to the user. ACP covers both an existing
+login and a grant arriving while the session is open. After logout, resume
+the same conversation and verify that the next draft stays local.
+A simulated successful
+response alone cannot pass. The suite runs on pull requests and nightly.
+
+### Live Anthropic check
+
+Run `gh workflow run interaction.yml --ref BRANCH -f live_anthropic=true`
+on a reviewed branch to exercise the real Anthropic API. The manual job
+uses Claude Haiku 4.5 with a new random file in each of CLI, fullscreen,
+light, inline and both ACP versions. Require the answer to contain the
+prefixed file value. ACP must also report a completed tool call with the
+file in its input. Missing credentials and missing answers fail the run.
+Six prompts can trigger additional tool continuations and evaluation calls.
+The job consumes API credit and has no dollar cap. Scheduled jobs stay offline.
+
 ## Design references
 
 - [Codex chat widget](https://github.com/openai/codex/blob/main/codex-rs/tui/src/chatwidget.rs)

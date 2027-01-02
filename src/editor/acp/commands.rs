@@ -9,9 +9,10 @@ use everruns::acp::agent_client_protocol::v1::schema::{
 use everruns::acp::host::{AcpCommand, ClientHandle, CommandCall, CommandKind};
 use everruns_core::command::{CommandArg, CommandDescriptor, CommandSource};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use super::SETUP_PAGE_AUTH_METHOD;
-use super::host::{DeviceCodeSink, RuntimeFactory, meta};
+use super::host::{DeviceCodeSink, RuntimeFactory, SetupPage, meta};
 
 /// Commands that exist only where a person can set yolop up.
 pub(super) fn add_editor_commands(commands: &mut Vec<CommandDescriptor>) {
@@ -34,6 +35,19 @@ pub(super) fn add_editor_commands(commands: &mut Vec<CommandDescriptor>) {
     if !commands.iter().any(|c| c.name == "login") {
         commands.push(crate::capabilities::client_commands::login_command());
     }
+    if !commands.iter().any(|c| c.name == "effort") {
+        commands.push(CommandDescriptor {
+            name: "effort".into(),
+            description: "Show or set reasoning effort".into(),
+            source: CommandSource::System,
+            args: vec![CommandArg {
+                name: "level".into(),
+                description: "Reasoning effort".into(),
+                required: false,
+                suggestions: vec![],
+            }],
+        });
+    }
     if !commands.iter().any(|c| c.name == "model") {
         commands.push(CommandDescriptor {
             name: "model".into(),
@@ -50,6 +64,16 @@ pub(super) fn add_editor_commands(commands: &mut Vec<CommandDescriptor>) {
                     .collect(),
             }],
         });
+    }
+}
+
+/// Offered while a message waits for a model.
+pub(super) fn send_command() -> CommandDescriptor {
+    CommandDescriptor {
+        name: "send".into(),
+        description: "Send the message saved during provider setup to the selected model.".into(),
+        source: CommandSource::System,
+        args: vec![],
     }
 }
 
@@ -85,15 +109,11 @@ fn command_meta(command: &CommandDescriptor) -> Option<serde_json::Map<String, V
         "yolop.dev/command": {
             "source": source,
             "args": command.args.iter().map(|arg| {
-                let mut suggestions = arg.suggestions.clone();
-                if command.name == "setup" && !suggestions.iter().any(|value| value == "login") {
-                    suggestions.insert(0, "login".to_string());
-                }
                 json!({
                     "name": arg.name,
                     "description": arg.description,
                     "required": arg.required,
-                    "suggestions": suggestions,
+                    "suggestions": arg.suggestions,
                 })
             }).collect::<Vec<_>>()
         }
@@ -135,7 +155,7 @@ pub(super) fn refuse_token(factory: &dyn RuntimeFactory, prompt: &str) -> Option
         return Some(SIMULATION.to_string());
     }
     let remedy = if offers_setup_page(&factory.auth_methods()) {
-        "open `/setup web` or use `/setup login`"
+        "open `/setup ui` or use `/setup login`"
     } else {
         "configure the provider key in the agent process environment"
     };
@@ -155,15 +175,19 @@ fn offers_setup_page(methods: &[AuthMethod]) -> bool {
 /// Answer the parts of `/setup` and `/login` that sign in. `false` leaves the
 /// command to run as usual.
 pub(super) async fn sign_in(
-    factory: &dyn RuntimeFactory,
+    setup: &Arc<SetupPage>,
     active_provider: &str,
     call: &CommandCall,
     client: &ClientHandle,
 ) -> bool {
+    let factory = setup.factory.as_ref();
     let name = call.name.as_str();
     // Slash commands must honor the same isolation as ACP authentication.
     if factory.simulation_enabled()
-        && matches!(name, "setup" | "provider" | "login" | "logout" | "model")
+        && matches!(
+            name,
+            "setup" | "provider" | "login" | "logout" | "model" | "effort"
+        )
     {
         client.say(SIMULATION);
         return true;
@@ -175,8 +199,7 @@ pub(super) async fn sign_in(
     };
     let mut parts = arguments.split_whitespace();
     let (requested, device) = match parts.next() {
-        None => (None, false),
-        Some("web") => (Some(SETUP_PAGE_AUTH_METHOD), false),
+        None | Some("ui") => (Some(SETUP_PAGE_AUTH_METHOD), false),
         Some("login" | "reauthenticate") => {
             let rest = parts.collect::<Vec<_>>();
             let device = rest.contains(&"--device");
@@ -201,7 +224,7 @@ pub(super) async fn sign_in(
     }
     let methods = factory.auth_methods();
     if requested == Some(SETUP_PAGE_AUTH_METHOD) && !offers_setup_page(&methods) {
-        client.say("Web setup is disabled for this editor. Run `yolop setup web` in a terminal.");
+        client.say("Web setup is disabled for this editor. Run `yolop setup ui` in a terminal.");
         return true;
     }
     if methods.is_empty() {
@@ -225,14 +248,22 @@ pub(super) async fn sign_in(
             return true;
         }
     };
-    if method_id == SETUP_PAGE_AUTH_METHOD
-        && let Some(url) = factory.setup_page_url().await
-    {
-        client.say(format!("Open local setup: {url}"));
+    // A slash command should not hold the prompt open while a user edits settings.
+    // The separate ACP authenticate request still waits for completion.
+    if method_id == SETUP_PAGE_AUTH_METHOD {
+        if let Some(url) = factory.setup_page_url().await {
+            client.say(format!("Open local setup: {url}"));
+            setup.watch(client.clone());
+            #[cfg(not(test))]
+            tokio::task::spawn_blocking(move || crate::auth::oauth_flow::open_browser(&url));
+        } else {
+            client.say("Could not start local setup. Run `yolop setup ui` in a terminal.");
+        }
+        return true;
     }
     let call_id = start_login_call(client, &method_id, "/setup login");
     let result = factory.authenticate(&method_id).await;
-    finish_login_call(client, call_id, result).await;
+    finish_login_call(client, call_id, result, &method_id).await;
     true
 }
 
@@ -250,7 +281,7 @@ async fn codex_device_login(factory: &dyn RuntimeFactory, client: &ClientHandle)
         }
     });
     let result = factory.codex_device_login(on_code).await;
-    finish_login_call(client, call_id, result).await;
+    finish_login_call(client, call_id, result, "codex_device").await;
 }
 
 fn start_login_call(client: &ClientHandle, method_id: &str, title: &str) -> String {
@@ -269,13 +300,15 @@ fn start_login_call(client: &ClientHandle, method_id: &str, title: &str) -> Stri
     call_id
 }
 
-async fn finish_login_call(client: &ClientHandle, call_id: String, result: anyhow::Result<()>) {
+async fn finish_login_call(
+    client: &ClientHandle,
+    call_id: String,
+    result: anyhow::Result<()>,
+    method_id: &str,
+) {
     let success = result.is_ok();
     let (status, message) = match result {
-        Ok(()) => (
-            ToolCallStatus::Completed,
-            "Authentication refreshed. Retry your request.".to_string(),
-        ),
+        Ok(()) => (ToolCallStatus::Completed, "Sign-in complete.".to_string()),
         Err(error) => (
             ToolCallStatus::Failed,
             format!("Authentication failed: {error}"),
@@ -290,14 +323,11 @@ async fn finish_login_call(client: &ClientHandle, call_id: String, result: anyho
             .raw_output(json!({ "success": success, "message": message })),
     )));
     if success {
-        client.refresh_config_options().await;
+        client.signed_in(method_id).await;
     }
 }
 
-/// ACP has no secure generic setup form, but it does have agent-handled auth
-/// methods. Treat plain `/setup` as the host's guided entry point, selecting
-/// the current provider's method when several are advertised, and expose
-/// `/setup login` as the explicit form.
+/// Only explicit login requests may infer an authentication method from the active provider.
 fn select_setup_auth_method(
     methods: &[AuthMethod],
     requested: Option<&str>,

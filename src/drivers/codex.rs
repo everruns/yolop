@@ -21,13 +21,31 @@ pub(crate) async fn settings_rotation_lock(path: &Path) -> anyhow::Result<Box<dy
 }
 
 struct SettingsTokens(Arc<SettingsStore>);
+
+#[cfg(debug_assertions)]
+const FIXTURE_TOKEN: &str = "yolop-loopback-fixture";
+
 #[async_trait]
 impl TokenStore for SettingsTokens {
     async fn lock(&self) -> anyhow::Result<Box<dyn Send>> {
         settings_rotation_lock(self.0.path()).await
     }
     async fn load(&self) -> anyhow::Result<Option<CodexAuth>> {
-        self.0.refresh_codex_auth_from_disk_checked()
+        let auth = self.0.refresh_codex_auth_from_disk_checked()?;
+        // Another process could replace settings during a fixture run.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("YOLOP_TEST_CODEX_PORT").is_some() {
+            anyhow::ensure!(
+                auth.as_ref()
+                    .is_some_and(|a| a.access_token == FIXTURE_TOKEN
+                        && a.refresh_token.is_none()
+                        && a.account_id
+                            .as_deref()
+                            .is_none_or(|id| id == "account_test")),
+                "Codex fixture requires synthetic credentials"
+            );
+        }
+        Ok(auth)
     }
     async fn save(&self, auth: CodexAuth) -> anyhow::Result<()> {
         self.0.set_codex_auth_under_lease(auth)
@@ -105,6 +123,18 @@ fn build_driver(config: &DriverConfig, tokens: Option<Arc<SettingsStore>>) -> Bo
         };
         builder.id(config.provider.clone()).build()
     };
+    // Exercise the complete driver from a debug CLI, terminal or ACP process.
+    // Never redirect arbitrary credentials or fall back to the public service.
+    #[cfg(debug_assertions)]
+    if config.api_key.as_deref() == Some(FIXTURE_TOKEN)
+        && stored.is_some()
+        && let Ok(port) = std::env::var("YOLOP_TEST_CODEX_PORT")
+    {
+        let port = port.parse::<u16>().expect("invalid Codex fixture port");
+        return build(Some(&format!("http://127.0.0.1:{port}/v1")))
+            .expect("invalid Codex fixture endpoint")
+            .into_boxed_driver();
+    }
     match build(config.base_url.as_deref()) {
         Ok(provider) => provider.into_boxed_driver(),
         Err(first) => match build(None) {
@@ -202,6 +232,16 @@ mod tests {
             auth.access_token = "current-settings-token".into();
             settings.set_codex_auth(auth).unwrap();
             let mut call = LlmCallConfig::new("test-model");
+            call.tools
+                .push(everruns_contracts::ToolDefinition::function(
+                    "read_file",
+                    "Read a file",
+                    json!({"type":"object","properties":{}}),
+                ));
+            if plan {
+                call.driver_options
+                    .insert("openai/hosted_tools".into(), json!({"web_search":{}}));
+            }
             // Real runtime calls always carry session and harness metadata.
             call.metadata
                 .insert("session_id".into(), "session_test".into());
@@ -281,6 +321,25 @@ mod tests {
                     )
                 };
                 request.respond(response).unwrap();
+                let tools = &body["tools"];
+                let function = if plan {
+                    assert_eq!(tools[0]["type"], "web_search");
+                    let namespace = &tools[1];
+                    assert_eq!(namespace["type"], "namespace");
+                    assert_eq!(namespace["name"], "functions");
+                    assert!(
+                        namespace["description"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "missing tools[1].description in {tools}"
+                    );
+                    &namespace["tools"][0]
+                } else {
+                    &tools[0]
+                };
+                assert_eq!(function["type"], "function");
+                assert_eq!(function["name"], "read_file");
+                assert_eq!(function["description"], "Read a file");
             });
             let events: Vec<_> = driver
                 .chat_completion_stream(

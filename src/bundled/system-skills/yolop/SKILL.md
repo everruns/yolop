@@ -50,7 +50,9 @@ path as `/shell` (handy for quick one-offs).
 
 | Command | Description |
 | --- | --- |
-| `/setup` | Open guided provider and model setup |
+| `/setup` | Open native terminal setup or the local provider page in ACP |
+| `/setup ui` | Open the browser explicitly |
+| `/setup help` | Show shortcuts and advanced settings |
 | `/setup status` | Show provider authentication status |
 | `/setup login <provider>` | Start authentication for a provider |
 | `/setup reauthenticate <provider>` | Replace a provider credential |
@@ -60,6 +62,13 @@ path as `/shell` (handy for quick one-offs).
 
 User-invocable skills (for example `/yolop`, `/yolop-config`, `/skill-management`)
 also appear in the registry when installed.
+
+For interactive sign-in, start with `/setup`. Users can pick the service,
+replace credentials or disconnect without typing an identifier. Keep keys
+out of chat. In browser Settings, use Agent for approvals, worktrees and
+continuation limits, App for device-wide preferences, and Favorite models to
+search a provider or add an exact model ID. Saving returns to Settings.
+Browser setup is also available from a shell with `yolop setup ui`.
 
 When acting conversationally, use Bash with `yolop setup
 login|reauthenticate <provider>` for authentication. Do not dispatch those

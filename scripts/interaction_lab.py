@@ -155,7 +155,7 @@ class Editor:
     def response(self, request):
         return self.until(lambda e: e.get("id") == request and "method" not in e)
 
-    def connect(self, cwd, version, resume=None):
+    def connect(self, cwd, version, resume=None, *, allow_auth=False):
         client = (
             {"info": {"name": "lab", "version": "1"}, "capabilities": {}}
             if version == 2
@@ -163,18 +163,21 @@ class Editor:
         )
         self.send("initialize", dict(protocolVersion=version, **client), 0)
         init = self.response(0)["result"]
-        assert init["protocolVersion"] == version and not init.get("authMethods")
+        assert init["protocolVersion"] == version and (allow_auth or not init.get("authMethods"))
         params = {"cwd": str(cwd), "mcpServers": []}
         if resume is None:
             self.send("session/new", params, 1)
-            self.session = self.response(1)["result"]["sessionId"]
-            return
+            result = self.response(1)["result"]
+            self.session = result["sessionId"]
+            return result
         self.session = resume
         params["sessionId"] = resume
         if version == 2:
             params["replayFrom"] = {"type": "start"}
         self.send("session/load" if version == 1 else "session/resume", params, 1)
-        assert "result" in self.response(1)
+        response = self.response(1)
+        assert "result" in response, response
+        return response["result"]
 
     def prompt(self, text, request, **kwargs):
         self.send(
@@ -196,19 +199,36 @@ class Editor:
             self.proc.wait()
 
 
-def choose_offline(t):
-    # Inline only shows part of the menu. Navigate from the first row,
-    # waiting for each highlight instead of guessing the demo's position.
-    t.see("Set Up Yolop")
-    t.key(*(["Up"] * 32))
-    for index in range(1, 33):
-        frame = t.see(f"› {index}.")
-        if f"› {index}. Offline demo mode" in frame:
-            t.key("Enter")
-            t.see("setup complete: offline demo mode", "Enter to send")
-            return
-        t.key("Down")
-    raise AssertionError("offline option not found")
+@contextmanager
+def setup_provider(t):
+    # Open the same form as a human, then verify the actual model request.
+    import re
+    import urllib.parse
+    import urllib.request
+    from provider_smoke import Fixture
+    from http.server import ThreadingHTTPServer
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            t.see("Set Up Yolop", absent=("Offline demo mode", "llmsim"))
+            t.key("w")
+            frame = t.see("Open local setup:")
+            url = re.search(r"http://127\.0\.0\.1:\d+/setup\?t=[\w-]+", frame)
+            assert url, frame
+            data = urllib.parse.urlencode(dict(
+                operation="save", provider="custom", model="fixture",
+                base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            )).encode()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url[0], data, timeout=TIMEOUT) as response:
+                assert response.status == 200
+            t.see("custom/fixture", "Enter to send")
+            assert not server.requests
+            yield server.requests
+        finally:
+            server.shutdown()
 
 
 def logout_unreachable(binary, flags, trace, seed):
@@ -235,15 +255,17 @@ def logout_unreachable(binary, flags, trace, seed):
             saved = settings.read_text()
             assert all(item not in saved for item in (endpoint, "fixture-only", "default_provider"))
             t.key("/provider", "Enter")
-            choose_offline(t)
-            t.key("Hello again", "Enter")
-            t.see("offline mode", "Enter to send")
-            t.key("C-d")
-            t.wait_exit()
-            t = Terminal([binary, *flags], env, cwd, trace)
-            t.see("Enter to send", "llmsim")
-            t.key("After restart", "Enter")
-            t.see("offline mode", "Enter to send")
+            with setup_provider(t) as requests:
+                t.key("Hello again", "Enter")
+                t.see("Connected to the fixture.", "Enter to send")
+                assert "Hello again" in str(requests)
+                t.key("C-d")
+                t.wait_exit()
+                t = Terminal([binary, *flags], env, cwd, trace)
+                t.see("Enter to send", "fixture")
+                t.key("After restart", "Enter")
+                t.see("Connected to the fixture.", "Enter to send")
+                assert "After restart" in str(requests)
         finally:
             t.close()
 
@@ -261,16 +283,50 @@ def first_setup(binary, flags, trace, seed):
         t = Terminal([binary, *flags], env, cwd, trace)
         try:
             t.resize(110, 32)
-            choose_offline(t)
-            entry = "openrouter/vendor/demo:free"
-            t.key("/model add " + entry, "Enter")
-            t.see("added " + entry)
-            assert entry in menu()
-            t.key("/model remove " + entry, "Enter")
-            t.see("removed " + entry)
-            assert entry not in menu()
-            t.key("Hello", "Enter")
-            t.see("offline mode", "Enter to send")
+            t.see("How do you want to connect?", "ChatGPT", "OpenRouter", "Use an API key", "Use a local server")
+            t.key("1")
+            t.see("Sign in with browser", "Sign in with device code")
+            t.key("Escape")
+            t.see("How do you want to connect?")
+            t.key("2")
+            t.see("Sign in with browser", "Paste API key")
+            t.key("Escape")
+            t.see("How do you want to connect?")
+            t.key("3")
+            t.see("Choose the service", "Anthropic")
+            t.key("Escape")
+            t.see("How do you want to connect?")
+            t.key("4")
+            t.see("Custom OpenAI-Compatible Endpoint")
+            t.key("Escape")
+            t.see("How do you want to connect?")
+            t.key("Escape")
+            t.see("Enter to send", absent=("Set Up Yolop",))
+            t.key("Keep this draft", "Enter")
+            with setup_provider(t) as requests:
+                t.see("Keep this draft", "Enter to send")
+                t.key("Enter")
+                t.see("Connected to the fixture.", "Enter to send")
+                assert "Keep this draft" in str(requests)
+                t.key("/setup", "Enter")
+                t.see("Model settings", "Favorite models", "Add provider", "Custom endpoint")
+                t.key("1")
+                t.see("Disconnect", "Choose model")
+                t.key("3")
+                t.see("Keep this connection")
+                t.key("Escape")
+                t.see("Choose model")
+                t.key("Escape")
+                t.see("Favorite models")
+                t.key("Escape")
+                t.see("Enter to send", absent=("Favorite models",))
+                entry = "openrouter/vendor/demo:free"
+                t.key("/model add " + entry, "Enter")
+                t.see("added " + entry)
+                assert entry in menu()
+                t.key("/model remove " + entry, "Enter")
+                t.see("removed " + entry)
+                assert entry not in menu()
         finally:
             t.close()
 

@@ -308,6 +308,7 @@ impl Session {
             if admission.is_none()
                 && let Err(error) = model.validate_model_available().await
             {
+                model.record_provider_result(false, Some("model availability check"));
                 let _ = tx.send(TurnEvent::Failed(format!(
                     "model availability check: {error:#}"
                 )));
@@ -530,6 +531,7 @@ impl Session {
             }
             let _ = tx.send(TurnEvent::Lines(out));
             let success = response.success;
+            model.record_provider_result(success, response.error.as_deref());
             let _ = tx.send(TurnEvent::Done {
                 result: Some(response),
                 success,
@@ -607,11 +609,16 @@ pub(crate) fn turn_failure_hints(error: &str, current_effort: Option<&str>) -> V
     }
     if hints.is_empty() && error.contains("provider '") {
         let advice = if error.contains("401 ") || error.contains("403 ") {
-            "Check account access with /login or use /setup web."
+            "Check account access with /login or use /setup ui."
         } else if error.contains("429 ") {
             "Rate limited. Retry later or switch with /model."
         } else if error.contains("402 ") {
             "Check provider credits or switch with /model."
+        } else if error.contains("400 ")
+            && error.contains("Missing required parameter: 'tools[")
+            && error.contains("].description'")
+        {
+            "Yolop sent an incomplete tool description. Update Yolop or report this error with your Yolop version."
         } else if error.contains("400 ") || error.contains("404 ") {
             "Check model and parameter support with /model or switch with /provider."
         } else {
@@ -1084,6 +1091,15 @@ mod tests {
             turn_failure_message(&error),
             "OpenRouter (503 Service Unavailable): The backend is temporarily overloaded. Please retry."
         );
+    }
+
+    #[test]
+    fn missing_tool_descriptions_do_not_suggest_switching_models() {
+        let error = "LLM error: provider 'openai-codex': API error (400 Bad Request): Missing required parameter: 'tools[1].description'.";
+        let hints = turn_failure_hints(error, None);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("tool description"));
+        assert!(!hints[0].contains("/model"));
     }
 
     #[test]

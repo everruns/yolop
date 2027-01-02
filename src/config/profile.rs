@@ -406,14 +406,17 @@ impl ActiveProfile {
 
     pub fn load(settings_path: &Path, raw_name: &str) -> Result<Self> {
         let (name, path) = Self::path_for(settings_path, raw_name)?;
-        let parent = settings_path.parent().unwrap_or_else(|| Path::new("."));
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("read profile `{}` from {}", name.as_str(), path.display()))?;
         let table: Table = toml::from_str(&text)
             .with_context(|| format!("parse profile `{}` at {}", name.as_str(), path.display()))?;
-        let base_dir = parent.join("profiles");
+        Self::from_table(name, path, &table)
+    }
+
+    pub(super) fn from_table(name: ProfileName, path: PathBuf, table: &Table) -> Result<Self> {
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let (mut overlay, warnings) =
-            SettingsOverlay::from_table(&table, &base_dir).with_context(|| {
+            SettingsOverlay::from_table(table, base_dir).with_context(|| {
                 format!("invalid profile `{}` at {}", name.as_str(), path.display())
             })?;
         // Convention over configuration: `profiles/<name>/skills/` is the

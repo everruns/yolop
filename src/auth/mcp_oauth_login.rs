@@ -130,7 +130,7 @@ async fn respond_after_exchange(
             write_response(
                 socket,
                 "200 OK",
-                "MCP login complete. You can return to the client.",
+                "The MCP server granted the access shown below.",
                 &details,
             )
             .await?;
@@ -231,8 +231,8 @@ async fn wait_for_callback(
             return Err(anyhow!("OAuth callback state mismatch"));
         }
         if let Some(error) = params.get("error") {
-            let message = format!("Authorization failed: {error}.");
-            write_response(&mut socket, "400 Bad Request", &message, server_details).await?;
+            let message = super::oauth_flow::authorization_error(error);
+            write_response(&mut socket, "400 Bad Request", message, server_details).await?;
             return Err(anyhow!("authorization server returned error: {error}"));
         }
         if let Some(code) = params.get("code") {
@@ -459,7 +459,7 @@ mod tests {
             write_response(
                 &mut socket,
                 "200 OK",
-                "MCP login complete. You can return to the client.",
+                "The MCP server granted the access shown below.",
                 &[("Server", "https://mcp.example.com/mcp")],
             )
             .await
@@ -471,7 +471,7 @@ mod tests {
         let mut response = String::new();
         browser.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(response.contains("MCP server is connected."));
+        assert!(response.contains("MCP server authorization received"));
         assert!(response.contains("https://mcp.example.com/mcp"));
     }
 
@@ -538,8 +538,8 @@ mod tests {
         let mut response = String::new();
         browser.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 500"));
-        assert!(response.contains("Almost there."));
-        assert!(response.contains("No changes were made."));
+        assert!(response.contains("Couldn’t sign in to MCP server"));
+        assert!(response.contains("Return to Yolop to try again."));
         assert!(response.contains("https://mcp.example.com/mcp"));
     }
 

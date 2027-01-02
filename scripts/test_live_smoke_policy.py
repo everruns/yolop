@@ -24,11 +24,34 @@ class LiveSmokePolicyTests(unittest.TestCase):
         self.assertEqual(option["default"], "false")
         self.assertIn("not dollar-capped", option["description"])
 
+    def test_live_anthropic_is_explicit_and_scoped_to_one_step(self):
+        workflow = yaml.load(
+            WORKFLOW.with_name("interaction.yml").read_text(), Loader=yaml.BaseLoader
+        )
+        option = workflow["on"]["workflow_dispatch"]["inputs"]["live_anthropic"]
+        self.assertEqual(option["type"], "boolean")
+        self.assertEqual(option["default"], "false")
+        self.assertIn("not dollar-capped", option["description"])
+        job = workflow["jobs"]["live-anthropic"]
+        self.assertEqual(job["if"], "github.event_name == 'workflow_dispatch' && inputs.live_anthropic")
+        self.assertNotIn("continue-on-error", job)
+        self.assertNotIn("DOPPLER_TOKEN", str(workflow.get("env", {})))
+        self.assertNotIn("DOPPLER_TOKEN", str(workflow["jobs"]["journeys"]))
+        self.assertNotIn("DOPPLER_TOKEN", str(job.get("env", {})))
+        paid = [step for step in job["steps"] if "DOPPLER_TOKEN" in str(step)]
+        self.assertEqual(len(paid), 1)
+        self.assertNotIn("continue-on-error", paid[0])
+        self.assertEqual(
+            paid[0]["run"],
+            "doppler run --only-secrets ANTHROPIC_API_KEY -- env -u DOPPLER_TOKEN python3 scripts/anthropic_smoke.py",
+        )
+
     def test_policy_guard_runs_when_workflow_changes(self):
         changes = self.workflow["jobs"]["changes"]
         step = next(step for step in changes["steps"] if step.get("id") == "filter")
         filters = yaml.load(step["with"]["filters"], Loader=yaml.BaseLoader)
         self.assertIn(".github/workflows/ci.yml", filters["docs"])
+        self.assertIn(".github/workflows/interaction.yml", filters["docs"])
         self.assertIn("python3 scripts/test_live_smoke_policy.py", str(self.workflow["jobs"]["docs-boundary"]))
 
     def test_live_coverage_is_not_replaced_by_a_noop(self):

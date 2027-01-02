@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use everruns::acp::agent_client_protocol::v1::schema::{AuthMethod, Meta};
+use everruns::acp::agent_client_protocol::v1::schema::{
+    AuthMethod, AuthMethodTerminal, AuthState, AuthStatusResponse, Meta,
+};
 use everruns::acp::host::{
     AcpHost, AcpSession, AgentInfo, ClientHandle, ClientInfo, HostError, HostFeatures, OpenError,
     OpenSession, SavedSession, ToolObserver,
@@ -28,7 +30,6 @@ use super::session::YolopSession;
 use crate::capabilities::host::{
     ACP_CLIENT_ENV_OVERRIDE, EDITOR_CONTEXT_UNKNOWN, EditorClientIdentity,
 };
-use crate::config::SettingsStore;
 use crate::runtime::{BuiltRuntime, ClientSystemPrompt};
 
 /// How often open sessions look for settings changed by another yolop or by
@@ -68,8 +69,17 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         false
     }
 
+    // Test runtimes and explicit simulations intentionally run scripted replies.
+    fn implicit_setup(&self) -> bool {
+        false
+    }
+
     fn simulation_enabled(&self) -> bool {
         false
+    }
+
+    fn auth_status(&self) -> AuthStatusResponse {
+        AuthStatusResponse::new(AuthState::NotRequired)
     }
 
     fn auth_methods(&self) -> Vec<AuthMethod> {
@@ -89,7 +99,7 @@ pub trait RuntimeFactory: Send + Sync + 'static {
         anyhow::bail!("Codex device sign-in is not available in this agent")
     }
 
-    /// Forget the credentials the advertised methods store.
+    /// End the current login for v1 logout and v2 auth/logout.
     async fn logout(&self) -> Result<()> {
         Ok(())
     }
@@ -175,7 +185,17 @@ impl AcpHost for YolopHost {
     }
 
     fn auth_methods(&self) -> Vec<AuthMethod> {
-        self.setup.factory.auth_methods()
+        let mut methods = self.setup.factory.auth_methods();
+        if !methods.is_empty() {
+            methods.extend(super::terminal_methods().map(|(id, name, args)| {
+                AuthMethod::Terminal(AuthMethodTerminal::new(id, name).args(args))
+            }));
+        }
+        methods
+    }
+
+    fn auth_status(&self) -> Option<AuthStatusResponse> {
+        Some(self.setup.factory.auth_status())
     }
 
     async fn authenticate(&self, method_id: &str) -> Result<(), HostError> {
@@ -234,21 +254,28 @@ pub(super) struct SetupPage {
 }
 
 impl SetupPage {
-    /// With nothing connected, a session can only run the offline `llmsim`
-    /// model, and the protocol gives the client no way to type an API key. Post
-    /// the local setup page so the conversation itself carries a way out. A run
-    /// with the page turned off serves no URL, so this is a no-op there.
-    pub async fn offer(self: &Arc<Self>, settings: &SettingsStore, client: ClientHandle) {
-        if crate::capabilities::model_discovery::any_provider_connected(&settings.snapshot()) {
+    /// With nothing connected, the protocol gives the client no way to type an
+    /// API key. Post the local setup page so the conversation itself carries a
+    /// way out. A run with the page turned off serves no URL, so this is a no-op
+    /// there.
+    pub async fn offer(self: &Arc<Self>, needs_setup: bool, connected: bool, client: ClientHandle) {
+        if connected {
+            if needs_setup {
+                client.say("Your previous provider is unavailable. Choose a connected model in the picker or run `/setup`.");
+            }
             return;
         }
         let Some(url) = self.factory.setup_page_url().await else {
             return;
         };
         client.say(format!(
-            "No AI provider is connected, so this session can only run the offline `llmsim` model. \
-             Open {url} to connect one, then pick its model in this client."
+            "[Connect a provider]({url}) to start chatting. You can also use `/login codex` or `/login openrouter`."
         ));
+        self.watch(client);
+    }
+
+    /// Tell every open session once the page connected a provider.
+    pub fn watch(self: &Arc<Self>, client: ClientHandle) {
         if self.watched.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -264,7 +291,7 @@ impl SetupPage {
             };
             setup.watched.store(false, Ordering::Relaxed);
             if connected {
-                client.refresh_config_options().await;
+                client.signed_in(super::SETUP_PAGE_AUTH_METHOD).await;
             }
         });
     }

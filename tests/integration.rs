@@ -2226,7 +2226,7 @@ fn tui_browser_login_can_be_cancelled_after_browser_closes() {
     );
     assert!(tui.wait_for_output("type /help", TUI_STARTUP_TIMEOUT));
 
-    tui.write_input(b"/setup\r2");
+    tui.write_input(b"/setup\r1");
     assert!(tui.wait_for_output("Sign in with browser", Duration::from_secs(3)));
     tui.write_input(b"1");
     thread::sleep(Duration::from_millis(200));
@@ -2263,8 +2263,10 @@ fn tui_setup_selects_model_for_connected_provider_in_real_pty() {
     assert!(tui.wait_for_output("type /help", TUI_STARTUP_TIMEOUT));
     tui.write_input(b"/provider\r");
     assert!(tui.wait_for_output("Set Up Yolop", Duration::from_secs(3)));
-    // Custom is immediately above the current offline provider.
-    tui.write_input(b"\x1b[A\r");
+    // The simulator is hidden. Move to the last row (navigation clamps).
+    tui.write_input(&[b'j'; 20]);
+    assert!(tui.wait_for_output("Custom endpoint", Duration::from_secs(3)));
+    tui.write_input(b"\r");
     assert!(
         tui.wait_for_output("fixture-chat", Duration::from_secs(5)),
         "{}",
@@ -4304,7 +4306,7 @@ fn tui_attention_alerts_are_opt_in_generic_focus_aware_and_restore_reporting() {
 #[test]
 fn simulation_rejects_provider_shortcuts_in_both_acp_versions() {
     for version in [1, 2] {
-        for command in ["/logout llmsim", "/setup logout llmsim", "/setup web"] {
+        for command in ["/logout llmsim", "/setup logout llmsim", "/setup ui"] {
             let acp = run_acp_with(&["--simulate", "conversation"], command, version);
             assert!(
                 acp.assistant_text.contains("disabled in simulation"),

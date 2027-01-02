@@ -44,7 +44,7 @@ v1; [Protocol v2](#protocol-v2) lists what differs.
 | Method | Direction | Behaviour |
 |--------|-----------|-----------|
 | `initialize` | client → agent | Negotiates protocol version and advertises agent capabilities. Echoes the client's version when supported, else advertises v1. Detects the editor identity from `client_info.name` (Paseo sends `Paseo`), then `_meta` vendor keys, then `YOLOP_ACP_CLIENT`; stored per connection and rendered as the reserved `editor` context entry (`paseo/dev`, or `unknown`) in every later session. |
-| `authenticate` | client → agent | Runs an advertised agent-handled login. Yolop currently advertises browser-based ChatGPT/Codex OAuth and OpenRouter PKCE login; other API-key providers continue to use inherited environment variables or `/setup token`. |
+| `authenticate` | client → agent | Runs an advertised agent-handled login. Yolop currently advertises browser-based ChatGPT/Codex OAuth and OpenRouter PKCE login; other API-key providers continue to use inherited environment variables or local setup. |
 | `session/new` | client → agent | Builds a fresh runtime rooted at the client-supplied `cwd`; returns the everruns session id as the ACP `sessionId`. CLI `--env-context KEY=VALUE` entries apply as session defaults; the detected `editor` entry wins on its reserved key. |
 | `session/load` | client → agent | Rehydrates an existing Yolop session for the supplied `sessionId` and `cwd`, replays persisted conversation history as `session/update` notifications, and then returns success. |
 | `session/prompt` | client → agent | Runs one turn, or executes a recognised `/command`; streams `session/update`s, and resolves a `stopReason`. |
@@ -67,18 +67,31 @@ Yolop uses ACP's standard session configuration mechanism for model selection. `
 The `model` option serves the user's model list (see
 [`model-list.md`](./model-list.md)), not every model every credentialed provider
 advertises: an editor's model menu holds the handful a user switches between.
-Entries whose provider is not currently usable are filtered out, so a stale
-preference is never presented as a connected model, and an option value is
-`provider:model` so selecting one switches both. If the preferred provider is unusable,
-ACP starts with another usable provider and falls back to local `llmsim` when
-none is connected. An explicit CLI `--provider` is a trust boundary: if that
-provider is unavailable, ACP starts on local `llmsim` rather than silently
-sending prompts to a different hosted provider. The client may still offer
-other connected providers for explicit selection. Session creation therefore
-never fails only because a provider lost its credentials, while one-shot print
+The picker keeps explicit favorites, saved defaults and the session model
+when credentials disappear. T3 can reject a missing ID before forwarding
+even `/setup`. Mark disconnected choices as requiring sign-in and acknowledge
+their exact `provider:model` value and effort locally. Show **Connect a provider**
+or **Choose a model** while waiting for a selection. Opening setup must never
+overwrite a retained model with the internal placeholder. No prompt
+may start paid work on a different account solely because a credential went
+missing. Explicit simulator launches keep their scripted behavior. Print
 mode remains fail-fast.
 
-Clients change either option with `session/set_config_option`. Yolop validates the selected provider, model, and reasoning effort, applies the change only to that live ACP session, and returns the complete refreshed `configOptions` list. After authentication, a `/setup` command, or a conversational model tool changes provider connectivity or selection, Yolop also pushes ACP's standard `config_option_update` to every affected open session. A background watcher re-reads `settings.toml` every second, so an edit from another yolop process or by hand pushes fresh `config_option_update`s to each open session whose options changed. Invalid option IDs and unsupported values return ACP `InvalidParams`.
+When reopening a session without explicit provider or model flags, restore a
+saved model override and its supported effort if the connected menu entry
+still matches its dedicated driver and model. Shared OpenAI-compatible
+driver identities cannot identify the intended endpoint on their own.
+When a saved override has lost its credentials, allow its registered driver
+identity without credentials only during resume validation and model sync.
+This lets the first load return commands so Paseo can reapply its picker
+before sending a prompt. Never replay a failed prompt automatically.
+
+Clients change either option with `session/set_config_option`. Yolop checks the provider name, model syntax and reasoning effort locally,
+updates only the live session and returns the complete `configOptions` list.
+Paseo can reapply a saved selection before it shows any commands. ACP
+startup and picker changes must never query a provider catalog. A gateway
+can route a model it omits from discovery. Local commands remain usable
+even when inference fails. Explicit search and setup can still use discovery. After authentication, a `/setup` command, or a conversational model tool changes provider connectivity or selection, Yolop also pushes ACP's standard `config_option_update` to every affected open session. A background watcher re-reads `settings.toml` every second, so an edit from another yolop process or by hand pushes fresh `config_option_update`s to each open session whose options changed. Invalid option IDs and unsupported values return ACP `InvalidParams`.
 The watcher compares against the options actually sent to the client, so edits
 immediately after a new/load response remain visible even before its first poll.
 When the process was launched with `--profile`, that profile supplies the
@@ -86,23 +99,36 @@ initial model before any live ACP selection.
 
 ### Authentication
 
+Both versions advertise `auth.status` and answer `auth/status` immediately
+after initialization, even before a session exists. The local settings watcher
+emits `auth/status_update` on a changed snapshot. Only built-in provider
+labels and active flags are shared. Credentials are never sent or probed.
+Configured credentials do not guarantee inference access. A missing credential
+leaves session creation, history and local commands available.
+
+Offer terminal login only for v1 `clientCapabilities.auth.terminal: true`
+or v2 `capabilities.auth.terminal: {}`. Ordinary terminal execution support
+does not imply interactive authentication. The editor appends `login` or
+`login codex` to its launch command in a separate terminal. These methods
+reject protocol login calls. Exit zero signals success. A new connection
+or a new session on the same connection picks up the saved default unless
+the launch pins a provider or model.
+
 `initialize.authMethods` advertises `codex_browser` and `openrouter_browser`,
 agent-handled methods that open a browser OAuth flow. Codex stores refreshable
 ChatGPT credentials in Yolop settings; OpenRouter exchanges the PKCE code for a
 user-controlled API key stored as `tokens.openrouter`. `authenticate` rejects
 unknown method ids. A successful login refreshes open sessions' model options,
 so clients can expose the newly connected provider's models without restarting
-the ACP process. Stable ACP does not define secure API-key entry; remaining
-key-based providers stay connectable only through the agent process
-environment. Yolop rejects `/setup token` over ACP without echoing or persisting
-the supplied value. Plain `/setup` and `/setup login` run the active provider's
-advertised login, or ask the user to choose a method when the active provider
-has none. This gives failed Codex and OpenRouter sessions an in-conversation
-recovery path even when the client does not expose its own authentication
-control. `/setup login <provider>` accepts the provider name (`codex`,
+the ACP process. Key-based providers can use the terminal picker, local setup
+page or environment. Yolop rejects `/setup token` over ACP without echoing or persisting
+the supplied value. Plain `/setup` opens the local settings page regardless of
+the active provider. Only explicit login commands can start authentication.
+`/setup login` uses the advertised method for the active provider when available.
+`/setup login <provider>` accepts the provider name (`codex`,
 `openrouter`) for its browser method. `/setup login codex --device` runs the
 Codex device-code sign-in and posts the verification URL and code into the
-chat; it is the only ACP path to the Codex client route when the default
+chat. It reaches the Codex client route when the default
 browser sign-in uses the open-source route ([ChatGPT sign-in](chatgpt-sign-in.md)),
 so the "access enforcement rejected" hint names it. It is a slash command, not
 an advertised `authenticate` method, because `authenticate` has nowhere to show
@@ -113,31 +139,38 @@ reauthentication.
 
 ### Local setup page (on by default)
 
-Use `/setup web` to request the loopback page explicitly. The editor gets the
-link before the browser launch. The protocol still accepts `local_setup_page`.
-The terminal and `yolop setup web` share the page. An invalid form must not
-persist a partial credential, endpoint or selection. Saving credentials alone
-does not test inference.
+In an editor, `/setup` and `/setup ui` post the private loopback link,
+attempt a browser launch and return control to the conversation. A background
+watcher handles completion. The separate protocol `authenticate` request for
+`local_setup_page` waits for the user. With web setup disabled, show the
+shell command `yolop setup ui` without starting a provider login.
+
+The setup link ends in 33 random ASCII letters and digits so editor link
+detectors include the full token. No usable connection opens onboarding.
+Choose ChatGPT, OpenRouter, a key or a local server. Browser and device flows
+keep results in memory until the matching form is confirmed. Cancellation,
+expiry and a superseding login drop the pending result. A rejected form must
+leave credentials, endpoint and selection intact. Saving does not test inference.
+
+Returning users see the default and connected providers. Adding a provider
+preserves the default unless explicitly changed. Favorite edits persist
+immediately. Catalog search is explicit and provides an Add action per result.
+The first provider save notifies clients immediately and returns the browser to
+Settings. The CLI keeps serving until Done or timeout. Testing a model is a separate, potentially billable action.
+The process remembers the most recent failed provider and model for recovery
+guidance without saving raw errors or conversation contents.
 
 `/provider`, `/login`, `/logout` and `/model` are local commands in both
-protocol versions. A named logout clears only that provider. The protocol's
-global logout covers both browser logins. Environment credentials remain.
+protocol versions. A named logout clears only that provider. Protocol logout clears the
+active default provider's stored credential. Environment credentials remain.
 
 With `--simulate`, the server advertises no authentication methods, never
 starts setup, and rejects provider and model commands so a rehearsal cannot
 change stored credentials through ACP authentication or chat shortcuts.
 
-Stable ACP has no secure input surface: the client owns every field, and the
-only agent-initiated ask is a permission request, a fixed option list that
-Yolop does not use.
-Providers that need an API key, a base URL, or a custom model spec therefore
-have no in-conversation path. What ACP does have is agent-handled
-authentication, where `authenticate` hands control to the agent for an
-out-of-band flow. The `acp-setup-page` feature generalises that past OAuth.
-
-It is on by default (owner decision, 2026-12-16): without it an editor user
-with no key in the agent's environment cannot connect an API-key provider at
-all. Turn it off with `yolop --acp --no-acp-setup-page` for one run, or with
+The local setup page supports clients without terminal login and providers
+that need a base URL or custom model. It is on by default.
+Turn it off with `yolop --acp --no-acp-setup-page` for one run, or with
 `acp_setup_page = false` (through `yolop config set`, see
 `knowledge/specs/configuration.md`) for every launch. The setting is what matters
 in practice: the editor owns the spawn arguments, so a flag means editing the
@@ -150,25 +183,26 @@ advertised.
   `http://127.0.0.1:<port>/setup?t=<token>`, and resolves once the form is
   submitted, so the client's own authenticating state tracks the real flow.
 - The form writes provider, API key, base URL, and model into the same settings
-  the TUI overlay writes, then makes that provider the default. The credential
+  the TUI overlay writes. First setup selects the provider. The credential
   goes over loopback into the settings store, never through the ACP transcript
-  or the session log. A submission that leaves the provider still unusable keeps
-  what it wrote but does not become the default: the form says what is missing,
+  or the session log. An invalid submission leaves settings intact. The form says what is missing,
   judged by the same predicate that builds the ACP model list.
-- Plain `/setup` and `/setup login` fall back to this method when the active
-  provider advertises no browser login of its own, and `/setup token` points at
-  it instead of at the environment.
+- Local setup and OAuth callbacks share the same self-contained browser
+  layout and repository logo. Receiving a provider authorization code does
+  not establish a saved connection. Return to setup to confirm the save.
 - Trust boundary, matching the OAuth callback listeners in `src/auth/`: loopback
   bind only, an unguessable per-page token, a `Host` check so a hostile page
-  cannot drive it by DNS rebinding, and teardown once a provider is saved or
-  after ten minutes.
+  cannot drive it by DNS rebinding, and teardown on Done or the
+  ten-minute deadline.
 
-When no provider is connected at all, `session/new` also posts the page URL as
-an `agent_message_chunk`. Without it, a client with no key in its environment
-gets a silently `llmsim`-only session and no way to fix it from the editor.
-Environment-provided keys count as connected, so a configured host is never
-nagged. When the page saves, open sessions receive `config_option_update` with
-the newly usable models.
+With no usable provider, a new or resumed session offers setup in chat.
+A message sent during setup remains an in-memory draft for the open session.
+It bypasses model execution, including v2 native admission. Only the most
+recent unsent message is retained. Closing the session discards it.
+Saving a provider refreshes the picker and activates the model in sessions
+waiting for setup. Existing working selections stay put. The user sends
+the draft once with `/send`, or replaces it with a new message. A completed
+or failed turn is never queued for resubmission.
 
 The gate is runtime rather than a Cargo feature on purpose. The page adds no
 dependencies, so a compile-time gate would buy nothing but would keep it out of
@@ -287,8 +321,8 @@ can activate the skill.
 
 ACP v1 command input only standardises an unstructured `input.hint`. yolop also
 adds compatible extension metadata under `_meta["yolop.dev/command"]` so richer
-clients can render command argument suggestions (for example `/setup login`,
-`/setup status`, `/setup provider openai`, or `/setup effort high`). Standard clients ignore
+clients can render command argument suggestions (for example `/setup ui`,
+`/setup status`, or `/setup help`). Standard clients ignore
 this metadata and still see the command name, description, and hint. After a
 system command runs, yolop re-emits `available_commands_update` so clients can
 refresh any state-sensitive command UI.
@@ -390,7 +424,7 @@ mapping requests onto the shared helpers and a `Link` translating each v1
 | Area | v2 behaviour |
 |------|-------------|
 | `initialize` | Returns `protocolVersion: 2`, `info`, and `capabilities.session` (prompt `image` and `embeddedContext`; MCP `stdio` and `http`; `delete`; `systemPrompt` with `override`). Auth methods carry `methodId` and `type: "agent"`. The client's `info.name` feeds editor detection. |
-| `auth/login`, `auth/logout` | Login runs the same browser flows as v1 `authenticate`. Logout forgets the Codex grant and the stored OpenRouter key; keys from the environment stay. |
+| `auth/login`, `auth/logout` | Login runs the same browser flows as v1 `authenticate`. Like v1 `logout`, logout clears the active default credential and preserves other providers. |
 | `session/new` | Returns the session id, `configOptions` (model, reasoning effort, `mode`) and `availableCommands`. No `modes`. An optional `systemPrompt` (text only) is appended to yolop's prompt as "Client instructions", or replaces it in `override` mode; profile instructions, tools, approvals and workspace context stay either way. |
 | `session/list` | Saved sessions with a recorded absolute workspace, newest first, filtered by `cwd` when given. No paging. |
 | `session/resume` | Rehydrates like v1 `session/load`. `replayFrom: {type: "start"}` replays history first; any other cursor is `-32602`. Replay ends with `replay_complete`, followed by a current-state `state_update` before the response, which carries `configOptions` and `availableCommands`. `systemPrompt` applies as on `session/new`; yolop does not store it, so a client resends it. |
