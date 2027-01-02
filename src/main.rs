@@ -21,6 +21,7 @@ mod simulation;
 mod tui;
 mod utils;
 mod version;
+mod web;
 
 #[cfg(test)]
 mod testing;
@@ -264,6 +265,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Connect a provider interactively, with hidden key entry or device sign-in.
+    #[command(
+        after_help = "Examples:\n  Choose a provider:\n    yolop login\n  Enter an Anthropic API key:\n    yolop login anthropic"
+    )]
+    Login { provider: Option<String> },
     /// Print version information.
     #[command(after_help = "Examples:\n  Print the version and build details:\n    yolop version")]
     Version,
@@ -1122,7 +1128,10 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
     }
 
     if let Some(command) = cli.command {
-        return run_command(command).await;
+        if matches!(command, Commands::Login { .. }) {
+            anyhow::ensure!(!cli.simulation.enabled(), "login is disabled in simulation");
+        }
+        return run_command(command, cli.profile.as_deref()).await;
     }
 
     // Fall back to an unwritable scratch path when no platform config dir
@@ -1150,19 +1159,18 @@ async fn async_main(crash_reporter: &crash_report::CrashReporter) -> Result<()> 
         eprintln!("yolop: profile `{name}` loaded from {}", path.display());
     }
     let provider_was_explicit = cli.provider.is_some() || cli.model.is_some();
-    let (mut provider, mut notes) = pick_provider(&cli, &settings)?;
+    let (provider, notes) = pick_provider(&cli, &settings)?;
     ensure_provider_is_built_in(&provider)?;
-    let snapshot = settings.snapshot();
-    let (reconciled, catalog_notes) =
-        capabilities::model_discovery::reconcile_provider_with_catalog(
-            provider,
-            &snapshot,
+    // Startup must leave local recovery controls reachable, even offline.
+    // Only an explicit print request needs validation before session creation.
+    if !cli.acp && cli.print.is_some() && cli.model.is_some() {
+        capabilities::model_discovery::check_print_model(
+            &provider,
+            &settings.snapshot(),
             &settings,
-            cli.model.is_some(),
         )
         .await?;
-    provider = reconciled;
-    notes.extend(catalog_notes);
+    }
     for note in notes {
         eprintln!("yolop: {note}");
     }
@@ -1848,8 +1856,19 @@ fn parse_mcp_auth_mode(value: &str) -> Result<everruns_core::McpServerAuthMode> 
     crate::config::mcp::parse_mcp_auth(value).map_err(anyhow::Error::msg)
 }
 
-async fn run_command(command: Commands) -> Result<()> {
+async fn run_command(command: Commands, profile: Option<&str>) -> Result<()> {
     match command {
+        Commands::Login { provider } => {
+            let path = config::default_settings_path()
+                .ok_or_else(|| anyhow::anyhow!("No settings directory available"))?;
+            let settings = match profile {
+                Some(name) => SettingsStore::open_with_profile(path, name)?,
+                None => SettingsStore::open(path),
+            };
+            capabilities::setup_cli::SetupCliCapability::detached(Arc::new(settings))
+                .terminal_login(provider)
+                .await
+        }
         Commands::Version => {
             println!("{}", version::VERSION_LINE);
             Ok(())
@@ -3304,7 +3323,7 @@ mod tests {
             cwd.path().to_str().unwrap(),
         ])
         .expect("MCP connection verification must be available from the CLI");
-        let error = run_command(cli.command.expect("MCP command"))
+        let error = run_command(cli.command.expect("MCP command"), None)
             .await
             .expect_err("a missing server is not a working connection");
         assert!(error.to_string().contains("was not found"), "{error:#}");

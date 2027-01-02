@@ -30,7 +30,7 @@ pub struct SessionHost {
     pub engine: Engine,
     pub profile: super::engine_hosting::YolopHosting,
     pub(crate) files: Arc<dyn SessionFileSystem>,
-    selection: Arc<std::sync::RwLock<super::ProviderChoice>>,
+    provider_store: Arc<super::YolopProviderStore>,
     default_model: everruns_contracts::model_spec::ModelSpec,
     events: Arc<JsonlEventEmitter>,
     refresh: tokio::sync::Mutex<()>,
@@ -64,11 +64,11 @@ impl Drop for SessionHost {
 }
 
 impl SessionHost {
-    pub fn new(
+    pub(super) fn new(
         engine: Engine,
         profile: super::engine_hosting::YolopHosting,
         files: Arc<dyn SessionFileSystem>,
-        selection: Arc<std::sync::RwLock<super::ProviderChoice>>,
+        provider_store: Arc<super::YolopProviderStore>,
         default_model: everruns_contracts::model_spec::ModelSpec,
         events: Arc<JsonlEventEmitter>,
         registered: std::collections::HashSet<String>,
@@ -76,7 +76,7 @@ impl SessionHost {
         Arc::new(Self {
             engine,
             files,
-            selection,
+            provider_store,
             default_model,
             events,
             profile,
@@ -243,7 +243,8 @@ impl SessionHost {
             return Ok(());
         }
         let selection = self
-            .selection
+            .provider_store
+            .provider
             .read()
             .expect("provider lock poisoned")
             .clone();
@@ -278,6 +279,11 @@ impl SessionHost {
                 .set_reasoning_effort(effort)
                 .await?;
         }
+        self.provider_store
+            .resume_driver
+            .write()
+            .expect("resume driver lock poisoned")
+            .take();
         Ok(())
     }
 
@@ -1133,7 +1139,7 @@ mod tests {
         );
         if let ProviderChoice::OpenRouter {
             reasoning_effort, ..
-        } = &mut *runtime.selection.write().unwrap()
+        } = &mut *runtime.provider_store.provider.write().unwrap()
         {
             *reasoning_effort = Some("high".into());
         }

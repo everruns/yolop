@@ -9,7 +9,7 @@ use crate::config::SettingsStore;
 use crate::control::{
     CliCapability, ControlCapability, ControlRequest, ControlResponse, ControlRoute,
 };
-use crate::runtime::{Provider, SUPPORTED_PROVIDERS};
+use crate::runtime::{Provider, SETUP_PROVIDERS};
 use crate::tui::host_ui::{HostUi, UiCommand};
 use everruns_core::{Capability, CapabilityStatus, ToolExecutionResult};
 use std::io::{IsTerminal, Write};
@@ -69,7 +69,7 @@ impl SetupCliCapability {
     fn command() -> Command {
         Command::new(SETUP_CONTROL_ROUTE)
             .about("Set up provider authentication")
-            .subcommand(Command::new("web").about("Open local provider and model settings in a browser").after_help("Examples:\n  Open the setup page:\n    yolop setup web"))
+            .subcommand(Command::new("ui").about("Open local provider and model settings in a browser").after_help("Examples:\n  Open the setup page:\n    yolop setup ui"))
             .after_help("Examples:\n  Replace an expired OpenAI credential:\n    yolop setup reauthenticate openai\n\n  Authenticate Codex using its device-code flow:\n    yolop setup login codex --device")
             .subcommand(
                 Command::new("status")
@@ -127,7 +127,7 @@ impl SetupCliCapability {
     fn action(matches: &ArgMatches) -> anyhow::Result<SetupAction> {
         Ok(match matches.subcommand() {
             None => SetupAction::Guided,
-            Some(("web", _)) => SetupAction::Web,
+            Some(("ui", _)) => SetupAction::Web,
             Some(("status", _)) => SetupAction::Status,
             Some(("login", matches)) => SetupAction::Login {
                 provider: matches
@@ -202,7 +202,7 @@ impl SetupCliCapability {
                 snapshot.approval_mode
             ),
         ];
-        for provider in SUPPORTED_PROVIDERS {
+        for provider in SETUP_PROVIDERS {
             let stored = if *provider == "codex" {
                 snapshot.has_codex_auth()
             } else {
@@ -215,6 +215,45 @@ impl SetupCliCapability {
             ));
         }
         ToolExecutionResult::Success(json!({ "message": lines.join("\n") }))
+    }
+
+    pub(crate) async fn terminal_login(&self, provider: Option<String>) -> anyhow::Result<()> {
+        let providers: Vec<_> = SETUP_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|p| !matches!(*p, "local" | "custom" | "ollama"))
+            .collect();
+        let name = match provider {
+            Some(name) => name,
+            None => {
+                println!("Connect a provider");
+                for (index, provider) in providers.iter().enumerate() {
+                    println!("  {}. {provider}", index + 1);
+                }
+                let input = prompt_for_value("login", "Provider name or number")
+                    .map_err(anyhow::Error::msg)?;
+                input
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| providers.get(i))
+                    .map(|p| p.to_string())
+                    .unwrap_or(input)
+            }
+        };
+        let name = name.trim().to_lowercase();
+        anyhow::ensure!(
+            providers.contains(&name.as_str()),
+            "Choose a login provider from {}",
+            providers.join(", ")
+        );
+        let response = ControlResponse::from_tool_result(
+            self.detached_login(&name, name == "codex", None).await,
+        );
+        let message = self.render_control(&Value::Null, &response);
+        anyhow::ensure!(response.ok, "{message}");
+        println!("{message}");
+        Ok(())
     }
 
     /// Terminal-native login for headless `yolop setup login <provider>`.
@@ -234,7 +273,7 @@ impl SetupCliCapability {
         let Some(provider) = Provider::from_name(&normalized) else {
             return ToolExecutionResult::tool_error(format!(
                 "unknown provider '{provider_raw}'. Supported providers: {}",
-                SUPPORTED_PROVIDERS.join(", ")
+                SETUP_PROVIDERS.join(", ")
             ));
         };
         let name = provider.as_str();
@@ -572,19 +611,53 @@ fn prompt_for_value(provider: &str, label: &str) -> Result<String, String> {
     Ok(value)
 }
 
+fn read_hidden_key(provider: &str) -> std::io::Result<String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+            println!();
+        }
+    }
+    enable_raw_mode()?;
+    let _restore = Restore;
+    // Disable echo before announcing that the prompt is ready.
+    print!("Enter API key for {provider}: ");
+    std::io::stdout().flush()?;
+    let mut input = String::new();
+    loop {
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => return Ok(input),
+            KeyCode::Esc => break,
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => input.push(c),
+            _ => {}
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "login cancelled",
+    ))
+}
+
 fn prompt_for_api_key(provider: &str) -> Result<String, String> {
     if !std::io::stdin().is_terminal() {
         return Err(format!(
             "no API key provided for {provider}; pass --api-key <key> or run interactively"
         ));
     }
-    print!("Enter API key for {provider}: ");
-    std::io::stdout()
-        .flush()
-        .map_err(|err| format!("failed to prompt for {provider} API key: {err}"))?;
-    let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
+    let input = read_hidden_key(provider)
         .map_err(|err| format!("failed to read {provider} API key: {err}"))?;
     let trimmed = input.trim().to_string();
     if trimmed.is_empty() {
@@ -657,7 +730,7 @@ impl ControlCapability for SetupCliCapability {
             SetupAction::Web => {
                 let Some(settings) = &self.settings else {
                     return ToolExecutionResult::tool_error(
-                        "Use /setup web in the running session.",
+                        "Use /setup ui in the running session.",
                     );
                 };
                 let page = crate::editor::acp::setup_page::SetupPageService::new(settings.clone());
@@ -668,7 +741,7 @@ impl ControlCapability for SetupCliCapability {
                     }
                     Err(err) => return ToolExecutionResult::tool_error(err.to_string()),
                 }
-                match page.wait().await {
+                match page.wait_closed().await {
                     Ok(message) => ToolExecutionResult::Success(json!({"message":message})),
                     Err(err) => ToolExecutionResult::tool_error(err.to_string()),
                 }
@@ -685,7 +758,7 @@ impl ControlCapability for SetupCliCapability {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
                             ToolExecutionResult::Success(json!({ "message": format!(
-                                "{message}\n\nRun `yolop setup login <provider>` to authenticate."
+                                "{message}\n\nOpen settings with `yolop setup ui` or run `yolop setup login <provider>` to authenticate."
                             ) }))
                         }
                         other => other,
@@ -768,7 +841,7 @@ mod tests {
     #[test]
     fn bare_setup_opens_guided_setup_and_status_reports_status() {
         assert_eq!(parse(&["setup"]), SetupAction::Guided);
-        assert_eq!(parse(&["setup", "web"]), SetupAction::Web);
+        assert_eq!(parse(&["setup", "ui"]), SetupAction::Web);
         assert_eq!(parse(&["setup", "status"]), SetupAction::Status);
     }
 

@@ -57,13 +57,14 @@ Keys are addressed the way a human would name them:
 `default_provider` is persisted under that name on disk; the legacy `provider`
 key is still read (and accepted as an alias) so pre-rename settings files keep
 working. Model preferences are provider-scoped; a disconnected provider's
-preference is never treated as a usable active model. At startup and on `/setup provider`
-switches, yolop may also query the provider's models API when credentials
-exist. Before a turn is checkpointed or sent, Yolop validates the selected model
-against that API when available. Successful checks are cached by provider,
-model, endpoint and authentication identity. Unavailable models fail
-without persisting the ask, so the user can select an advertised model and
-submit the same turn. OpenAI-compatible endpoints with a base URL use their
+preference is never treated as a usable active model. Startup and provider-only
+switches resolve the configured model locally. Discovery must never silently
+replace it. OpenRouter can route models omitted from its public catalog, so
+its catalog is for browsing and search only. Inference determines access.
+Other providers with authoritative catalogs retain explicit selection checks
+and terminal turn preflight. Successful preflight checks are cached by
+provider, model, endpoint and authentication identity. OpenAI-compatible
+endpoints with a base URL use their
 `GET /models` fallback when the driver declines discovery. Providers without a
 driver catalog or a compatible models endpoint continue without preflight.
 
@@ -71,6 +72,16 @@ Meta Model API is a first-class `meta` provider backed by `everruns-meta`, not a
 generic compatible endpoint. It reads `MODEL_API_KEY`, defaults to
 `muse-spark-1.3`, and exposes both the standard and
 `muse-spark-1.3-contributor` published profiles.
+
+### Browser settings
+
+The local setup page offers hand-designed editors for specific tasks. Agent
+groups approval guidance, worktrees and continuation limits. It writes only
+changed values in the active profile, or globally when no profile is active.
+Reset in a profile restores inheritance. App groups the global theme, speed,
+attribution, background wake and ACP setup preferences. A save validates the
+whole group, rejects a stale revision and patches its owning TOML table in
+one write. The page accepts no arbitrary keys or raw configuration text.
 
 ### Top-level config command
 
@@ -274,10 +285,14 @@ attached model commands and adjacent configuration surfaces.
 
 Configuration is distinct from the neighbouring personalization surfaces:
 durable preferences are **memory**, behavioral rules are **hooks**, and
-guided provider setup is **`/setup`**. The TUI and ACP clients own
+guided provider setup is **`/setup`**. The TUI opens a native menu and ACP
+opens the local browser page. Both start with connection methods when empty
+and provider management when configured. Provider rows lead to authentication
+or disconnection without memorizing names. The terminal keeps `/provider` as
+a shortcut to its full list. The TUI and ACP clients own
 `/login` because sign-in needs a secure input surface. Both offer
-`/setup web` and model menu edits through `/model`. From a shell, use
-`yolop setup web` or the `setup` and `config` subcommands.
+`/setup ui` and model menu edits through `/model`. From a shell, use
+`yolop setup ui` or the `setup` and `config` subcommands.
 
 A saved default of `local` cannot run while inference is suspended.
 Interactive and ACP startup use the offline simulator with a notice so the

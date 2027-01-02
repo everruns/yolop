@@ -54,6 +54,9 @@ jobs:
               - '**/Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+              - 'scripts/provider_smoke.py'
+              - 'scripts/chatgpt_smoke.py'
+              - 'scripts/interaction_lab.py'
               - '**/build.rs'
               - '.github/workflows/ci.yml'
             eval-rust:
@@ -61,6 +64,7 @@ jobs:
               - 'evals/lsp_integration/**'
               - '.github/workflows/ci.yml'
             docs:
+              - '.github/workflows/interaction.yml'
               - '**/*.md'
               # The same job validates the release metadata: publish order and
               # the release workflow's build matrices. Those guards are worthless
@@ -281,6 +285,15 @@ jobs:
 
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Verify terminal onboarding and recovery after logout
+        run: python3 scripts/interaction_lab.py --out "$RUNNER_TEMP/provider-journeys" --hosts fullscreen light inline --cases first recover
+
+      - name: Verify local controls and model delivery across provider failures
+        run: python3 scripts/provider_smoke.py
+
+      - name: Verify ChatGPT and Codex requests, recovery and tool execution
+        run: python3 scripts/chatgpt_smoke.py
 
       - name: Unit and integration tests with coverage
         # The live provider tests skip themselves here (no API keys and

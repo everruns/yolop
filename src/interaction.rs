@@ -78,7 +78,7 @@ impl Recovery {
                 "OpenRouter authentication failed. Run `/setup` to sign in again, or choose another connected model."
             }
             Self::Configure => {
-                "AI provider authentication failed. API keys cannot be entered securely over ACP. Use `/setup web` if enabled, or update the agent environment and restart."
+                "AI provider authentication failed. API keys cannot be entered securely over ACP. Use `/setup ui` if enabled, or update the agent environment and restart."
             }
         }
     }

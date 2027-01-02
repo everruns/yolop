@@ -4,7 +4,7 @@
 use crate::config::service::ConfigService;
 use crate::config::{ApprovalMode, SettingsStore};
 use crate::exec::tools::{BashTool, Workspace};
-use crate::runtime::{Provider, ProviderChoice, SUPPORTED_PROVIDERS, resolve_for_settings};
+use crate::runtime::{Provider, ProviderChoice, SETUP_PROVIDERS, resolve_for_settings};
 use async_trait::async_trait;
 use chrono::Local;
 use everruns_core::command::{
@@ -801,7 +801,7 @@ impl Capability for ModelsCapability {
     fn commands(&self) -> Vec<CommandDescriptor> {
         let mut commands = vec![CommandDescriptor {
             name: "setup".into(),
-            description: "Configure providers or open /setup web.".into(),
+            description: "Manage providers and models.".into(),
             source: CommandSource::System,
             args: vec![setup_command_arg()],
         }];
@@ -817,7 +817,7 @@ impl Capability for ModelsCapability {
                     name: "provider".into(),
                     description: "Provider name".into(),
                     required: false,
-                    suggestions: SUPPORTED_PROVIDERS.iter().map(|p| p.to_string()).collect(),
+                    suggestions: SETUP_PROVIDERS.iter().map(|p| p.to_string()).collect(),
                 }],
             });
         }
@@ -855,7 +855,13 @@ impl Capability for ModelsCapability {
         let action = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().trim();
         match action {
-            "providers" | "logout" | "menu" => Ok(controller.manage(action,rest).await),
+            "help" | "--help" | "-h" => Ok(CommandResult {
+                success: true,
+                message: SETUP_HELP.into(),
+                error_code: None,
+                error_fields: None,
+            }),
+            "providers" | "logout" | "menu" => Ok(controller.manage(action, rest).await),
             "provider" => controller.change_provider_and_persist(rest).await,
             "model" => controller.change_model_and_persist(rest).await,
             "effort" => controller.change_effort(rest).await,
@@ -864,7 +870,7 @@ impl Capability for ModelsCapability {
             "attribution" => controller.change_attribution(rest),
             "approval" => controller.change_approval(rest),
             _ => Ok(failed_result(
-                "usage: /setup [web | login | logout | status], provider <name> [model], token <provider> <value|clear>, url <provider> <base-url|clear>, model <id> [reasoning-effort], effort <reasoning-effort>, attribution <on|off>, approval <protective|normal|off>".to_string(),
+                "Unknown setup action. Use /setup help for commands.".to_string(),
             )),
         }
     }
@@ -880,52 +886,32 @@ impl Capability for ModelsCapability {
 /// tags once, so tags here would render twice.
 pub(crate) const MODELS_PROMPT: &str = "Configure models through `yolop model ...` and \n    `yolop setup ...` or `/model`, `/setup`, `/effort`. Changes apply next turn. Never \n    guess IDs: run `yolop model` or `yolop setup status` first. Switch with \n    `yolop model use <target>` (label, id, or provider/model with optional `:effort`); \n    authenticate or reset through `yolop setup login|reauthenticate <provider>`.";
 
-fn setup_command_arg() -> CommandArg {
-    let mut suggestions = vec![
-        "web".into(),
-        "login".into(),
-        "logout".into(),
-        "status".to_string(),
-        "model".to_string(),
-        "attribution on".to_string(),
-        "attribution off".to_string(),
-        "approval protective".to_string(),
-        "approval normal".to_string(),
-        "approval off".to_string(),
-    ];
-    suggestions.extend(
-        Provider::token_provider_names()
-            .into_iter()
-            .flat_map(|provider| {
-                [
-                    format!("token {provider} "),
-                    format!("token {provider} clear"),
-                ]
-            }),
-    );
-    suggestions.extend(
-        Provider::base_url_provider_names()
-            .into_iter()
-            .flat_map(|provider| [format!("url {provider} "), format!("url {provider} clear")]),
-    );
-    suggestions.extend(
-        SUPPORTED_PROVIDERS
-            .iter()
-            .map(|provider| format!("provider {provider}")),
-    );
-    suggestions.extend(
-        SUPPORTED_PROVIDERS
-            .iter()
-            .flat_map(|provider| ProviderChoice::model_suggestions_for_provider(provider))
-            .copied()
-            .map(|model| format!("model {model}")),
-    );
+const SETUP_HELP: &str = "Run /setup for the terminal picker or the editor’s local settings page.
+ /setup ui     Open the browser from either surface
+ /setup status Check current settings
+ /provider     Inspect connections or choose a provider
+ /model        Choose a model or manage favorites
+ /effort high  Change reasoning effort
 
+Choose a provider to sign in, replace a key, use a device code or disconnect.
+
+Advanced /setup actions
+ providers, provider <name> [model], model <id> [effort], effort <level>
+ menu [list|search|add|move|remove|test] (test may cost money)
+ login [provider], reauthenticate <provider>, logout [provider]
+ url <provider> <base-url|clear>, token <provider> <value|clear> (terminal only)
+ approval <protective|normal|off>, attribution <on|off>
+Keep API keys out of chat. Use the local settings page.";
+
+fn setup_command_arg() -> CommandArg {
     CommandArg {
-        name: "action".to_string(),
-        description: "web | login | logout | status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>".to_string(),
+        name: "action".into(),
+        description: "ui | status | help".into(),
         required: false,
-        suggestions,
+        suggestions: ["ui", "status", "help"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
     }
 }
 
@@ -966,10 +952,14 @@ impl SetupController {
             _ => {
                 let settings = self.settings.snapshot();
                 let mut rows = vec![format!(
-                    "Current: {}. /provider <name> · /login <name> · /logout <name> · /setup web",
-                    current.provider_name()
+                    "Current: {}. Use /setup to manage providers and credentials.",
+                    if matches!(current, ProviderChoice::Sim) {
+                        "none"
+                    } else {
+                        current.provider_name()
+                    }
                 )];
-                for name in SUPPORTED_PROVIDERS {
+                for name in SETUP_PROVIDERS {
                     let state = if *name == "local" {
                         "inference suspended"
                     } else if super::model_discovery::provider_is_usable(&settings, name) {
@@ -1031,8 +1021,16 @@ impl SetupController {
             success: true,
             message: format!(
                 "setup: provider={} model={} saved={saved} attribution={} approval={} stored tokens={stored_label} env keys present={}",
-                current.provider_name(),
-                current.label(),
+                if matches!(current, ProviderChoice::Sim) {
+                    "none"
+                } else {
+                    current.provider_name()
+                },
+                if matches!(current, ProviderChoice::Sim) {
+                    "none".to_string()
+                } else {
+                    current.label()
+                },
                 on_off(snapshot.attribution_enabled()),
                 snapshot.approval_mode(),
                 env_credential_present()
@@ -1072,7 +1070,7 @@ impl SetupController {
         if name.is_empty() {
             return Ok(failed_result(format!(
                 "setup provider failed: choose one of {}",
-                SUPPORTED_PROVIDERS.join(", ")
+                SETUP_PROVIDERS.join(", ")
             )));
         }
 
@@ -1092,25 +1090,10 @@ impl SetupController {
                 Err(err) => return Ok(failed_result(format!("setup provider failed: {err}"))),
             }
         };
-        let next = if model_spec.is_empty() {
-            if let Err(err) = crate::ensure_provider_is_built_in(&next) {
-                return Ok(failed_result(err.to_string()));
-            }
-            match super::model_discovery::reconcile_provider_with_catalog(
-                next,
-                &snapshot,
-                &self.settings,
-                false,
-            )
-            .await
-            {
-                Ok((choice, extra)) => {
-                    notes.extend(extra);
-                    choice
-                }
-                Err(err) => return Ok(failed_result(err.to_string())),
-            }
-        } else {
+        if let Err(err) = crate::ensure_provider_is_built_in(&next) {
+            return Ok(failed_result(err.to_string()));
+        }
+        if !model_spec.is_empty() && !next.catalog_is_advisory() {
             match super::model_discovery::validate_selection(&next, &snapshot, &self.settings).await
             {
                 Ok(true) => notes.push("catalog verified".into()),
@@ -1119,8 +1102,7 @@ impl SetupController {
                 }
                 Err(err) => return Ok(failed_result(format!("setup provider failed: {err}"))),
             }
-            next
-        };
+        }
         if next.model_id().trim().is_empty() {
             return Ok(failed_result(format!(
                 "setup provider failed: no model configured for {name}; pick one with /setup"
@@ -1196,8 +1178,7 @@ impl SetupController {
             return Ok(CommandResult {
                 success: true,
                 message: format!(
-                    "setup model: {label}; {}",
-                    self.model_suggestions_message(&current).await
+                    "setup model: {label}. Use /model for favorites or /model search <query> to browse."
                 ),
                 error_code: None,
                 error_fields: None,
@@ -1288,53 +1269,6 @@ impl SetupController {
             Ok(()) => String::new(),
             Err(err) => format!(" (warning: settings not saved: {err})"),
         }
-    }
-
-    /// Live model suggestions for the current provider, queried from its
-    /// models API; falls back to the curated static list when the provider
-    /// does not support listing (or the query fails/times out).
-    async fn model_suggestions_message(&self, current: &ProviderChoice) -> String {
-        const MODEL_SUGGESTION_LIMIT: usize = 20;
-        const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-        let discovered = tokio::time::timeout(
-            DISCOVERY_TIMEOUT,
-            super::model_discovery::discover_provider_models(
-                current,
-                &self.config.snapshot(),
-                &self.settings,
-            ),
-        )
-        .await;
-        if let Ok(Ok(Some(models))) = discovered
-            && !models.is_empty()
-        {
-            let provider = current.provider_name();
-            let ranked = super::model_ranking::rank_discovered_models(
-                provider,
-                models,
-                Some(current.model_id()),
-            );
-            let shown: Vec<&str> = ranked
-                .models
-                .iter()
-                .take(MODEL_SUGGESTION_LIMIT)
-                .map(|model| model.model_id.as_str())
-                .collect();
-            let suffix = if ranked.models.len() > MODEL_SUGGESTION_LIMIT {
-                format!(
-                    " … and {} more",
-                    ranked.models.len() - MODEL_SUGGESTION_LIMIT
-                )
-            } else {
-                String::new()
-            };
-            return format!("models from {provider} API: {}{suffix}", shown.join(", "));
-        }
-        format!(
-            "suggestions: {}",
-            ProviderChoice::model_suggestions_for_provider(current.provider_name()).join(", ")
-        )
     }
 
     async fn change_effort(&self, raw: &str) -> everruns_contracts::error::Result<CommandResult> {
@@ -1776,7 +1710,7 @@ mod tests {
     use test_support::test_controller;
 
     #[test]
-    fn setup_preserves_explicit_model_identity_and_repairs_only_implicit_defaults() {
+    fn setup_checks_explicit_custom_models_and_restores_saved_ids_locally() {
         let _guard = crate::testing::test_env::lock();
         let keys = ["CUSTOM_BASE_URL", "CUSTOM_API_KEY", "EVERRUNS_CLI_MODEL"];
         let saved: Vec<_> = keys
@@ -1796,17 +1730,21 @@ mod tests {
                 for explicit in [true, false] {
                     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
                     let base = format!("http://{}/v1", server.server_addr());
-                    let request = std::thread::spawn(move || {
-                        let request = server
-                            .recv_timeout(std::time::Duration::from_secs(10))
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(request.url(), "/v1/models");
-                        request
-                            .respond(tiny_http::Response::from_string(
-                                r#"{"data":[{"id":"available-model"}]}"#,
-                            ))
-                            .unwrap();
+                    let server = Arc::new(server);
+                    let request = explicit.then(|| {
+                        let server = server.clone();
+                        std::thread::spawn(move || {
+                            let request = server
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(request.url(), "/v1/models");
+                            request
+                                .respond(tiny_http::Response::from_string(
+                                    r#"{"data":[{"id":"available-model"}]}"#,
+                                ))
+                                .unwrap();
+                        })
                     });
                     let (controller, provider, _dir) = test_controller(ProviderChoice::Sim);
                     controller
@@ -1835,13 +1773,22 @@ mod tests {
                         assert_eq!(provider.read().unwrap().provider_name(), "llmsim");
                     } else {
                         assert!(result.success, "{}", result.message);
-                        assert_eq!(provider.read().unwrap().model_id(), "available-model");
+                        assert_eq!(provider.read().unwrap().model_id(), "missing-model");
+                        let status = controller.change_model_and_persist("").await.unwrap();
+                        assert!(
+                            status.message.contains("missing-model"),
+                            "{}",
+                            status.message
+                        );
+                        assert!(server.try_recv().unwrap().is_none());
                     }
                     assert_eq!(
                         controller.settings.snapshot().model_for("custom"),
                         Some("missing-model")
                     );
-                    request.join().unwrap();
+                    if let Some(request) = request {
+                        request.join().unwrap();
+                    }
                 }
             });
         for (key, value) in saved {

@@ -72,6 +72,24 @@ pub(crate) fn advertised_auth_methods(setup_page: bool) -> Vec<AuthMethod> {
     methods
 }
 
+// The client appends these arguments to its configured launch, including
+// --acp. Keep terminal-only IDs out of the protocol login dispatch table.
+fn terminal_methods() -> impl Iterator<Item = (&'static str, &'static str, Vec<String>)> {
+    [
+        (
+            "terminal_login",
+            "Connect a provider in the terminal",
+            vec!["login".into()],
+        ),
+        (
+            "codex_terminal",
+            "Sign in with ChatGPT using a device code",
+            vec!["login".into(), "codex".into()],
+        ),
+    ]
+    .into_iter()
+}
+
 /// Production [`RuntimeFactory`]: builds a real provider-backed runtime rooted
 /// at the client-supplied `cwd` for each `session/new`. The provider, settings,
 /// and session-log directory come from the CLI invocation and are shared
@@ -93,6 +111,44 @@ struct ConfigRuntimeFactory {
     client_identity: std::sync::Mutex<Option<EditorClientIdentity>>,
 }
 
+impl ConfigRuntimeFactory {
+    // A client can authenticate before creating its first session. Resolve
+    // the default again on the same connection, respecting pinned launches.
+    fn current_provider(&self, settings: &crate::config::Settings) -> ProviderChoice {
+        if self.provider_was_explicit || self.simulation.enabled() {
+            return self.provider.clone();
+        }
+        let name = settings
+            .default_provider
+            .as_deref()
+            .unwrap_or_else(|| ProviderChoice::from_env_or_settings(settings).provider_name());
+        // Match startup's offline recovery for suspended local inference.
+        if name == "local" {
+            return ProviderChoice::Sim;
+        }
+        if name == self.provider.provider_name() {
+            return self.provider.clone();
+        }
+        crate::runtime::resolve_for_settings(name, settings)
+            .map(|resolved| resolved.choice)
+            .unwrap_or_else(|_| self.provider.clone())
+    }
+
+    // A successful login should repair an unusable default without changing
+    // the choice of a user who is connecting an additional account.
+    fn activate_login(&self, name: &str) -> Result<()> {
+        let settings = self.settings.snapshot();
+        let current = self.current_provider(&settings);
+        if !self.provider_was_explicit
+            && (matches!(current, ProviderChoice::Sim)
+                || current.model_with_provider(&settings).is_err())
+        {
+            self.settings.set_default_provider(Some(name.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl RuntimeFactory for ConfigRuntimeFactory {
     async fn session_exists(&self, session_id: RuntimeSessionId) -> bool {
@@ -100,8 +156,52 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         crate::runtime::saved_sessions::exists(&session_dir, session_id).await
     }
 
+    fn implicit_setup(&self) -> bool {
+        !(self.simulation.enabled()
+            || self.provider_was_explicit && matches!(self.provider, ProviderChoice::Sim))
+    }
+
     fn simulation_enabled(&self) -> bool {
         self.simulation.enabled()
+    }
+
+    fn auth_status(&self) -> everruns::acp::agent_client_protocol::v1::schema::AuthStatusResponse {
+        use crate::capabilities::model_discovery::provider_is_usable;
+        use everruns::acp::agent_client_protocol::v1::schema::{
+            AuthAccount, AuthState, AuthStatusResponse,
+        };
+        if !self.implicit_setup() {
+            return AuthStatusResponse::new(AuthState::NotRequired);
+        }
+        let settings = self.settings.snapshot();
+        let provider = self.current_provider(&settings);
+        let active = provider.provider_name();
+        let keyless = |name: &str| {
+            matches!(name, "ollama" | "custom")
+                && !settings.has_token(name)
+                && !crate::runtime::Provider::from_name(name).is_some_and(|p| {
+                    p.token_env_vars()
+                        .iter()
+                        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+                })
+        };
+        let state = if active == "llmsim" || provider.model_with_provider(&settings).is_err() {
+            AuthState::Unauthenticated
+        } else if keyless(active) {
+            AuthState::NotRequired
+        } else {
+            AuthState::Authenticated
+        };
+        // Only static provider labels cross the wire. No identifiers from
+        // stored credentials, custom endpoint URLs or profile names.
+        let accounts = crate::runtime::SETUP_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|name| provider_is_usable(&settings, name))
+            .filter(|name| !keyless(name))
+            .map(|name| AuthAccount::new(name).active(name == active))
+            .collect();
+        AuthStatusResponse::new(state).accounts(accounts)
     }
 
     fn auth_methods(&self) -> Vec<AuthMethod> {
@@ -119,11 +219,13 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         match method_id {
             "codex_browser" => {
                 let auth = crate::auth::codex::sign_in_with_browser(&self.settings).await?;
-                self.settings.set_codex_auth(auth)
+                self.settings.set_codex_auth(auth)?;
+                self.activate_login("codex")
             }
             "openrouter_browser" => {
                 let key = crate::auth::openrouter::login_with_browser().await?;
-                self.settings.set_token("openrouter".to_string(), key)
+                self.settings.set_token("openrouter".to_string(), key)?;
+                self.activate_login("openrouter")
             }
             SETUP_PAGE_AUTH_METHOD if self.setup_page.is_some() => self
                 .setup_page
@@ -145,7 +247,8 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         let pending = crate::auth::codex::start_device_login(&client_id).await?;
         on_code(&pending.verification_uri, &pending.user_code);
         let auth = crate::auth::codex::complete_device_login(pending).await?;
-        self.settings.set_codex_auth(auth)
+        self.settings.set_codex_auth(auth)?;
+        self.activate_login("codex")
     }
 
     async fn logout(&self) -> Result<()> {
@@ -153,11 +256,15 @@ impl RuntimeFactory for ConfigRuntimeFactory {
             !self.simulation.enabled(),
             "authentication is disabled in simulation"
         );
-        // The two browser logins store a Codex OAuth grant and an OpenRouter
-        // key; logging out forgets both. Keys from the environment stay, since
-        // yolop never stored them.
-        for provider in ["codex", "openrouter"] {
-            crate::capabilities::setup_cli::SetupCliCapability::logout(&self.settings, provider)
+        // ACP logout has no provider parameter. Only sign out the active
+        // default, preserving other saved credentials and custom endpoints.
+        let settings = self.settings.snapshot();
+        let provider = self.current_provider(&settings);
+        let name = provider.provider_name();
+        if matches!(name, "custom" | "ollama") {
+            self.settings.clear_token(name)?;
+        } else {
+            crate::capabilities::setup_cli::SetupCliCapability::logout(&self.settings, name)
                 .await
                 .map_err(anyhow::Error::msg)?;
         }
@@ -193,10 +300,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
             return false;
         };
         match page.wait().await {
-            Ok(summary) => {
-                tracing::info!(%summary, "acp: setup page connected a provider");
-                true
-            }
+            Ok(summary) => summary.starts_with("setup: provider="),
             Err(err) => {
                 tracing::debug!(%err, "acp: setup page closed without saving");
                 false
@@ -225,7 +329,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
         );
         build_with_options(
             cwd,
-            self.provider.clone(),
+            self.current_provider(&self.settings.snapshot()),
             resume_session_id,
             self.sessions_dir.clone(),
             self.settings.clone(),
@@ -233,7 +337,7 @@ impl RuntimeFactory for ConfigRuntimeFactory {
                 simulation: self.simulation.clone(),
                 client_ui: ClientUiContext::Acp,
                 ask_user_responder: Some(ask_user),
-                acp_allow_hosted_provider_fallback: !self.provider_was_explicit,
+                acp_restore_session_model: !self.provider_was_explicit,
                 client_mcp_servers,
                 tool_observer: extras.tool_observer,
                 client_system_prompt: extras.system_prompt,
@@ -1403,7 +1507,7 @@ mod tests {
     async fn openrouter_muse_accepts_xhigh_before_discovery() {
         let sessions = tempfile::tempdir().expect("sessions tempdir");
         let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
-        settings.mock_catalog("openrouter", &["meta/muse-spark-1.3-contributor"]);
+        settings.mock_catalog("openrouter", &["other/model"]);
         settings
             .set_token("openrouter".to_string(), "test-token".to_string())
             .expect("mark OpenRouter configured");
@@ -1971,18 +2075,15 @@ mod tests {
             .expect("setup command");
         assert_eq!(
             setup["description"],
-            "Configure providers or open /setup web. Arguments: action (optional): web | login | logout | status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>"
+            "Manage providers and models. Arguments: action (optional): ui | status | help"
         );
         assert_eq!(setup["input"]["hint"], "<action>");
         let suggestions = setup["_meta"]["yolop.dev/command"]["args"][0]["suggestions"]
             .as_array()
             .expect("setup suggestions");
-        assert!(
-            suggestions.iter().any(|s| s == "web")
-                && suggestions.iter().any(|s| s == "login")
-                && suggestions.iter().any(|s| s == "status")
-                && suggestions.iter().any(|s| s == "provider openai"),
-            "expected setup choices in command metadata, got: {setup:?}"
+        assert_eq!(
+            suggestions,
+            &vec![json!("ui"), json!("status"), json!("help")]
         );
     }
 
@@ -2060,10 +2161,10 @@ mod tests {
         let run = with_sdk_client(fixed("unwanted inference"), |client| async move {
             let mut session = client.new_session().await?;
             let _ = collect_available_commands(&mut session).await?;
-            SdkClient::prompt(&mut session, "/setup web").await
+            SdkClient::prompt(&mut session, "/setup ui").await
         })
         .await;
-        assert!(run.assistant_text().contains("yolop setup web"));
+        assert!(run.assistant_text().contains("yolop setup ui"));
         assert!(!run.assistant_text().contains("unwanted inference"));
     }
 
@@ -2086,7 +2187,7 @@ mod tests {
         let run = with_factory(factory, |client| async move {
             let mut session = client.new_session().await?;
             let _ = collect_available_commands(&mut session).await?;
-            SdkClient::prompt(&mut session, "/setup web").await
+            SdkClient::prompt(&mut session, "/setup").await
         })
         .await;
         assert!(run.assistant_text().contains(url));
@@ -2124,11 +2225,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn plain_setup_runs_advertised_acp_authentication() {
+    async fn explicit_setup_login_runs_advertised_acp_authentication() {
         let run = with_sdk_client(fixed("model should not run"), |client| async move {
             let mut session = client.new_session().await?;
             let _ = collect_available_commands(&mut session).await?;
-            SdkClient::prompt(&mut session, "/setup").await
+            SdkClient::prompt(&mut session, "/setup login").await
         })
         .await;
 
@@ -2142,7 +2243,7 @@ mod tests {
         assert!(
             completed["content"][0]["content"]["text"]
                 .as_str()
-                .is_some_and(|text| text.contains("Authentication refreshed")),
+                .is_some_and(|text| text == "Sign-in complete."),
             "expected authentication recovery output, got: {completed:?}"
         );
         let config_update = run
@@ -4655,5 +4756,160 @@ mod tests {
         .await;
         let (gone, _) = v2_until_response(&mut reader, 6).await;
         assert_eq!(gone["error"]["code"], -32002, "{gone}");
+    }
+
+    fn production_factory(
+        sessions: &std::path::Path,
+        settings: Arc<SettingsStore>,
+        provider_was_explicit: bool,
+    ) -> ConfigRuntimeFactory {
+        ConfigRuntimeFactory {
+            simulation: Default::default(),
+            provider: ProviderChoice::Sim,
+            provider_was_explicit,
+            setup_page: Some(setup_page::SetupPageService::new(settings.clone())),
+            settings,
+            sessions_dir: sessions.into(),
+            extra_environment_context: Vec::new(),
+            coordinator: false,
+            client_identity: std::sync::Mutex::new(None),
+        }
+    }
+
+    async fn said(
+        session: &mut agent_client_protocol::v1::ActiveSession<'static, Agent>,
+        text: &str,
+    ) -> bool {
+        collect_setup_hint(session, text).await
+    }
+
+    /// The whole first run in an editor: a message typed before any provider is
+    /// connected waits, the setup page connects one, and the chat picks it up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_waits_for_the_setup_page_and_the_chat_picks_up_the_model() {
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        if crate::capabilities::model_discovery::any_provider_connected(&settings.snapshot()) {
+            return; // A provider key in this environment skips first-run setup.
+        }
+        settings.mock_catalog("openrouter", &["vendor/fixture"]);
+        let factory = Arc::new(production_factory(sessions.path(), settings.clone(), false));
+        let page = factory.setup_page_url().await.expect("setup page");
+        with_factory(factory, |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+
+            let run = SdkClient::prompt(&mut session, "/send").await?;
+            assert!(run.assistant_text().contains("before sending"));
+            let run = SdkClient::prompt(&mut session, "first thought").await?;
+            let text = run.assistant_text();
+            assert!(text.contains("Message saved in this session."), "{text}");
+            assert!(text.contains(&page), "{text}");
+            let run = SdkClient::prompt(&mut session, "better thought").await?;
+            assert!(
+                run.assistant_text()
+                    .contains("Replaced the previous unsent message.")
+            );
+
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(&page)
+                .form(&[
+                    ("provider", "openrouter"),
+                    ("token", "fixture-key"),
+                    ("model", "vendor/fixture"),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(
+                said(
+                    &mut session,
+                    "Selected openrouter:vendor/fixture. Use `/send`"
+                )
+                .await,
+                "the open chat selects the connected model and keeps the message"
+            );
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            settings.snapshot().default_provider.as_deref(),
+            Some("openrouter")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_repairs_an_unusable_default_but_keeps_a_working_one() {
+        use agent_client_protocol::v1::schema::AuthState;
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let factory = production_factory(sessions.path(), settings.clone(), false);
+        settings.set_default_provider(Some("local".into())).unwrap();
+        assert_eq!(factory.auth_status().state, AuthState::Unauthenticated);
+
+        settings
+            .set_token("openrouter".into(), "fixture".into())
+            .unwrap();
+        factory.activate_login("openrouter").unwrap();
+        let default = || settings.snapshot().default_provider;
+        assert_eq!(default().as_deref(), Some("openrouter"));
+        let status = factory.auth_status();
+        assert_eq!(status.state, AuthState::Authenticated);
+        let wire = serde_json::to_string(&status).unwrap();
+        assert!(wire.contains("openrouter") && !wire.contains("fixture"));
+
+        settings
+            .set_token("anthropic".into(), "fixture".into())
+            .unwrap();
+        factory.activate_login("anthropic").unwrap();
+        assert_eq!(default().as_deref(), Some("openrouter"));
+
+        factory.logout().await.unwrap();
+        assert!(!settings.snapshot().has_token("openrouter"));
+        assert!(settings.snapshot().has_token("anthropic"));
+    }
+
+    #[tokio::test]
+    async fn a_local_server_needs_no_account_and_a_scripted_run_needs_no_sign_in() {
+        use agent_client_protocol::v1::schema::AuthState;
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let scripted = production_factory(sessions.path(), settings.clone(), true);
+        assert_eq!(scripted.auth_status().state, AuthState::NotRequired);
+
+        if std::env::var_os("CUSTOM_API_KEY").is_some()
+            || std::env::var_os("CUSTOM_BASE_URL").is_some()
+        {
+            return;
+        }
+        settings
+            .set_base_url("custom".into(), "http://private.example:9/v1".into())
+            .unwrap();
+        settings
+            .set_model("custom".into(), "fixture".into())
+            .unwrap();
+        settings
+            .set_default_provider(Some("custom".into()))
+            .unwrap();
+        let factory = production_factory(sessions.path(), settings.clone(), false);
+        let status = factory.auth_status();
+        assert_eq!(status.state, AuthState::NotRequired);
+        assert!(
+            !serde_json::to_string(&status)
+                .unwrap()
+                .contains("private.example")
+        );
+
+        // Signing out of a custom server drops its key, not its address.
+        settings.set_token("custom".into(), "key".into()).unwrap();
+        assert_eq!(factory.auth_status().state, AuthState::Authenticated);
+        factory.logout().await.unwrap();
+        assert!(!settings.snapshot().has_token("custom"));
+        assert!(settings.snapshot().base_url_for("custom").is_some());
     }
 }

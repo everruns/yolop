@@ -9,6 +9,7 @@
 //! `render.rs`; this module is state and transitions only.
 
 use super::*;
+pub(crate) mod home;
 
 /// Step a picker selection up one row, clamping at the top. Routes the
 /// transition through tuika's [`SelectState`](tuika::components::SelectState) so every setup
@@ -44,7 +45,7 @@ impl App {
                     self.web_result = Some(rx);
                     tokio::spawn(async move {
                         let message = match page.wait().await {
-                            Ok(summary) => format!("{summary}. Use /model to switch this session."),
+                            Ok(summary) => summary,
                             Err(err) => format!("Web setup: {err}"),
                         };
                         let _ = tx.send(message);
@@ -54,7 +55,7 @@ impl App {
         }
     }
 
-    pub(super) fn apply_web_setup_result(&mut self) -> bool {
+    pub(super) async fn apply_web_setup_result(&mut self) -> bool {
         use tokio::sync::oneshot::error::TryRecvError;
         let Some(rx) = &mut self.web_result else {
             return false;
@@ -62,15 +63,28 @@ impl App {
         let message = match rx.try_recv() {
             Ok(message) => message,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Closed) => "Web setup stopped. Retry with /setup web.".into(),
+            Err(TryRecvError::Closed) => "Web setup stopped. Retry with /setup ui.".into(),
         };
         self.web_result = None;
         self.model_catalog.clear();
-        self.push_system(message);
+        if message.starts_with("setup: provider=")
+            && let Some(provider) = self.settings.snapshot().default_provider
+        {
+            match self
+                .run_setup_command(Some(&format!("provider {provider}")))
+                .await
+            {
+                Ok(()) => self.push_system(format!("Selected {}", self.model.provider_label())),
+                Err(error) => self.push_system(format!("Choose a model with /model. {error}")),
+            }
+        } else {
+            self.push_system(message);
+        }
         true
     }
 
     pub(crate) fn start_setup(&mut self) {
+        self.setup_return = None;
         self.pending_list_model = None;
         self.setup = Some(SetupStep::Provider {
             selected: self.current_provider_index(),
@@ -78,7 +92,7 @@ impl App {
     }
 
     pub(crate) fn start_first_run_setup(&mut self) {
-        self.start_setup();
+        self.start_setup_home();
     }
 
     /// `/model` and the status-bar click open the model list, not one
@@ -626,12 +640,7 @@ impl App {
             ],
             // No preset list exists for an arbitrary endpoint; only the
             // trailing "Custom..." free-form entry is offered.
-            "custom" => Vec::new(),
-            _ => vec![ModelOption {
-                spec: Some("llmsim-yolop".to_string()),
-                label: "llmsim-yolop".to_string(),
-                hint: "offline demo model".to_string(),
-            }],
+            _ => Vec::new(),
         };
         models.push(custom_model_option());
         models
@@ -812,7 +821,21 @@ impl App {
         let Some(step) = self.setup.clone() else {
             return;
         };
+        if key.code == KeyCode::Esc
+            && (matches!(
+                step,
+                SetupStep::Credential { .. }
+                    | SetupStep::BaseUrlInput { .. }
+                    | SetupStep::PickListedModel { .. }
+                    | SetupStep::PickModel { custom: None, .. }
+            ) || (matches!(step, SetupStep::TokenInput { .. })
+                && matches!(self.setup_return, Some((home::Section::Keys, _)))))
+            && self.back_to_setup_home()
+        {
+            return;
+        }
         match step {
+            SetupStep::Home(menu) => self.handle_home_key(key, menu).await,
             SetupStep::Provider { selected } => {
                 self.handle_provider_key(key, selected).await;
             }
@@ -853,6 +876,9 @@ impl App {
             SetupStep::PickEffort { selected, .. } => {
                 self.handle_effort_key(key, selected).await;
             }
+        }
+        if self.setup.is_none() {
+            self.setup_return = None;
         }
     }
 
@@ -901,6 +927,7 @@ impl App {
         }
         let index = state.selected().unwrap_or(picker.selected).min(len - 1);
         enum Choice {
+            Home,
             Provider,
             Credential(String),
             Model(String),
@@ -908,6 +935,10 @@ impl App {
             Effort,
         }
         let choice = match &mut self.setup {
+            Some(SetupStep::Home(menu)) => {
+                menu.selected = index;
+                Choice::Home
+            }
             Some(SetupStep::Provider { selected }) => {
                 *selected = index;
                 Choice::Provider
@@ -945,6 +976,7 @@ impl App {
         let _ = terminal.draw(|frame| draw(frame, &mut *self));
         tokio::time::sleep(SETUP_CLICK_FLASH).await;
         match choice {
+            Choice::Home => self.select_home(index).await,
             Choice::Provider => self.confirm_provider(index).await,
             Choice::Credential(provider) => self.confirm_credential(provider, index).await,
             Choice::Model(provider) => self.confirm_model(provider, index).await,
@@ -1004,20 +1036,6 @@ impl App {
         let option = PROVIDER_OPTIONS
             .get(selected)
             .unwrap_or(&PROVIDER_OPTIONS[0]);
-        if option.name == "llmsim" {
-            match self.run_setup_command(Some("provider llmsim")).await {
-                Ok(()) => {
-                    self.setup = None;
-                    self.push_system("setup complete: offline demo mode".into());
-                }
-                Err(error) => {
-                    self.setup = Some(SetupStep::Provider { selected });
-                    self.push_system(format!("setup failed: {error}"));
-                }
-            }
-            return;
-        }
-
         let (connected, _) = Self::provider_status(&self.settings.snapshot(), option.name);
         if !connected {
             self.open_provider_config(selected);
@@ -1036,7 +1054,6 @@ impl App {
             .get(selected)
             .unwrap_or(&PROVIDER_OPTIONS[0]);
         match option.name {
-            "llmsim" => {}
             "local" => {
                 self.setup = None;
                 self.push_system("Local inference is suspended. Choose another /provider.".into());

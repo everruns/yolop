@@ -1,0 +1,109 @@
+* { box-sizing: border-box }
+body { margin: 0; color: #14253c; background: #f6f7f9; font: 15px/1.48 system-ui,sans-serif; overflow-wrap: anywhere }
+main { width: min(1010px,94%); margin: 6vh auto; background: white; border: 1px solid #d5dce6 }
+main.compact { max-width: 660px }
+header,header strong,.flex,.between,.row,.line,.entry,.add,nav { display: flex; align-items: center; gap: 14px }
+header,.between { justify-content: space-between }
+header { padding: 20px 32px; border-bottom: 1px solid #dee4ed }
+header strong { gap: 10px; font-size: 23px; letter-spacing: -1px }
+.brand svg { display: block; width: 48px; height: 48px; margin: -7px }
+.details div { padding: 12px 0; border-top: 1px solid #dee4ed }
+.details dt { font-weight: 600 }
+.details dd { margin: 4px 0 0; color: #5b6b80 }
+article { padding: 38px 46px }
+h1,h3,p { margin: 0 }
+h1 { font-size: 32px; line-height: 1.17; letter-spacing: -1.3px; margin-bottom: 10px }
+h3 { font-size: 17px; margin: 24px 0 10px }
+p,small { color: #5b6b80 }
+p { margin: 12px 0 22px }
+small { display: block; font-size: 13px; font-weight: 400 }
+.eyebrow { font: 600 12px monospace; letter-spacing: 1.3px; color: #526580; text-transform: uppercase; margin-bottom: 18px }
+a,summary { color: #335ca2; text-decoration: none; cursor: pointer; font-size: 14px; font-weight: 550 }
+a:hover,summary:hover { text-decoration: underline }
+a.back { display: inline-block; margin-bottom: 22px }
+button,.button,input,select,.primary { font: inherit; color: inherit; background: white; border: 1px solid #ced6e1; border-radius: 3px; padding: 10px 15px; min-width: 0 }
+button,.button,.primary { display: inline-block; cursor: pointer; font-size: 14px; font-weight: 550 }
+button:disabled { opacity: .4; cursor: default }
+button:hover:not(:disabled),.button:hover,.row:hover { background: #f0f4fa; border-color: #b1c0d2; text-decoration: none }
+.primary { background: #102743; color: white; border-color: #102743 }
+.primary:hover:not(:disabled) { background: #25476e; text-decoration: none }
+:focus-visible { outline: 3px solid #5986ed; outline-offset: 1px }
+.logo { display: grid; place-items: center; width: 32px; height: 38px; flex: none }
+.logo svg { width: 24px; height: 24px }
+.row,.line,.entry { color: inherit; padding: 17px 5px; border-bottom: 1px solid #dbe1e9; font-size: 15px }
+.row:first-of-type { border-top: 1px solid #dbe1e9 }
+.row::after { content: "→"; margin-left: auto; font: 18px monospace; color: #3e5d80 }
+.row small { margin-top: 2px }
+label { display: block; font-weight: 600; margin: 20px 0 6px }
+label input:not([type=checkbox],[type=radio]) { display: block; width: 100%; margin-top: 6px; font-weight: 400 }
+input[type=checkbox] { width: 17px; height: 17px; vertical-align: middle }
+label ~ button,small ~ button { margin-top: 18px }
+details { margin-top: 24px }
+.logout summary,.logout button,.error { color: #a3332a }
+.notice,.warning,.box { padding: 18px 20px; background: #f3f6fa; margin: 20px 0; border-left: 3px solid #385477 }
+.warning,.notice.error { background: #fff6e2; color: #864b0e; border-color: #d99929 }
+.warning p { color: inherit; margin: 6px 0 10px }
+.notice { white-space: pre-wrap; max-height: 260px; overflow: auto }
+nav { border-bottom: 1px solid #dee4ed; margin: 24px 0; gap: 3px }
+nav a { padding: 12px 15px; color: #647083 }
+nav a[aria-current=true] { border-bottom: 2px solid #102743; color: #102743 }
+.grow,.entry b { flex: 1; min-width: 0 }
+.flex { min-width: 0 }
+.badge { color: #166544; font-weight: 600 }
+.add,.between { flex-wrap: wrap }
+.add input { flex: 1 1 180px }
+.entry { gap: 7px }
+.entry button { display: grid; place-items: center; width: 40px; height: 40px; padding: 0; font-size: 18px; line-height: 1 }
+@media(max-width: 720px) {
+  body { background: white }
+  main { border: 0; width: 100%; margin: 0 auto }
+  header,article { padding: 18px }
+  header strong { font-size: 20px }
+  h1 { font-size: 26px }
+  .row,.line,.between,.add { gap: 9px }
+  .row { padding: 14px 4px }
+  .line { flex-wrap: wrap }
+  .line .grow { flex-basis: 60% }
+  .button { padding: 8px }
+  .entry { gap: 3px }
+  .entry .logo { display: none }
+  nav a { padding: 8px }
+  select { max-width: 100% }
+}
+article > form + form { margin-top: 12px }
+
+h2,legend { font-size: 20px; font-weight: 680; margin: 0 0 4px; letter-spacing: -.5px }
+.prefs { accent-color: #153a65 }
+.prefs fieldset { border: 0; margin: 0; padding: 0; min-width: 0 }
+.prefs legend { padding: 0 }
+.choices { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; margin: 16px 0 24px }
+.choices label,.setting { margin: 0; cursor: pointer }
+.choices label:has([type=radio]) { padding: 14px; border: 1px solid #d5dce6 }
+.choices label:has(:checked) { border-color: #345f92; background: #f3f7fc }
+.choices input[type=radio] { margin: 0 9px 0 0; vertical-align: middle }
+.prefs small { margin-top: 5px; max-width: 65ch }
+.setting { display: flex; align-items: center; gap: 24px; justify-content: space-between; border-top: 1px solid #dee4ed; padding: 20px 0 }
+.prefs fieldset + .setting { margin-bottom: 12px; border-bottom: 1px solid #dee4ed }
+.setting select { width: 265px; font-weight: 400; flex-shrink: 0 }
+.setting input[type=checkbox] { flex-shrink: 0; width: 20px; height: 20px; cursor: pointer }
+.actions { border-top: 1px solid #dee4ed; padding-top: 20px }
+.actions details { margin: 0 }
+.catalog select { display: block; width: 100%; margin-top: 6px; font-weight: 400 }
+.catalog .flex { margin: 20px 0; flex-wrap: wrap }
+.entry small { margin-top: 3px }
+.onboard { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
+.onboard .row { display: block; border: 1px solid #d5dce6; padding: 18px; position: relative }
+.onboard .row::after { position: absolute; top: 18px; right: 18px }
+.onboard .logo { margin-bottom: 10px; width: 24px }
+.onboard strong { display: block }
+@media(max-width:720px){
+  nav { gap: 0; justify-content: space-between; flex-wrap: wrap; margin: 12px 0 20px }
+  nav a { font-size: 13px; padding: 10px 3px }
+  .choices,.onboard { grid-template-columns: 1fr; gap: 8px }
+  .onboard .row { display: flex; padding: 14px }
+  .onboard .row::after { position: static }
+  .onboard .logo { margin: 0 }
+  .setting:has(select) { display: block }
+  .setting select { width: 100%; margin-top: 10px }
+  .choices label:has([type=radio]) { padding: 11px }
+}

@@ -20,7 +20,7 @@ use everruns::acp::host::{
     TurnRequest, TurnText, Wake, WakeSource,
 };
 use everruns_contracts::typed_id::MessageId;
-use everruns_core::command::CommandDescriptor;
+use everruns_core::command::{CommandDescriptor, CommandSource};
 use everruns_core::events::Event;
 use everruns_core::session_services::SessionScheduleStore;
 use everruns_core::session_task::{SessionTask, SessionTaskRegistry, TASK_KIND_MONITOR};
@@ -32,6 +32,7 @@ use super::host::{SetupPage, meta};
 use super::words::Words;
 use super::{commands, modes};
 use crate::capabilities::herdr::HerdrState;
+use crate::capabilities::model_discovery;
 use crate::config::SettingsStore;
 use crate::exec::worktree::WorktreeManager;
 use crate::runtime::background_wake::{
@@ -44,6 +45,8 @@ use crate::runtime::{BuiltRuntime, ModelState, RuntimeHandles};
 use crate::session_state::task_completion;
 
 const MODEL_CONFIG_ID: &str = "model";
+/// The model option's value while no model is picked.
+const SETUP_MODEL: &str = "setup";
 const REASONING_EFFORT_CONFIG_ID: &str = "reasoning_effort";
 /// The approval level as a `mode`-category option. ACP v2 removed session
 /// modes for exactly this, and v1 clients that understand config options
@@ -61,6 +64,9 @@ pub(super) struct YolopSession {
     settings: Arc<SettingsStore>,
     worktree: Arc<WorktreeManager>,
     setup: Arc<SetupPage>,
+    readiness: Arc<Readiness>,
+    /// The latest message sent before a model was ready. Kept in memory only.
+    draft: Mutex<Option<InputMessage>>,
     /// What the runtime listed while it started; read once.
     startup_commands: Mutex<Option<Vec<CommandDescriptor>>>,
     skill_commands: Vec<CommandDescriptor>,
@@ -68,8 +74,33 @@ pub(super) struct YolopSession {
     wakes: Mutex<Option<WakeReceiver>>,
 }
 
+/// Whether the session can send a message to a model.
+struct Readiness {
+    /// Off for scripted replies, which answer without a provider.
+    implicit_setup: bool,
+    model: ModelState,
+    settings: Arc<SettingsStore>,
+}
+
+impl Readiness {
+    fn needs_setup(&self) -> bool {
+        self.implicit_setup
+            && (self.model.provider_name() == "llmsim"
+                || self
+                    .model
+                    .provider_choice()
+                    .model_with_provider(&self.settings.snapshot())
+                    .is_err())
+    }
+
+    fn connected(&self) -> bool {
+        model_discovery::any_provider_connected(&self.settings.snapshot())
+    }
+}
+
 /// Background work of a session, shared with its wake source.
 struct Background {
+    readiness: Arc<Readiness>,
     handles: RuntimeHandles,
     settings: Arc<SettingsStore>,
     registry: Arc<dyn SessionTaskRegistry>,
@@ -112,9 +143,17 @@ impl YolopSession {
     }
 
     pub fn new(built: BuiltRuntime, setup: Arc<SetupPage>) -> Self {
+        let readiness = Arc::new(Readiness {
+            implicit_setup: setup.factory.implicit_setup(),
+            model: built.model.clone(),
+            settings: built.settings.clone(),
+        });
         Self {
+            readiness: readiness.clone(),
+            draft: Mutex::new(None),
             quiet: AtomicBool::new(false),
             background: Arc::new(Background {
+                readiness,
                 handles: built.handles.clone(),
                 settings: built.settings.clone(),
                 registry: built.task_registry,
@@ -142,15 +181,41 @@ impl YolopSession {
 
     async fn model_options(&self) -> Vec<SessionConfigOption> {
         let model = &self.model;
-        let choices = model
+        let implicit_setup = self.readiness.implicit_setup;
+        // Keep the editor's selected identity separate from turn readiness.
+        // A disconnected selection is valid for local commands and effort changes.
+        let current = model.provider_choice();
+        let waiting = implicit_setup && current.provider_name() == "llmsim";
+        let settings = self.settings.snapshot();
+        let mut connected = false;
+        let mut choices = model
             .model_options()
             .await
             .into_iter()
+            .filter(|(_, _, group)| {
+                !implicit_setup || !matches!(group.as_str(), "llmsim" | "local")
+            })
             .map(|(value, name, group)| {
-                SessionConfigSelectOption::new(value, format!("{group}: {name}"))
+                let suffix = if model_discovery::provider_is_usable(&settings, &group) {
+                    connected = true;
+                    ""
+                } else {
+                    " (sign in required)"
+                };
+                SessionConfigSelectOption::new(value, format!("{group}: {name}{suffix}"))
             })
             .collect::<Vec<_>>();
-        let selected = format!("{}:{}", model.provider_name(), model.model_id());
+        let selected = if waiting {
+            let label = if connected {
+                "Choose a model"
+            } else {
+                "Connect a provider"
+            };
+            choices.insert(0, SessionConfigSelectOption::new(SETUP_MODEL, label));
+            SETUP_MODEL.to_string()
+        } else {
+            format!("{}:{}", current.provider_name(), current.model_id())
+        };
         let mut options = vec![
             SessionConfigOption::select(
                 SessionConfigId::new(MODEL_CONFIG_ID),
@@ -161,7 +226,7 @@ impl YolopSession {
             .category(SessionConfigOptionCategory::Model),
         ];
         let efforts = model.reasoning_effort_options();
-        if !efforts.is_empty() {
+        if !waiting && !efforts.is_empty() {
             let selected = model
                 .reasoning_effort()
                 .or_else(|| model.default_reasoning_effort())
@@ -181,6 +246,48 @@ impl YolopSession {
             );
         }
         options
+    }
+
+    /// Pick the model a sign-in made available, when the session waits for one.
+    async fn activate_saved_model(&self, method: &str, client: &ClientHandle) {
+        if !self.readiness.needs_setup() {
+            return;
+        }
+        let settings = self.settings.snapshot();
+        let provider = match method {
+            "codex_browser" | "codex_device" => "codex",
+            "openrouter_browser" => "openrouter",
+            super::SETUP_PAGE_AUTH_METHOD => match settings.default_provider.as_deref() {
+                Some(provider) => provider,
+                None => return,
+            },
+            _ => return,
+        };
+        if provider == "llmsim" {
+            return;
+        }
+        let Ok(resolved) = crate::runtime::resolve_for_settings(provider, &settings) else {
+            return;
+        };
+        let value = format!("{provider}:{}", resolved.choice.model_id());
+        if self.model.select_model_id(&value).await.is_ok() {
+            let next = if self.draft.lock().unwrap().is_some() {
+                " Use `/send` to send your saved message or type a new one to replace it."
+            } else {
+                ""
+            };
+            client.say(format!("Selected {value}.{next}"));
+        } else {
+            client.say("Choose a model in the model picker to finish setup.");
+        }
+    }
+
+    /// Whether `/send` is ours: a skill of that name wins.
+    fn sends_draft(&self, call: &CommandCall) -> bool {
+        call.name == "send"
+            && call.arguments.is_empty()
+            && self.readiness.implicit_setup
+            && !self.skill_commands.iter().any(|skill| skill.name == "send")
     }
 }
 
@@ -327,7 +434,26 @@ impl AcpSession for YolopSession {
     }
 
     async fn opened(&self, client: ClientHandle) {
-        self.setup.offer(&self.settings, client).await;
+        let needs_setup = self.readiness.needs_setup();
+        if self.readiness.implicit_setup && !needs_setup {
+            return;
+        }
+        self.setup
+            .offer(needs_setup, self.readiness.connected(), client)
+            .await;
+    }
+
+    async fn reopened(&self, client: ClientHandle) {
+        if self.readiness.needs_setup() {
+            self.opened(client).await;
+        }
+    }
+
+    async fn signed_in(&self, method_id: Option<&str>, client: &ClientHandle) {
+        // A sign-in noticed from outside saved its provider as the default,
+        // as the setup page does.
+        let method = method_id.unwrap_or(super::SETUP_PAGE_AUTH_METHOD);
+        self.activate_saved_model(method, client).await;
     }
 
     async fn close(&self) {
@@ -364,7 +490,36 @@ impl AcpSession for YolopSession {
 
     async fn admit(&self, id: MessageId, input: InputMessage) -> Result<(), HostError> {
         self.handles.admit_input(id, input).await?;
+        // A message that reaches the model replaces an unsent one.
+        self.draft.lock().unwrap().take();
         Ok(())
+    }
+
+    fn holds_prompts(&self) -> bool {
+        self.readiness.needs_setup()
+    }
+
+    async fn hold_prompt(&self, input: &InputMessage, client: &ClientHandle) -> bool {
+        if !self.readiness.needs_setup() {
+            self.draft.lock().unwrap().take();
+            return false;
+        }
+        let replaced = self.draft.lock().unwrap().replace(input.clone()).is_some();
+        let action = if replaced {
+            "Replaced the previous unsent message."
+        } else {
+            "Message saved in this session."
+        };
+        let setup = if self.readiness.connected() {
+            "Choose a model in the picker.".to_string()
+        } else if let Some(url) = self.setup.factory.setup_page_url().await {
+            self.setup.watch(client.clone());
+            format!("[Connect a provider]({url}).")
+        } else {
+            "Run `/login openrouter` or `/login codex`.".to_string()
+        };
+        client.say(format!("{action} {setup} Then use `/send` to send it."));
+        true
     }
 
     async fn before_prompt(&self) -> Vec<String> {
@@ -422,6 +577,8 @@ impl AcpSession for YolopSession {
     /// A turn that ended on a question only the person can answer marks the
     /// session blocked for herdr.
     async fn turn_finished(&self, turn: &everruns::Turn) {
+        self.model
+            .record_provider_result(turn.success, turn.error.as_deref());
         let events = match self.handles.host.events().await {
             Ok(events) => events,
             Err(error) => {
@@ -499,6 +656,10 @@ impl AcpSession for YolopSession {
                 self.quiet.store(value == "quiet", Ordering::Relaxed);
                 Ok(())
             }
+            MODEL_CONFIG_ID if value == SETUP_MODEL && self.readiness.needs_setup() => Ok(()),
+            MODEL_CONFIG_ID if self.readiness.implicit_setup && value.starts_with("llmsim:") => {
+                return Err(invalid_params("Choose a connected model."));
+            }
             MODEL_CONFIG_ID => self.model.select_model_id(value).await,
             REASONING_EFFORT_CONFIG_ID => self.model.select_reasoning_effort(value).await,
             MODE_CONFIG_ID => return self.set_approval_mode(value),
@@ -524,6 +685,9 @@ impl AcpSession for YolopSession {
             None => command_descriptors(self.handles.session.commands().await?),
         };
         commands::add_editor_commands(&mut list);
+        if self.readiness.needs_setup() || self.draft.lock().unwrap().is_some() {
+            list.push(commands::send_command());
+        }
         list.extend(self.skill_commands.clone());
         Ok(list.iter().map(commands::offered).collect())
     }
@@ -541,8 +705,44 @@ impl AcpSession for YolopSession {
             client.plan(&call.arguments);
             return true;
         }
+        if self.sends_draft(call) {
+            if self.readiness.needs_setup() {
+                client.say("Choose a model or run `/setup` before sending.");
+                return true;
+            }
+            if self.draft.lock().unwrap().is_none() {
+                client.say("No unsent message in this session.");
+                return true;
+            }
+            return false;
+        }
+        if self.readiness.needs_setup()
+            && self.skill_commands.iter().any(|skill| {
+                skill.name == call.name && matches!(skill.source, CommandSource::Skill)
+            })
+        {
+            client.say("Connect a provider with `/setup` before running a skill.");
+            return true;
+        }
         let provider = self.model.provider_name();
-        commands::sign_in(self.setup.factory.as_ref(), &provider, call, client).await
+        if commands::sign_in(&self.setup, &provider, call, client).await {
+            return true;
+        }
+        // `run_command` adds the page's link to the provider list.
+        if call.name == "provider"
+            && call.arguments.is_empty()
+            && self.setup.factory.setup_page_url().await.is_some()
+        {
+            self.setup.watch(client.clone());
+        }
+        false
+    }
+
+    async fn command_prompt(&self, call: &CommandCall) -> Option<InputMessage> {
+        if !self.sends_draft(call) {
+            return None;
+        }
+        self.draft.lock().unwrap().take()
     }
 
     async fn run_command(
@@ -556,11 +756,24 @@ impl AcpSession for YolopSession {
             let menu = format!("menu {}", arguments.unwrap_or_default());
             return Ok(session.run_command("setup", Some(&menu)).await?);
         }
-        Ok(session.run_command(name, arguments).await?)
+        if name == "effort" {
+            let effort = format!("effort {}", arguments.unwrap_or_default());
+            return Ok(session.run_command("setup", Some(&effort)).await?);
+        }
+        let mut output = session.run_command(name, arguments).await?;
+        if name == "provider"
+            && arguments.is_none()
+            && let Some(url) = self.setup.factory.setup_page_url().await
+        {
+            output
+                .message
+                .push_str(&format!("\n\n[Manage providers]({url})"));
+        }
+        Ok(output)
     }
 
     fn command_changes_all_sessions(&self, name: &str) -> bool {
-        matches!(name, "model" | "logout" | "provider" | "setup")
+        matches!(name, "model" | "logout" | "provider" | "setup" | "effort")
     }
 }
 
@@ -626,6 +839,9 @@ impl Background {
         } else {
             self.mark_reported(message);
             wake.notice = Some(message.notice_text());
+            if self.readiness.needs_setup() {
+                return wake;
+            }
             wake.input = Some(input_for_wake(message));
             wake.admission = message.admission();
         }

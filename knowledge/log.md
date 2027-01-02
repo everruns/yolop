@@ -1,5 +1,59 @@
 # Knowledge Log
 
+## 2027-01-02, Settings home
+
+[Configuration](specs/configuration.md) describes the Agent and App editors.
+[ACP](specs/acp.md) separates connection readiness from closing the page.
+
+## 2027-01-02, Local browser pages
+
+[ACP](specs/acp.md) records the shared setup and OAuth layout and the
+distinction between receiving authorization and saving a connection.
+
+## 2027-01-02, Provider onboarding and settings
+
+- [Setup](specs/configuration.md) chooses the terminal picker or [ACP page](specs/acp.md) by surface. [Interaction journeys](specs/interaction-journeys.md) cover onboarding, management, and sign-in recovery.
+
+## 2027-01-02, Local setup layouts and editor link detection
+
+- [Local setup](specs/acp.md) uses alphanumeric tokens and offers Split, Grid and List layouts. [Interaction journeys](specs/interaction-journeys.md) check the forms in Chromium.
+
+## 2027-01-02, Live Anthropic interaction checks
+
+- [Interaction journeys](specs/interaction-journeys.md) include an opt-in file challenge using the Anthropic API across terminal, CLI and ACP sessions.
+
+## 2027-01-01, Exercise real tool requests across interfaces
+
+- [Interaction journeys](specs/interaction-journeys.md) cover first setup, provider rejection and tool execution through both [ChatGPT routes](specs/chatgpt-sign-in.md). Live account checks are opt-in. The [model picker](specs/model-list.md) accepts Codex favorites without a catalog request.
+
+## 2027-01-01, Check ChatGPT tool descriptions
+
+- [ChatGPT sign-in](specs/chatgpt-sign-in.md) covers hosted search and local tools together, including the required functions namespace description.
+
+## 2027-01-01, Keep setup reachable after logout
+
+- [ACP](specs/acp.md) keeps disconnected choices visible to clients that validate the model before sending commands. [Interaction journeys](specs/interaction-journeys.md) cover setup and repeated restarts.
+
+## 2027-01-01, Native editor authentication
+
+- [ACP](specs/acp.md) supports terminal login and connection-wide authentication status in both protocol versions. Clients without terminal authentication keep chat setup.
+
+## 2027-01-01, Keep the selected model through catalog gaps
+
+- [Model selection](specs/model-list.md) keeps startup local and treats OpenRouter discovery as advisory. [Interaction journeys](specs/interaction-journeys.md) verify access to controls after a denied turn.
+
+## 2027-01-01, Keep ACP command discovery local
+
+- [ACP](specs/acp.md) accepts picker restoration without catalog access. [Interaction journeys](specs/interaction-journeys.md) verify command access and delivery to a model missing from discovery.
+
+## 2027-01-01, Connect a provider before the first turn
+
+- [ACP](specs/acp.md) keeps an unsent draft through setup. [Interaction journeys](specs/interaction-journeys.md) verify the destination and explicit send in both protocol versions and exercise web setup from the terminal.
+
+## 2027-01-01, Verify ACP model selection across restarts
+
+- [ACP](specs/acp.md) and [interaction journeys](specs/interaction-journeys.md) cover restoring a saved model and verifying delivery after losing Codex credentials.
+
 ## 2027-01-01, Editor activity and conversation history
 
 - [ACP](specs/acp.md) covers file diffs, context usage, child sessions, plans, fork and negotiated [rewind](specs/checkpointing.md).

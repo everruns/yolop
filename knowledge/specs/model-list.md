@@ -58,16 +58,12 @@ job".
 |---|---|
 | `/model`, status-bar click | Opens the list. A trailing "Browse all models…" row falls through to the provider picker and that provider's catalog. |
 | `/model <id>` | Applies the entry directly when the id is on the list; otherwise the pre-list per-provider picker, as before. |
-| ACP `configOptions` | The `model` select option serves the list, filtered to entries whose provider is usable, plus the model in use. |
+| ACP `configOptions` | The `model` select option serves the list, including disconnected favorites, saved defaults and the session model. |
 | `yolop config models …` | Shows and edits the list: bare `models` or `list`, plus `add`, `rm`, `move`, `reset`, catalog `search`, and a model `test`. |
 
-Credential filtering differs by surface on purpose. ACP hides entries whose
-provider has no credential, because an editor cannot run a login wizard and an
-unusable option is a dead end there. The TUI picker and both catalog-list forms,
-`yolop config models` and `yolop config models list`, show them marked instead:
-picking a model you have not signed in to yet is a
-legitimate way to start using it, and hiding rows from the command that edits
-them is how a user loses track of their own list.
+The TUI, CLI model list and ACP picker mark disconnected favorites.
+ACP keeps explicit IDs available so clients can restore a selection before
+sending setup commands. Implicit suggestions still require a usable provider.
 
 ### Selecting an unauthenticated model authenticates
 
@@ -85,7 +81,7 @@ The TUI and ACP expose `/model list|add|remove|move|search|test` through the
 same menu operations as the CLI and loopback form. No working model is
 required. Only an explicit test sends a potentially paid inference request.
 The terminal provider field opens setup. Browsing another provider leaves
-the live model alone until confirmation. A model missing from a supported
+the live model alone until confirmation. A model missing from an authoritative
 catalog fails selection and leaves the previous selection intact.
 
 After setup or logout, the first command and turn must work with the new
@@ -133,10 +129,12 @@ Explicit `-m` selection shares reference resolution with the smoke test. A
 recognized provider prefix selects that provider; gateway model ids whose first
 segment is also a provider name must include their gateway prefix, for example
 `openrouter/openai/gpt-6.2-sol`. Bare provider-relative specs remain accepted.
-Ambiguous listed ids, malformed specs, and an explicit model missing from a
-successfully fetched catalog fail before session startup. Provider/model controls apply the same distinction when a model spec is
-supplied explicitly. Catalog reconciliation may repair implicit defaults, but
-never substitutes a different explicit model.
+Ambiguous listed ids and malformed specs fail locally. Interactive startup
+and provider-only switches never query a catalog or substitute another model.
+For explicit print requests and model switches, an authoritative catalog
+can reject an unknown id. OpenRouter and Codex discovery are advisory. Codex can filter its list by
+client version or fail to serve it while inference works. An omitted id
+can still be selected and sent, and a denied turn leaves local controls usable.
 
 ### Service tiers are a setting, not entries
 
