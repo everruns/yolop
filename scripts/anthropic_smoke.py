@@ -10,8 +10,8 @@ import interaction_lab as lab
 MODEL = "claude-haiku-4-5-20251001"
 HOSTS = ("cli", "fullscreen", "light", "inline", "acp1", "acp2")
 PROMPT = (
-    "Use the read_file tool to read proof.txt. Reply with exactly the prefix "
-    "verified- followed by the file contents, on one line. No other text."
+    "Read ./build.txt using read_file. What is the build number? "
+    "Reply as build-NNNNNNNN, replacing NNNNNNNN with the eight digits after number=."
 )
 
 
@@ -68,7 +68,7 @@ def editor_turn(command, env, cwd, version):
             u["toolCallId"]
             for u in updates
             if u.get("status") == "in_progress"
-            and "proof.txt" in str(u.get("rawInput"))
+            and "build.txt" in str(u.get("rawInput"))
         }
         assert any(
             u.get("toolCallId") in reads and u.get("status") == "completed"
@@ -89,9 +89,9 @@ def challenge(host, key):
         # Discard the simulator command. Pass only the selected provider key.
         command = [str(binary), "--provider", "anthropic", "--model", MODEL]
         env["ANTHROPIC_API_KEY"] = key
-        nonce = secrets.token_hex(8)
-        (cwd / "proof.txt").write_text(nonce)
-        expected = "verified-" + nonce
+        nonce = str(10_000_000 + secrets.randbelow(90_000_000))
+        (cwd / "build.txt").write_text(f"number={nonce}\n")
+        expected = "build-" + nonce
         if host == "cli":
             result = subprocess.run(
                 [*command, "-p", PROMPT],
@@ -128,7 +128,11 @@ def challenge(host, key):
                     ) from None
             finally:
                 terminal.close()
-        assert expected in output, "fresh file response missing"
+        if expected not in output:
+            raise AssertionError(
+                f"missing answer (length={len(output)}, digits={nonce in output}, "
+                f"prefix={'build-' in output}, issue={diagnostic(output)})"
+            )
 
 
 if __name__ == "__main__":
@@ -137,8 +141,16 @@ if __name__ == "__main__":
     token = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if not token:
         raise SystemExit("ANTHROPIC_API_KEY is required for the live check")
-    lab.TIMEOUT = 90
+    lab.TIMEOUT = 60
+    failures = []
     for surface in HOSTS:
         print(f"Live {MODEL} {surface}", flush=True)
-        challenge(surface, token)
-        print(f"{surface} file challenge passed", flush=True)
+        try:
+            challenge(surface, token)
+        except (AssertionError, SystemExit) as error:
+            print(f"{surface} failed: {error}", flush=True)
+            failures.append(surface)
+        else:
+            print(f"{surface} file challenge passed", flush=True)
+    if failures:
+        raise SystemExit("Failed file challenges: " + ", ".join(failures))
