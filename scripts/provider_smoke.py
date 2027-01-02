@@ -716,7 +716,7 @@ def first_cli():
         try:
             assert select.select([page.stderr], [], [], 15)[0], "setup URL timeout"
             url = page.stderr.readline().strip().removeprefix("Open local setup: ")
-            assert re.fullmatch(r"http://127\.0\.0\.1:\d+/setup\?t=[\w-]+", url)
+            assert re.fullmatch(r"http://127\.0\.0\.1:\d+/setup\?t=[A-Za-z0-9]{33}", url)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             fields = {"operation": "save", "provider": "custom", "model": "fixture",
                       "token": "fixture-only", "base_url": endpoint}

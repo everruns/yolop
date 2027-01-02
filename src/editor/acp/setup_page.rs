@@ -30,10 +30,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::auth::oauth_flow::{callback_page, html_escape, open_browser, random_token};
+use crate::auth::oauth_flow::{callback_page, html_escape, open_browser};
 use crate::capabilities::model_discovery::provider_is_usable;
 use crate::config::SettingsStore;
 use crate::runtime::SETUP_PROVIDERS;
+
+mod view;
+
+fn setup_token() -> String {
+    use rand::distr::{Alphanumeric, SampleString};
+    // Linkifiers can strip a trailing '-' or '_'. 33 base62 characters
+    // retain at least the original 192 bits without punctuation.
+    Alphanumeric.sample_string(&mut rand::rng(), 33)
+}
 
 /// The only path the page answers on; everything else is a 404.
 const PAGE_PATH: &str = "/setup";
@@ -87,7 +96,7 @@ impl SetupPageService {
             .local_addr()
             .context("resolve the yolop setup page port")?
             .port();
-        let token = random_token(24);
+        let token = setup_token();
         let url = format!("http://127.0.0.1:{port}{PAGE_PATH}?t={token}");
 
         let (tx, rx) = watch::channel(None);
@@ -206,9 +215,15 @@ async fn handle_connection(
     }
 
     let snapshot = settings.snapshot();
+    let layout = request
+        .query
+        .get("view")
+        .map(String::as_str)
+        .unwrap_or("split");
+    let selected = request.query.get("provider").map(String::as_str);
     match request.method.as_str() {
         "GET" => {
-            let page = form_page(&snapshot, token, None);
+            let page = view::page(&snapshot, token, layout, selected, None);
             write_page(socket, "200 OK", &page).await?;
             Ok(None)
         }
@@ -234,6 +249,17 @@ async fn handle_connection(
                         .map(String::as_str)
                         .unwrap_or_default()
                         .trim();
+                    let query;
+                    let target = if operation == "search"
+                        && let Some(provider) = form.get("source")
+                        && SETUP_PROVIDERS.contains(&provider.as_str())
+                        && !target.is_empty()
+                    {
+                        query = format!("{target} --provider {provider}");
+                        &query
+                    } else {
+                        target
+                    };
                     let choice = crate::runtime::ProviderChoice::from_env_or_settings(&snapshot);
                     let menu = crate::capabilities::model_list::ModelListCapability::new(
                         settings.clone(),
@@ -246,8 +272,12 @@ async fn handle_connection(
                         _ => Err("Enter a model reference or search query.".into()),
                     }
                 };
-                let message = result.unwrap_or_else(|err| err);
-                let page = form_page(&settings.snapshot(), token, Some(&message));
+                let (layout, selected) = if operation == "logout" {
+                    (layout, Some(provider))
+                } else {
+                    ("models", None)
+                };
+                let page = view::page(&settings.snapshot(), token, layout, selected, Some(result));
                 write_page(socket, "200 OK", &page).await?;
                 return Ok(None);
             }
@@ -258,7 +288,13 @@ async fn handle_connection(
                     Ok(Some(summary))
                 }
                 Err(message) => {
-                    let page = form_page(&settings.snapshot(), token, Some(&message));
+                    let page = view::page(
+                        &settings.snapshot(),
+                        token,
+                        layout,
+                        form.get("provider").map(String::as_str),
+                        Some(Err(message)),
+                    );
                     write_page(socket, "200 OK", &page).await?;
                     Ok(None)
                 }
@@ -374,9 +410,9 @@ fn missing_credential_message(provider: &str) -> String {
 fn provider_label(provider: &str) -> &'static str {
     match provider {
         "openai" => "OpenAI",
-        "codex" => "Codex subscription",
+        "codex" => "ChatGPT / Codex",
         "anthropic" => "Anthropic",
-        "meta" => "Meta Model API",
+        "meta" => "Meta",
         "google" => "Google Gemini",
         "openrouter" => "OpenRouter",
         "mistral" => "Mistral AI",
@@ -384,9 +420,9 @@ fn provider_label(provider: &str) -> &'static str {
         "vercel" => "Vercel AI Gateway",
         "cloudflare" => "Cloudflare Workers AI",
         "mai" => "Microsoft MAI",
-        "ollama" => "Ollama local",
+        "ollama" => "Ollama",
         "local" => "Local (in-process)",
-        "custom" => "Custom OpenAI-compatible endpoint",
+        "custom" => "Custom endpoint",
         _ => "Provider",
     }
 }
@@ -510,111 +546,6 @@ fn denied_page(reason: &str) -> String {
 
 /// The form itself. Kept deliberately plain: one select, three fields, no
 /// scripts, nothing fetched from the network.
-fn form_page(settings: &crate::config::Settings, token: &str, error: Option<&str>) -> String {
-    let options = SETUP_PROVIDERS
-        .iter()
-        .map(|provider| {
-            let connected = if provider_is_usable(settings, provider) {
-                " (connected)"
-            } else {
-                ""
-            };
-            format!(
-                r#"<option value="{provider}">{label}{connected}</option>"#,
-                provider = html_escape(provider),
-                label = html_escape(provider_label(provider)),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n        ");
-    let banner = error
-        .map(|message| format!(r#"<p class="notice">{}</p>"#, html_escape(message)))
-        .unwrap_or_default();
-    let action = format!("{PAGE_PATH}?t={}", html_escape(token));
-    let menu = settings
-        .model_list()
-        .iter()
-        .map(|entry| {
-            format!(
-                "<li>{}/{}</li>",
-                html_escape(&entry.provider),
-                html_escape(&entry.model)
-            )
-        })
-        .collect::<String>();
-
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="referrer" content="no-referrer">
-  <title>Yolop provider setup</title>
-  <style>
-    :root {{ color-scheme: light dark; --ink: #12131a; --muted: #626776; --line: rgba(18,19,26,.16); --bad: #b74747; }}
-    * {{ box-sizing: border-box; }}
-    body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 32px;
-      font: 16px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      color: var(--ink); background: linear-gradient(135deg, #fbfaf7 0%, #eef1f7 100%); }}
-    main {{ width: min(560px, 100%); background: rgba(255,255,255,.9); border: 1px solid var(--line);
-      border-radius: 24px; padding: clamp(24px, 5vw, 44px); box-shadow: 0 24px 80px rgba(10,22,54,.16); }}
-    h1 {{ font-size: 1.4rem; margin: 0 0 4px; }}
-    p.lede {{ margin: 0 0 24px; color: var(--muted); }}
-    label {{ display: block; font-weight: 600; margin: 16px 0 6px; }}
-    input, select {{ width: 100%; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line);
-      background: #fff; color: var(--ink); font: inherit; }}
-    small {{ display: block; color: var(--muted); margin-top: 6px; }}
-    button {{ margin-top: 24px; width: 100%; padding: 12px; border: 0; border-radius: 999px;
-      background: #0a1636; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }}
-    ol {{overflow-wrap:anywhere;}}
-    button + button {{margin-top:8px;background:white;color:var(--ink);border:1px solid var(--line);}}
-    .notice {{ white-space:pre-wrap;overflow-wrap:anywhere; margin: 0 0 16px; padding: 12px 14px; border-radius: 12px; color: var(--bad);
-      border: 1px solid var(--bad); background: rgba(183,71,71,.08); }}
-  </style>
-</head>
-<body>
-  <main>
-    <h1>Connect a provider</h1>
-    <p class="lede">Keys stay on this machine. For ChatGPT sign-in use /login codex.</p>
-    {banner}
-    <form method="post" action="{action}" autocomplete="off">
-      <label for="provider">Provider</label>
-      <select id="provider" name="provider">
-        {options}
-      </select>
-      <label for="token">API key</label>
-      <input id="token" name="token" type="password" autocomplete="off" spellcheck="false"
-        placeholder="leave empty to keep the saved key">
-      <label for="base_url">Base URL (custom only)</label>
-      <input id="base_url" name="base_url" type="url" autocomplete="off" spellcheck="false"
-        placeholder="optional; required for a custom endpoint">
-      <label for="model">Model</label>
-      <input id="model" name="model" type="text" autocomplete="off" spellcheck="false"
-        placeholder="optional; defaults to this provider's model">
-      <small>Save the default for new sessions. Leave Model empty to save credentials without testing.</small>
-      <button type="submit" name="operation" value="save">Save provider</button>
-      <button type="submit" name="operation" value="logout" formnovalidate>Log out selected provider</button>
-    </form>
-    <h2>Model menu</h2>
-    <ol>{menu}</ol>
-    <form method="post" action="{action}">
-      <label for="target">Provider/model or search query</label>
-      <input id="target" name="target" required placeholder="provider/model">
-      <small>Search accepts query --provider name. For Move, append a position starting at 1.</small>
-      <button name="operation" value="search">Search catalog</button>
-      <button name="operation" value="add">Add model</button>
-      <button name="operation" value="move">Move model</button>
-      <button name="operation" value="remove">Remove from menu</button>
-      <button name="operation" value="test">Send a paid test request</button>
-      <button name="operation" value="done" formnovalidate>Done</button>
-    </form>
-  </main>
-</body>
-</html>"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,12 +558,21 @@ mod tests {
     }
 
     #[test]
+    fn setup_links_use_only_letters_and_digits() {
+        for _ in 0..128 {
+            let token = setup_token();
+            assert_eq!(token.len(), 33);
+            assert!(token.bytes().all(|c| c.is_ascii_alphanumeric()));
+        }
+    }
+
+    #[test]
     fn form_lists_every_supported_provider_and_never_echoes_a_key() {
         let (_dir, store) = store();
         store
             .set_token("openai".to_string(), "sk-secret-value".to_string())
             .expect("save token");
-        let page = form_page(&store.snapshot(), "page-token", None);
+        let page = view::page(&store.snapshot(), "page-token", "split", None, None);
         assert!(!page.contains("llmsim"));
         for provider in SETUP_PROVIDERS {
             assert!(
@@ -645,7 +585,7 @@ mod tests {
                 "provider {provider} has no label"
             );
         }
-        assert!(page.contains("OpenAI (connected)"));
+        assert!(page.contains("Connected"));
         assert!(!page.contains("sk-secret-value"));
     }
 
@@ -828,6 +768,7 @@ mod tests {
         let url = service.url().await.expect("start the page");
         let base = url.split(PAGE_PATH).next().expect("base").to_string();
         let token = url.split("t=").nth(1).expect("token").to_string();
+        assert!(token.bytes().all(|c| c.is_ascii_alphanumeric()));
         let client = reqwest::Client::builder()
             .no_proxy()
             .build()

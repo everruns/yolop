@@ -51,6 +51,10 @@ jobs:
         run: python3 scripts/provider_smoke.py
       - name: Verify ChatGPT and Codex requests, recovery and tool execution
         run: python3 scripts/chatgpt_smoke.py
+      - name: Exercise provider setup in desktop and mobile Chromium
+        run: |
+          python3 -m pip install playwright==1.62.0
+          python3 scripts/setup_web_smoke.py --chromium "$(command -v google-chrome)" --out "$RUNNER_TEMP/journeys/setup"
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

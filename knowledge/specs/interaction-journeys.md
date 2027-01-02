@@ -28,6 +28,13 @@ including conversational favorite edits checked from a new process.
 logs out and checks persisted state. Terminal first-run and recovery journeys
 also run on pull requests in fullscreen, light and inline modes.
 
+The scheduled workflow runs `python3 scripts/setup_web_smoke.py` with
+Playwright and Chromium. Use `--chromium /path/to/chromium` for an installed
+browser and `--out /tmp/setup` for screenshots. Exercise all three provider
+layouts at desktop and phone widths, reject truncated links, check that
+stored keys never appear in the page, edit the model menu, log out and
+connect a loopback endpoint. No live credentials are needed.
+
 Run `python3 scripts/provider_smoke.py first-acp` to exercise both ACP
 versions from empty settings and with a disconnected favorite. Apply T3's
 picker membership check, restore the model and effort, and open both

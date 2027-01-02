@@ -146,6 +146,12 @@ The terminal and `yolop setup web` share the page. An invalid form must not
 persist a partial credential, endpoint or selection. Saving credentials alone
 does not test inference.
 
+The setup link ends in 33 random ASCII letters and digits so editor link
+detectors include the full token. Split shows the provider picker alongside
+its settings, Grid opens one provider at a time, and List expands settings
+in place. Switching providers never submits a key. The Model menu tab saves
+each edit immediately. Testing a model requires an explicit paid request.
+
 `/provider`, `/login`, `/logout` and `/model` are local commands in both
 protocol versions. A named logout clears only that provider. Protocol logout clears the
 active default provider's stored credential. Environment credentials remain.

@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-02, Local setup layouts and editor link detection
+
+- [Local setup](specs/acp.md) uses alphanumeric tokens and offers Split, Grid and List layouts. [Interaction journeys](specs/interaction-journeys.md) check the forms in Chromium.
+
 ## 2027-01-02, Live Anthropic interaction checks
 
 - [Interaction journeys](specs/interaction-journeys.md) include an opt-in file challenge using the Anthropic API across terminal, CLI and ACP sessions.
