@@ -242,4 +242,79 @@ mod tests {
         assert_eq!(store.snapshot().worktrees, WorktreesMode::Auto);
         assert_eq!(store.snapshot().continuation_max_turns, 8);
     }
+
+    #[test]
+    fn app_form_shows_current_choices_and_saves_only_what_it_offers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "[tokens]\nopenai='private'\n").unwrap();
+        let store = SettingsStore::open(path.clone());
+        let revision = Preferences::app(&store.snapshot()).revision();
+        let page = editor(&store.snapshot(), "app", "/act", None);
+        assert!(page.contains(r#"<option value="yolop" selected>"#));
+        assert!(page.contains(r#"<option value="default" selected>Standard"#));
+        assert!(page.contains(&format!(r#"name="revision" value="{revision}""#)));
+        assert!(page.contains("All profiles on this device") && !page.contains("private"));
+
+        let theme = theme_names()[1];
+        let mut form: HashMap<String, String> = HashMap::from([
+            ("operation".into(), "preferences".into()),
+            ("revision".into(), revision),
+            ("theme".into(), "no-such-theme".into()),
+            ("speed".into(), "fast".into()),
+            ("wake".into(), "on".into()),
+        ]);
+        assert!(save(&store, "app", &form).unwrap_err().contains("theme"));
+        form.insert("theme".into(), theme.into());
+        form.insert("speed".into(), "warp".into());
+        assert!(
+            save(&store, "app", &form)
+                .unwrap_err()
+                .contains("service tier")
+        );
+        form.insert("speed".into(), "fast".into());
+        assert_eq!(save(&store, "app", &form).unwrap(), "Settings saved.");
+
+        let saved = store.snapshot();
+        assert_eq!(saved.theme(), Some(theme));
+        assert!(saved.proactive_wake && !saved.attribution && !saved.acp_setup_page);
+        assert!(saved.has_token("openai"), "unrelated keys survive");
+        let page = editor(&saved, "app", "/act", None);
+        assert!(page.contains(&format!(r#"<option value="{theme}" selected>"#)));
+        assert!(
+            page.contains(r#"name="wake" checked"#) && !page.contains(r#"name="setup" checked"#)
+        );
+
+        form.insert("operation".into(), "restore".into());
+        form.insert("revision".into(), Preferences::app(&saved).revision());
+        assert_eq!(save(&store, "app", &form).unwrap(), "Defaults restored.");
+        assert_eq!(
+            Preferences::app(&store.snapshot()).revision(),
+            Preferences::app(&Settings::default()).revision()
+        );
+        assert!(save(&store, "other", &form).is_err());
+        form.remove("revision");
+        assert!(
+            save(&store, "app", &form)
+                .unwrap_err()
+                .contains("Incomplete form")
+        );
+        assert!(store.snapshot().has_token("openai"));
+    }
+
+    #[test]
+    fn agent_form_names_its_scope_and_what_a_reset_does() {
+        let settings = Settings::default();
+        let page = editor(&settings, "agent", "/act", None);
+        assert!(page.contains("All profiles without overrides"));
+        assert!(page.contains("Restore this section to Yolop defaults"));
+        assert_eq!(page.matches(r#"name="approval""#).count(), 3);
+        assert!(page.contains(&format!(
+            r#"name="turns" min="1" required value="{}""#,
+            settings.continuation_max_turns
+        )));
+        let page = editor(&settings, "agent", "/act", Some("a<b"));
+        assert!(page.contains("Profile · a&lt;b"));
+        assert!(page.contains("inherit global settings"));
+    }
 }

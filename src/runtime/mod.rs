@@ -8671,6 +8671,110 @@ mod tests {
         assert!(help.message.contains("model <id>"));
     }
 
+    /// Reopening a chat in an editor keeps its own model while that provider is
+    /// connected, and never falls through to another account when it is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopened_editor_chat_keeps_its_model_or_waits_for_its_provider() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let sessions = tempfile::tempdir().expect("sessions");
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        for provider in ["openrouter", "anthropic"] {
+            settings
+                .set_token(provider.into(), "fixture".into())
+                .unwrap();
+        }
+        settings
+            .set_models(vec![crate::config::model_list::ModelEntry::new(
+                "openrouter",
+                "vendor/kept",
+            )])
+            .unwrap();
+        let open = |resume| {
+            build_with_options(
+                workspace.path().to_path_buf(),
+                ProviderChoice::default_for_provider_name("anthropic").unwrap(),
+                resume,
+                sessions.path().to_path_buf(),
+                settings.clone(),
+                BuildOptions {
+                    client_ui: ClientUiContext::Acp,
+                    ..BuildOptions::default()
+                },
+            )
+        };
+        let built = open(None).await.expect("first open");
+        let id = built.handles.session_id;
+        built
+            .model
+            .select_model_id("openrouter:vendor/kept")
+            .await
+            .expect("select");
+        built
+            .handles
+            .host
+            .sync_model(id)
+            .await
+            .expect("record the choice");
+        drop(built);
+
+        let built = open(Some(id)).await.expect("reopen connected");
+        assert_eq!(built.model.provider_name(), "openrouter");
+        assert_eq!(built.model.model_id(), "vendor/kept");
+        drop(built);
+
+        if std::env::var_os("OPENROUTER_API_KEY").is_some() {
+            return;
+        }
+        settings.clear_token("openrouter").unwrap();
+        settings.set_models(Vec::new()).unwrap();
+        let built = open(Some(id)).await.expect("reopen disconnected");
+        assert_eq!(built.model.provider_name(), "llmsim");
+        assert!(
+            built
+                .model
+                .model_options()
+                .await
+                .iter()
+                .any(|(value, _, _)| value == "openrouter:vendor/kept"),
+            "the saved choice stays in the picker"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_provider_failure_marks_the_current_model_as_failed() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let sessions = tempfile::tempdir().expect("sessions");
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let built = build_with_options(
+            workspace.path().to_path_buf(),
+            ProviderChoice::Sim,
+            None,
+            sessions.path().to_path_buf(),
+            settings.clone(),
+            BuildOptions::default(),
+        )
+        .await
+        .expect("build");
+        let failed = || settings.last_failed_model.lock().unwrap().clone();
+        built
+            .model
+            .record_provider_result(false, Some("the shell exited with 1"));
+        assert_eq!(failed(), None);
+        built
+            .model
+            .record_provider_result(false, Some("error: model_not_found"));
+        assert_eq!(
+            failed(),
+            Some((built.model.provider_name(), built.model.model_id()))
+        );
+        built.model.record_provider_result(true, None);
+        assert_eq!(failed(), None);
+        // Another model's success says nothing about this failure.
+        *settings.last_failed_model.lock().unwrap() = Some(("openai".into(), "other".into()));
+        built.model.record_provider_result(true, None);
+        assert!(failed().is_some());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn assembled_session_exposes_only_activation_skill_tools() {
         let workspace = tempfile::tempdir().expect("workspace");

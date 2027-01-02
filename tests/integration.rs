@@ -122,6 +122,35 @@ fn models_pull_reaches_the_download_without_a_nested_runtime() {
     );
 }
 
+/// An editor launches `yolop login` in its own terminal. Without one it must
+/// say what is missing instead of waiting for input or saving something else.
+#[test]
+fn terminal_login_names_its_providers_and_fails_without_a_terminal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (args, expected) in [
+        (vec!["login"], "Provider name or number"),
+        (vec!["login", "custom"], "Choose a login provider from"),
+        (vec!["login", "anthropic"], "--api-key"),
+    ] {
+        let output = yolop_command()
+            .args(&args)
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run yolop login");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        if args.len() == 1 {
+            let menu = String::from_utf8_lossy(&output.stdout);
+            assert!(menu.contains("1. ") && menu.contains("anthropic"), "{menu}");
+            assert!(!menu.contains("ollama"), "{menu}");
+        }
+    }
+}
+
 #[test]
 fn sessions_cli_lists_live_sessions_without_model_startup() {
     let tmp = tempfile::tempdir().expect("tempdir");

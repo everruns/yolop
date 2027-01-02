@@ -50,6 +50,15 @@ impl Login {
                     .map(Credential::OpenRouter)
             }
         });
+        Self::tracking(provider, manage, task, device_code)
+    }
+
+    fn tracking(
+        provider: &str,
+        manage: bool,
+        task: JoinSet<anyhow::Result<Credential>>,
+        device_code: tokio::sync::watch::Receiver<Option<(String, String)>>,
+    ) -> Self {
         Self {
             id: setup_token(),
             provider: provider.into(),
@@ -58,6 +67,26 @@ impl Login {
             ready: None,
             device_code,
         }
+    }
+
+    /// A sign-in whose provider side the test plays: it shows the code and
+    /// finishes the task when it wants.
+    #[cfg(test)]
+    pub(super) fn scripted(
+        provider: &str,
+        manage: bool,
+        outcome: impl Future<Output = anyhow::Result<Credential>> + Send + 'static,
+    ) -> (
+        Self,
+        tokio::sync::watch::Sender<Option<(String, String)>>,
+        String,
+    ) {
+        let mut task = JoinSet::new();
+        task.spawn(outcome);
+        let (send, device_code) = tokio::sync::watch::channel(None);
+        let login = Self::tracking(provider, manage, task, device_code);
+        let id = login.id.clone();
+        (login, send, id)
     }
 
     pub fn matches(&self, id: &str, provider: &str, manage: bool) -> bool {
@@ -153,4 +182,103 @@ pub(super) fn status(
         true,
         "",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Arc<SettingsStore>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::open(dir.path().join("settings.toml")));
+        (dir, store)
+    }
+
+    async fn settled(login: &mut Option<Login>, id: &str, settings: &Settings) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let page = status(login, id, "page", settings, None);
+                if !page.contains("<h1>Waiting for") {
+                    return page;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the sign-in settles")
+    }
+
+    #[tokio::test]
+    async fn a_device_sign_in_shows_its_code_then_asks_before_saving() {
+        let (_dir, store) = store();
+        let settings = store.snapshot();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let (login, code, id) = Login::scripted("codex", true, async move {
+            finished.await?;
+            Ok(Credential::ChatGpt(Box::new(
+                auth::codex::auth_from_access_token("sample-secret".into()),
+            )))
+        });
+        let mut login = Some(login);
+
+        let page = status(&mut login, &id, "page", &settings, None);
+        assert!(page.contains("Waiting for ChatGPT / Codex") && page.contains("Preparing sign-in"));
+        assert!(page.contains(r#"http-equiv="refresh""#), "the page polls");
+
+        code.send_replace(Some(("https://example.test/<d>".into(), "AB&CD".into())));
+        let page = status(&mut login, &id, "page", &settings, None);
+        assert!(page.contains("https://example.test/&lt;d&gt;") && page.contains("AB&amp;CD"));
+
+        finish.send(()).unwrap();
+        let page = settled(&mut login, &id, &settings).await;
+        assert!(page.contains("Save ChatGPT / Codex connection"));
+        assert!(page.contains("Save changes") && page.contains(view::MANAGE));
+        assert!(!page.contains("sample-secret"));
+        assert!(
+            !store.snapshot().has_codex_auth(),
+            "nothing is saved before the user confirms"
+        );
+
+        let page = status(
+            &mut login,
+            &id,
+            "page",
+            &settings,
+            Some("No such model".into()),
+        );
+        assert!(page.contains(r#"role="alert">No such model"#));
+        let login = login.unwrap();
+        assert!(login.credential().is_some());
+        assert!(login.matches(&id, "codex", true));
+        assert!(!login.matches(&id, "codex", false) && !login.matches("other", "codex", true));
+    }
+
+    #[tokio::test]
+    async fn a_browser_sign_in_points_at_the_other_tab() {
+        let (_dir, store) = store();
+        let (login, code, id) = Login::scripted("openrouter", false, std::future::pending());
+        drop(code);
+        let mut login = Some(login);
+        let page = status(&mut login, &id, "page", &store.snapshot(), None);
+        assert!(page.contains("Approve access in the sign-in tab"));
+        assert!(!page.contains(view::MANAGE));
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_unknown_sign_in_offers_the_way_back() {
+        let (_dir, store) = store();
+        // Rejected before any request leaves the machine.
+        store
+            .set_chatgpt_client_id(Some("not a client id".into()))
+            .unwrap();
+        let login = Login::start("codex", store.clone(), false, true);
+        let id = login.id.clone();
+        let mut login = Some(login);
+        let page = settled(&mut login, &id, &store.snapshot()).await;
+        assert!(page.contains("Couldn’t sign in to ChatGPT / Codex"));
+        assert!(page.contains("Return to setup"));
+
+        let page = status(&mut login, "stale", "page", &store.snapshot(), None);
+        assert!(page.contains("Sign-in expired") && page.contains("/setup?t=page"));
+    }
 }

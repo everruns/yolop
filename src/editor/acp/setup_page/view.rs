@@ -567,3 +567,158 @@ pub(super) fn page(
     }
     shell(&header, &body, compact, "")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SettingsStore, model_list::ModelEntry};
+    use serde_json::json;
+
+    fn store() -> (tempfile::TempDir, SettingsStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(dir.path().join("settings.toml"));
+        (dir, store)
+    }
+
+    fn show(s: &Settings, view: &str, provider: Option<&str>) -> String {
+        page(s, "tok", view, provider, None, None, None)
+    }
+
+    #[test]
+    fn first_run_offers_four_ways_in_and_api_keys_list_only_key_providers() {
+        let (_dir, store) = store();
+        let s = store.snapshot();
+        let welcome = show(&s, "welcome", None);
+        assert!(welcome.contains("How do you want to connect?"));
+        for dest in [
+            "provider=codex",
+            "provider=openrouter",
+            "view=keys",
+            "provider=custom",
+        ] {
+            assert!(welcome.contains(dest), "{dest}");
+        }
+        let keys = show(&s, "keys", None);
+        assert!(keys.contains("connect&amp;provider=anthropic"));
+        for other in ["codex", "ollama", "custom", "local"] {
+            assert!(!keys.contains(&format!("provider={other}&amp;")), "{other}");
+        }
+    }
+
+    #[test]
+    fn connecting_asks_only_for_what_each_provider_needs() {
+        let (_dir, store) = store();
+        let s = store.snapshot();
+        let anthropic = show(&s, "connect", Some("anthropic"));
+        assert!(anthropic.contains(r#"name="token" type="password""#));
+        assert!(anthropic.contains("This sets the default for new sessions."));
+        assert!(
+            !anthropic.contains(r#"name="base_url""#) && !anthropic.contains(r#"value="oauth""#)
+        );
+        let router = show(&s, "connect", Some("openrouter"));
+        assert!(router.contains("Sign in with OpenRouter") && router.contains("Or use an API key"));
+        let custom = show(&s, "connect", Some("custom"));
+        assert!(custom.contains(r#"name="base_url""#) && custom.contains(r#"name="token""#));
+        let codex = show(&s, "connect", Some("codex"));
+        assert!(codex.contains("Sign in with ChatGPT") && !codex.contains(r#"name="token""#));
+        assert!(show(&s, "edit", Some("local")).contains("In-process inference is suspended"));
+        // An unknown provider falls back to Settings.
+        assert!(show(&s, "edit", Some("nope")).contains("<h1>Settings</h1>"));
+    }
+
+    #[test]
+    fn managing_a_connection_never_shows_the_key_and_offers_disconnect() {
+        let (_dir, store) = store();
+        for p in ["anthropic", "openrouter"] {
+            store.set_token(p.into(), "sk-private".into()).unwrap();
+        }
+        store
+            .set_base_url("custom".into(), "http://localhost:9/v1".into())
+            .unwrap();
+        store
+            .set_codex_auth(crate::auth::codex::auth_from_access_token(
+                "sk-private".into(),
+            ))
+            .unwrap();
+        store
+            .set_default_provider(Some("anthropic".into()))
+            .unwrap();
+        store
+            .set_models(vec![ModelEntry::new("anthropic", "a<b")])
+            .unwrap();
+        let s = store.snapshot();
+        for p in ["anthropic", "openrouter", "custom", "codex"] {
+            let html = show(&s, "edit", Some(p));
+            assert!(
+                html.contains(&format!("Manage {}", provider_label(p))),
+                "{p}"
+            );
+            assert!(
+                html.contains("Confirm logout") && html.contains(MANAGE),
+                "{p}"
+            );
+            assert!(!html.contains("sk-private"), "{p}");
+        }
+        let default = show(&s, "edit", Some("anthropic"));
+        assert!(default.contains("already the default") && default.contains("a&lt;b"));
+        assert!(show(&s, "edit", Some("openrouter")).contains("Use for new sessions"));
+        assert!(show(&s, "edit", Some("custom")).contains("keep the current endpoint"));
+
+        let home = show(&s, "manage", None);
+        assert!(home.contains("Default model") && home.contains(">Default</small>"));
+        assert!(home.contains("Manage Custom endpoint") && !home.contains("sk-private"));
+        let choose = show(&s, "choose", None);
+        assert!(choose.contains("default&amp;provider=openrouter"));
+        assert!(!choose.contains("provider=local&amp;"));
+        let confirm = show(&s, "default", Some("openrouter"));
+        assert!(confirm.contains("Use OpenRouter by default") && confirm.contains("Set default"));
+    }
+
+    #[test]
+    fn favorites_can_be_reordered_within_the_list_and_tested_when_connected() {
+        let (_dir, store) = store();
+        store.set_token("openrouter".into(), "key".into()).unwrap();
+        let mut named = ModelEntry::new("openrouter", "vendor/one");
+        named.label = Some("One & only".into());
+        store
+            .set_models(vec![named, ModelEntry::new("openrouter", "vendor/two")])
+            .unwrap();
+        let html = show(&store.snapshot(), "models", None);
+        assert!(html.contains("One &amp; only") && html.contains("OpenRouter · vendor/one"));
+        assert!(html.contains(r#"aria-label="Move up openrouter/vendor/one" disabled"#));
+        assert!(html.contains(r#"aria-label="Move down openrouter/vendor/two" disabled"#));
+        assert!(
+            html.contains(r#"value="openrouter/vendor/one 2""#),
+            "down moves to 2"
+        );
+        assert!(html.contains(r#"<option value="openrouter/vendor/two">"#));
+        assert!(html.contains("Send paid test"));
+    }
+
+    #[test]
+    fn catalog_marks_favorites_and_reports_empty_or_failed_searches() {
+        let (_dir, store) = store();
+        store.set_token("openrouter".into(), "key".into()).unwrap();
+        store
+            .set_models(vec![ModelEntry::new("openrouter", "vendor/kept")])
+            .unwrap();
+        let s = store.snapshot();
+        let found = json!({"matches": [
+            {"provider": "openrouter", "model": "vendor/kept"},
+            {"provider": "openrouter", "model": "vendor/new", "name": "New <one>"},
+            {"provider": "openrouter"},
+        ]});
+        let html = catalog(&s, "tok", Some("openrouter"), "a\"b", Some(Ok(&found)));
+        assert_eq!(html.matches("In favorites").count(), 1);
+        assert_eq!(html.matches(r#"class="line""#).count(), 2);
+        assert!(html.contains(r#"value="openrouter/vendor/new""#));
+        assert!(html.contains("New &lt;one&gt;") && !html.contains("a\"b"));
+        assert!(html.contains(r#"<option value="openrouter" selected>"#));
+        let none = json!({"matches": []});
+        assert!(catalog(&s, "tok", None, "x", Some(Ok(&none))).contains("No matches"));
+        assert!(
+            catalog(&s, "tok", None, "x", Some(Err("offline"))).contains(r#"role="alert">offline"#)
+        );
+        assert!(show(&s, "catalog", None).contains("Add a favorite"));
+    }
+}

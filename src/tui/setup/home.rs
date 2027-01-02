@@ -288,3 +288,162 @@ impl App {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::tests::app_with_llmsim;
+
+    fn menu(app: &App) -> &Menu {
+        match &app.setup {
+            Some(SetupStep::Home(menu)) => menu,
+            other => panic!("expected the setup menu, got {other:?}"),
+        }
+    }
+
+    async fn press(app: &mut App, code: KeyCode) {
+        app.handle_setup_key(KeyEvent::new(code, KeyModifiers::empty()))
+            .await;
+    }
+
+    async fn choose(app: &mut App, label: &str) {
+        let index = menu(app)
+            .rows
+            .iter()
+            .position(|row| row.label == label)
+            .unwrap_or_else(|| panic!("no `{label}` in {:?}", menu(app).rows));
+        app.select_home(index).await;
+    }
+
+    fn provider(name: &str) -> &'static str {
+        PROVIDER_OPTIONS
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap()
+            .label
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_is_managed_and_disconnected_from_the_menu() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.settings
+            .set_token("anthropic".into(), "sk-private".into())
+            .unwrap();
+        app.settings
+            .set_default_provider(Some("anthropic".into()))
+            .unwrap();
+        app.start_setup_home();
+        assert_eq!(menu(app).title, "Model settings");
+        assert!(menu(app).hint.starts_with("Default: anthropic/"));
+        assert!(menu(app).footer().contains("Esc cancel"));
+        let row = menu(app)
+            .rows
+            .iter()
+            .find(|r| r.label == provider("anthropic"))
+            .unwrap();
+        assert!(row.hint.starts_with("Default · "));
+
+        choose(app, provider("anthropic")).await;
+        assert!(menu(app).footer().contains("Esc back"));
+        choose(app, "Choose model").await;
+        assert!(
+            matches!(&app.setup, Some(SetupStep::PickModel { provider, .. }) if provider == "anthropic")
+        );
+        press(app, KeyCode::Esc).await;
+        assert_eq!(menu(app).title, provider("anthropic"), "Esc returns here");
+        choose(app, "Replace credentials").await;
+        assert!(
+            matches!(&app.setup, Some(SetupStep::Credential { provider, .. }) if provider == "anthropic")
+        );
+        press(app, KeyCode::Esc).await;
+
+        // Cancel is the highlighted row, so a stray Enter keeps the key.
+        choose(app, "Disconnect").await;
+        press(app, KeyCode::Enter).await;
+        assert!(app.settings.snapshot().has_token("anthropic"));
+        choose(app, "Disconnect").await;
+        press(app, KeyCode::Esc).await;
+        assert!(menu(app).rows.iter().any(|r| r.label == "Choose model"));
+        choose(app, "Disconnect").await;
+        choose(app, "Disconnect").await;
+        assert!(!app.settings.snapshot().has_token("anthropic"));
+        assert_eq!(menu(app).section, Section::Home);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keys_move_select_and_leave_the_menu() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        for p in ["openrouter", "custom"] {
+            app.settings.set_token(p.into(), "key".into()).unwrap();
+        }
+        app.settings
+            .set_base_url("custom".into(), "http://localhost:9/v1".into())
+            .unwrap();
+        app.start_setup_home();
+        press(app, KeyCode::Down).await;
+        assert_eq!(menu(app).selected, 1);
+        press(app, KeyCode::Char('k')).await;
+        assert_eq!(menu(app).selected, 0);
+        press(app, KeyCode::Char('?')).await;
+        press(app, KeyCode::Char('1')).await;
+        assert!(matches!(menu(app).section, Section::Manage(_)));
+        choose(app, "Back").await;
+
+        choose(app, "Favorite models").await;
+        assert!(matches!(app.setup, Some(SetupStep::PickListedModel { .. })));
+        press(app, KeyCode::Esc).await;
+
+        choose(app, "Add provider").await;
+        assert!(
+            !menu(app)
+                .rows
+                .iter()
+                .any(|r| r.label == provider("openrouter")),
+            "connected providers are not offered again"
+        );
+        press(app, KeyCode::Esc).await;
+        assert_eq!(menu(app).section, Section::Home);
+        choose(app, "Done").await;
+        assert!(app.setup.is_none());
+        app.start_setup_home();
+        press(app, KeyCode::Esc).await;
+        assert!(app.setup.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_api_key_is_entered_for_the_chosen_service_and_esc_steps_back() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.show_setup_section(Section::Keys, 0);
+        for name in ["codex", "custom", "ollama"] {
+            assert!(!menu(app).rows.iter().any(|r| r.label == provider(name)));
+        }
+        choose(app, provider("anthropic")).await;
+        assert!(
+            matches!(&app.setup, Some(SetupStep::TokenInput { provider, .. }) if provider == "anthropic")
+        );
+        press(app, KeyCode::Esc).await;
+        assert_eq!(menu(app).section, Section::Keys);
+        let selected = menu(app).selected;
+        assert_eq!(menu(app).rows[selected].label, provider("anthropic"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_model_is_named_on_the_menu() {
+        let mut fixture = app_with_llmsim().await;
+        let app = &mut fixture.app;
+        app.settings
+            .set_token("openrouter".into(), "key".into())
+            .unwrap();
+        *app.settings.last_failed_model.lock().unwrap() =
+            Some(("openrouter".into(), "vendor/gone".into()));
+        app.start_setup_home();
+        assert!(
+            menu(app)
+                .hint
+                .contains("Turn failed with openrouter/vendor/gone")
+        );
+    }
+}

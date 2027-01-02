@@ -1114,4 +1114,226 @@ mod tests {
 
         assert_eq!(response.status(), 200);
     }
+
+    async fn post(url: &str, form: &[(&str, &str)]) -> String {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(url)
+            .form(form)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+
+    /// One request against a page whose state the test owns.
+    async fn exchange(
+        store: &Arc<SettingsStore>,
+        state: &mut PageState,
+        request: &str,
+    ) -> (Option<String>, String) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (events, _rx) = watch::channel(PageEvent::Open);
+        let closed = handle_connection(&mut socket, "tok", store, state, &events)
+            .await
+            .unwrap();
+        drop(socket);
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        (closed, response)
+    }
+
+    fn form_request(body: &str) -> String {
+        format!(
+            "POST /setup?t=tok HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_finished_sign_in_is_saved_only_when_confirmed() {
+        let (_dir, store) = store();
+        let (login, _code, id) = login::Login::scripted("openrouter", false, async {
+            Ok(login::Credential::OpenRouter("sample-router-secret".into()))
+        });
+        let mut state = PageState {
+            login: Some(login),
+            ..Default::default()
+        };
+        let body = format!("operation=confirm&provider=openrouter&login={id}");
+        let get = format!("GET /setup?t=tok&login={id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !exchange(&store, &mut state, &get)
+                .await
+                .1
+                .contains("Save OpenRouter connection")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the sign-in finishes");
+        assert!(!store.snapshot().has_token("openrouter"));
+
+        // A rejected model keeps the sign-in, so the user need not repeat it.
+        let (_, page) = exchange(
+            &store,
+            &mut state,
+            &form_request(&format!("{body}&model=+bad+model+spec+")),
+        )
+        .await;
+        assert!(page.contains(r#"role="alert""#), "{page}");
+        assert!(page.contains("Save OpenRouter connection"));
+        assert!(!store.snapshot().has_token("openrouter"));
+
+        let (closed, page) = exchange(&store, &mut state, &form_request(&body)).await;
+        assert!(closed.is_none());
+        assert!(page.contains("Connection saved") && !page.contains("sample-router-secret"));
+        assert_eq!(
+            store.snapshot().token_for("openrouter"),
+            Some("sample-router-secret")
+        );
+        assert!(state.login.is_none());
+
+        let (_, page) = exchange(&store, &mut state, &form_request(&body)).await;
+        assert!(page.contains("Sign-in expired. Start again."));
+        let (closed, _) = exchange(&store, &mut state, &form_request("operation=done")).await;
+        assert_eq!(closed.as_deref(), Some("setup: provider=openrouter"));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_sign_in_saves_nothing() {
+        let (_dir, store) = store();
+        // An invalid client ID fails before any request leaves the machine.
+        store
+            .set_chatgpt_client_id(Some("not a client id".into()))
+            .unwrap();
+        let mut state = PageState::default();
+        let (_, page) = exchange(
+            &store,
+            &mut state,
+            &form_request("operation=device&provider=codex"),
+        )
+        .await;
+        assert!(page.contains("Waiting for ChatGPT / Codex"));
+        let id = page
+            .split(r#"name="login" value=""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("login id")
+            .to_string();
+        exchange(
+            &store,
+            &mut state,
+            &form_request(&format!("operation=cancel&provider=codex&login={id}")),
+        )
+        .await;
+        assert!(state.login.is_none());
+        assert!(!store.snapshot().has_codex_auth());
+    }
+
+    #[tokio::test]
+    async fn managing_a_provider_keeps_the_default_and_bad_input_returns_to_the_form() {
+        let (_dir, store) = store();
+        store
+            .set_token("openrouter".into(), "first".into())
+            .unwrap();
+        store
+            .set_default_provider(Some("openrouter".into()))
+            .unwrap();
+        let service = SetupPageService::new(store.clone());
+        let url = service.url().await.unwrap();
+        let page = post(
+            &url,
+            &[
+                ("manage", "1"),
+                ("provider", "anthropic"),
+                ("token", "key-a"),
+            ],
+        )
+        .await;
+        assert!(page.contains("Default provider unchanged"));
+        assert_eq!(
+            store.snapshot().default_provider.as_deref(),
+            Some("openrouter")
+        );
+        let page = post(
+            &url,
+            &[
+                ("manage", "1"),
+                ("default", "1"),
+                ("provider", "anthropic"),
+                ("token", ""),
+            ],
+        )
+        .await;
+        assert!(page.contains("Default updated"));
+        assert_eq!(
+            store.snapshot().default_provider.as_deref(),
+            Some("anthropic")
+        );
+
+        for (endpoint, expected) in [
+            (
+                "http://user:pw@localhost/v1",
+                "without embedded credentials",
+            ),
+            ("nonsense", "base URL is not a URL"),
+        ] {
+            let page = post(&url, &[("provider", "custom"), ("base_url", endpoint)]).await;
+            assert!(page.contains(expected), "{endpoint}");
+            assert!(page.contains(r#"name="base_url""#), "{endpoint}");
+        }
+        let page = post(&url, &[("provider", "codex"), ("token", "pasted")]).await;
+        assert!(page.contains("Use /login codex for ChatGPT sign-in."));
+
+        // Preferences share the page; a stale revision is refused in place.
+        let prefs = url.replace("/setup?", "/setup?view=app&");
+        let page = post(&prefs, &[("operation", "restore"), ("revision", "0")]).await;
+        assert!(page.contains("Settings changed elsewhere") && page.contains("Terminal theme"));
+
+        post(&url, &[("operation", "done")]).await;
+        assert_eq!(
+            service.wait_closed().await.unwrap(),
+            "setup: provider=anthropic",
+            "the standalone command waits past the saves"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_hosts_other_paths_and_methods_are_refused() {
+        let (_dir, store) = store();
+        let mut state = PageState::default();
+        for (request, status) in [
+            (
+                "GET /setup?t=tok HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+                "403",
+            ),
+            (
+                "GET /other?t=tok HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "404",
+            ),
+            (
+                "PUT /setup?t=tok HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "405",
+            ),
+        ] {
+            let (closed, response) = exchange(&store, &mut state, request).await;
+            assert!(closed.is_none());
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{request}"
+            );
+            assert!(response.contains("Can’t open setup"));
+        }
+    }
 }

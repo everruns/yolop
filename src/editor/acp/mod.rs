@@ -4757,4 +4757,159 @@ mod tests {
         let (gone, _) = v2_until_response(&mut reader, 6).await;
         assert_eq!(gone["error"]["code"], -32002, "{gone}");
     }
+
+    fn production_factory(
+        sessions: &std::path::Path,
+        settings: Arc<SettingsStore>,
+        provider_was_explicit: bool,
+    ) -> ConfigRuntimeFactory {
+        ConfigRuntimeFactory {
+            simulation: Default::default(),
+            provider: ProviderChoice::Sim,
+            provider_was_explicit,
+            setup_page: Some(setup_page::SetupPageService::new(settings.clone())),
+            settings,
+            sessions_dir: sessions.into(),
+            extra_environment_context: Vec::new(),
+            coordinator: false,
+            client_identity: std::sync::Mutex::new(None),
+        }
+    }
+
+    async fn said(
+        session: &mut agent_client_protocol::v1::ActiveSession<'static, Agent>,
+        text: &str,
+    ) -> bool {
+        collect_setup_hint(session, text).await
+    }
+
+    /// The whole first run in an editor: a message typed before any provider is
+    /// connected waits, the setup page connects one, and the chat picks it up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_waits_for_the_setup_page_and_the_chat_picks_up_the_model() {
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        if crate::capabilities::model_discovery::any_provider_connected(&settings.snapshot()) {
+            return; // A provider key in this environment skips first-run setup.
+        }
+        settings.mock_catalog("openrouter", &["vendor/fixture"]);
+        let factory = Arc::new(production_factory(sessions.path(), settings.clone(), false));
+        let page = factory.setup_page_url().await.expect("setup page");
+        with_factory(factory, |client| async move {
+            let mut session = client.new_session().await?;
+            let _ = collect_available_commands(&mut session).await?;
+
+            let run = SdkClient::prompt(&mut session, "/send").await?;
+            assert!(run.assistant_text().contains("before sending"));
+            let run = SdkClient::prompt(&mut session, "first thought").await?;
+            let text = run.assistant_text();
+            assert!(text.contains("Message saved in this session."), "{text}");
+            assert!(text.contains(&page), "{text}");
+            let run = SdkClient::prompt(&mut session, "better thought").await?;
+            assert!(
+                run.assistant_text()
+                    .contains("Replaced the previous unsent message.")
+            );
+
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(&page)
+                .form(&[
+                    ("provider", "openrouter"),
+                    ("token", "fixture-key"),
+                    ("model", "vendor/fixture"),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(
+                said(
+                    &mut session,
+                    "Selected openrouter:vendor/fixture. Use `/send`"
+                )
+                .await,
+                "the open chat selects the connected model and keeps the message"
+            );
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            settings.snapshot().default_provider.as_deref(),
+            Some("openrouter")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_repairs_an_unusable_default_but_keeps_a_working_one() {
+        use agent_client_protocol::v1::schema::AuthState;
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let factory = production_factory(sessions.path(), settings.clone(), false);
+        settings.set_default_provider(Some("local".into())).unwrap();
+        assert_eq!(factory.auth_status().state, AuthState::Unauthenticated);
+
+        settings
+            .set_token("openrouter".into(), "fixture".into())
+            .unwrap();
+        factory.activate_login("openrouter").unwrap();
+        let default = || settings.snapshot().default_provider;
+        assert_eq!(default().as_deref(), Some("openrouter"));
+        let status = factory.auth_status();
+        assert_eq!(status.state, AuthState::Authenticated);
+        let wire = serde_json::to_string(&status).unwrap();
+        assert!(wire.contains("openrouter") && !wire.contains("fixture"));
+
+        settings
+            .set_token("anthropic".into(), "fixture".into())
+            .unwrap();
+        factory.activate_login("anthropic").unwrap();
+        assert_eq!(default().as_deref(), Some("openrouter"));
+
+        factory.logout().await.unwrap();
+        assert!(!settings.snapshot().has_token("openrouter"));
+        assert!(settings.snapshot().has_token("anthropic"));
+    }
+
+    #[tokio::test]
+    async fn a_local_server_needs_no_account_and_a_scripted_run_needs_no_sign_in() {
+        use agent_client_protocol::v1::schema::AuthState;
+        let sessions = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SettingsStore::open(sessions.path().join("settings.toml")));
+        let scripted = production_factory(sessions.path(), settings.clone(), true);
+        assert_eq!(scripted.auth_status().state, AuthState::NotRequired);
+
+        if std::env::var_os("CUSTOM_API_KEY").is_some()
+            || std::env::var_os("CUSTOM_BASE_URL").is_some()
+        {
+            return;
+        }
+        settings
+            .set_base_url("custom".into(), "http://private.example:9/v1".into())
+            .unwrap();
+        settings
+            .set_model("custom".into(), "fixture".into())
+            .unwrap();
+        settings
+            .set_default_provider(Some("custom".into()))
+            .unwrap();
+        let factory = production_factory(sessions.path(), settings.clone(), false);
+        let status = factory.auth_status();
+        assert_eq!(status.state, AuthState::NotRequired);
+        assert!(
+            !serde_json::to_string(&status)
+                .unwrap()
+                .contains("private.example")
+        );
+
+        // Signing out of a custom server drops its key, not its address.
+        settings.set_token("custom".into(), "key".into()).unwrap();
+        assert_eq!(factory.auth_status().state, AuthState::Authenticated);
+        factory.logout().await.unwrap();
+        assert!(!settings.snapshot().has_token("custom"));
+        assert!(settings.snapshot().base_url_for("custom").is_some());
+    }
 }
