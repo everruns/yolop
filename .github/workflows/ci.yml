@@ -64,6 +64,7 @@ jobs:
               - 'evals/lsp_integration/**'
               - '.github/workflows/ci.yml'
             docs:
+              - '.github/workflows/interaction.yml'
               - '**/*.md'
               # The same job validates the release metadata: publish order and
               # the release workflow's build matrices. Those guards are worthless

@@ -7,12 +7,40 @@ from pathlib import Path
 
 import interaction_lab as lab
 
-MODEL = "claude-haiku-4-5"
+MODEL = "claude-haiku-4-5-20251001"
 HOSTS = ("cli", "fullscreen", "light", "inline", "acp1", "acp2")
 PROMPT = (
     "Use the read_file tool to read proof.txt. Reply with exactly the prefix "
     "verified- followed by the file contents, on one line. No other text."
 )
+
+
+def diagnostic(text):
+    # Only print fixed labels. Errors can contain entire requests and secrets.
+    markers = (
+        "not available from anthropic",
+        "api key",
+        "credit balance",
+        "rate limit",
+        "invalid_request_error",
+        "unauthorized",
+        "forbidden",
+        "400 bad request",
+        "401",
+        "403",
+        "404",
+        "429",
+        "overloaded",
+        "permission denied",
+        "timed out",
+        "model not found",
+        "reasoning effort",
+        "unsupported",
+        "internal server error",
+        "invalid model",
+        "quota",
+    )
+    return ", ".join(m for m in markers if m in text.lower()) or "unclassified error"
 
 
 def editor_turn(command, env, cwd, version):
@@ -74,7 +102,10 @@ def challenge(host, key):
                 check=False,
                 text=True,
             )
-            assert result.returncode == 0, "CLI exited unsuccessfully"
+            if result.returncode:
+                raise SystemExit(
+                    f"CLI exited {result.returncode}: {diagnostic(result.stderr)}"
+                )
             output = result.stdout
         elif host.startswith("acp"):
             output = editor_turn(command, env, cwd, int(host[-1]))
@@ -89,7 +120,12 @@ def challenge(host, key):
                 terminal.resize(125, 36)
                 terminal.see("Enter to send")
                 terminal.key(PROMPT, "Enter")
-                output = terminal.see(expected, "Enter to send")
+                try:
+                    output = terminal.see(expected, "Enter to send")
+                except AssertionError:
+                    raise SystemExit(
+                        diagnostic(terminal.run("capture-pane", "-p"))
+                    ) from None
             finally:
                 terminal.close()
         assert expected in output, "fresh file response missing"

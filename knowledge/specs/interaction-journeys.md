@@ -72,6 +72,17 @@ the same conversation and verify that the next draft stays local.
 A simulated successful
 response alone cannot pass. The suite runs on pull requests and nightly.
 
+### Live Anthropic check
+
+Run `gh workflow run interaction.yml --ref BRANCH -f live_anthropic=true`
+on a reviewed branch to exercise the real Anthropic API. The manual job
+uses Claude Haiku 4.5 with a new random file in each of CLI, fullscreen,
+light, inline and both ACP versions. Require the answer to contain the
+prefixed file value. ACP must also report a completed tool call with the
+file in its input. Missing credentials and missing answers fail the run.
+Six prompts can trigger additional tool continuations and evaluation calls.
+The job consumes API credit and has no dollar cap. Scheduled jobs stay offline.
+
 ## Design references
 
 - [Codex chat widget](https://github.com/openai/codex/blob/main/codex-rs/tui/src/chatwidget.rs)

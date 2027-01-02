@@ -26,6 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: debug
+          cache-on-failure: true
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo build --locked -p yolop --features yolop-yep/schema
       - uses: dopplerhq/cli-action@v4

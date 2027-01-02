@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-02, Live Anthropic interaction checks
+
+- [Interaction journeys](specs/interaction-journeys.md) include an opt-in file challenge using the Anthropic API across terminal, CLI and ACP sessions.
+
 ## 2027-01-01, Exercise real tool requests across interfaces
 
 - [Interaction journeys](specs/interaction-journeys.md) cover first setup, provider rejection and tool execution through both [ChatGPT routes](specs/chatgpt-sign-in.md). Live account checks are opt-in. The [model picker](specs/model-list.md) accepts Codex favorites without a catalog request.
