@@ -185,6 +185,9 @@ advertised.
   goes over loopback into the settings store, never through the ACP transcript
   or the session log. An invalid submission leaves settings intact. The form says what is missing,
   judged by the same predicate that builds the ACP model list.
+- Local setup and OAuth callbacks share the same self-contained browser
+  layout and repository logo. Receiving a provider authorization code does
+  not establish a saved connection. Return to setup to confirm the save.
 - Trust boundary, matching the OAuth callback listeners in `src/auth/`: loopback
   bind only, an unguessable per-page token, a `Host` check so a hostile page
   cannot drive it by DNS rebinding, and teardown on first setup, Done or the

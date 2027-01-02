@@ -30,10 +30,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::auth::oauth_flow::{callback_page, html_escape, open_browser};
+use crate::auth::oauth_flow::open_browser;
 use crate::capabilities::model_discovery::provider_is_usable;
 use crate::config::SettingsStore;
 use crate::runtime::SETUP_PROVIDERS;
+use crate::web::html_escape;
 
 mod login;
 mod view;
@@ -670,7 +671,15 @@ async fn write_page(socket: &mut TcpStream, status: &str, body: &str) -> Result<
 }
 
 fn denied_page(reason: &str) -> String {
-    callback_page("400 Bad Request", reason, "provider setup")
+    view::shell(
+        "",
+        &format!(
+            "<h1>Can’t open setup</h1><p>{}</p><div class='notice'>Run /setup ui in Yolop for a new link.</div>",
+            html_escape(reason)
+        ),
+        true,
+        "",
+    )
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ mod simulation;
 mod tui;
 mod utils;
 mod version;
+mod web;
 
 #[cfg(test)]
 mod testing;

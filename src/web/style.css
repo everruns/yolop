@@ -6,7 +6,10 @@ header,header strong,.flex,.between,.row,.line,.entry,.add,nav { display: flex; 
 header,.between { justify-content: space-between }
 header { padding: 20px 32px; border-bottom: 1px solid #dee4ed }
 header strong { gap: 10px; font-size: 23px; letter-spacing: -1px }
-header b { background: #122640; color: #ffce65; border-radius: 3px; font: 700 21px/34px monospace; text-align: center; width: 34px }
+.brand svg { display: block; width: 48px; height: 48px; margin: -7px }
+.details div { padding: 12px 0; border-top: 1px solid #dee4ed }
+.details dt { font-weight: 600 }
+.details dd { margin: 4px 0 0; color: #5b6b80 }
 article { padding: 38px 46px }
 h1,h3,p { margin: 0 }
 h1 { font-size: 32px; line-height: 1.17; letter-spacing: -1.3px; margin-bottom: 10px }

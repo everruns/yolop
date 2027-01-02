@@ -416,12 +416,15 @@ async fn wait_for_callback(
                 "Yolop Codex login rejected this callback because the state did not match.",
             )
         } else if let Some(error) = params.get("error") {
-            ("400 Bad Request", error.as_str())
+            (
+                "400 Bad Request",
+                super::oauth_flow::authorization_error(error),
+            )
         } else if let Some(code) = params.get("code") {
             write_callback_response(
                 &mut socket,
                 "200 OK",
-                "Yolop Codex login complete. You can return to the client.",
+                "Yolop will now verify your ChatGPT credentials.",
             )
             .await?;
             return Ok(code.clone());
@@ -583,8 +586,8 @@ mod tests {
         let page = callback_page("200 OK", "Yolop Codex login complete.");
 
         assert!(page.contains("<svg"));
-        assert!(page.contains("Codex is connected."));
-        assert!(page.contains("The connection is saved and ready to use."));
+        assert!(page.contains("Codex authorization received"));
+        assert!(!page.contains("saved and ready"));
         assert!(page.contains("Yolop Codex login complete."));
     }
 }

@@ -1,5 +1,10 @@
 # Knowledge Log
 
+## 2027-01-02, Local browser pages
+
+[ACP](specs/acp.md) records the shared setup and OAuth layout and the
+distinction between receiving authorization and saving a connection.
+
 ## 2027-01-02, Provider onboarding and settings
 
 - [Setup](specs/configuration.md) chooses the terminal picker or [ACP page](specs/acp.md) by surface. [Interaction journeys](specs/interaction-journeys.md) cover onboarding, management, and sign-in recovery.

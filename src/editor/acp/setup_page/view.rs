@@ -88,11 +88,7 @@ fn models(s: &Settings, action: &str) -> String {
 pub(super) const MANAGE: &str = r#"<input type="hidden" name="manage" value="1">"#;
 
 pub(super) fn shell(header: &str, body: &str, compact: bool, extra: &str) -> String {
-    let class = if compact { "compact" } else { "" };
-    let style = include_str!("style.css");
-    format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{extra}<title>Yolop · Setup</title><style>{style}</style></head><body><main class="{class}"><header><strong><b>›_</b> yolop</strong>{header}</header><article>{body}</article></main></body></html>"#
-    )
+    crate::web::page("Setup", header, body, compact, extra)
 }
 
 pub(super) fn closed(saved: bool) -> String {

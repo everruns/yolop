@@ -126,8 +126,8 @@ async fn wait_for_callback(listener: TcpListener) -> Result<String> {
             continue;
         }
         if let Some(error) = params.get("error") {
-            let message = format!("Authorization failed: {error}.");
-            write_response(&mut socket, "400 Bad Request", &message).await?;
+            let message = super::oauth_flow::authorization_error(error);
+            write_response(&mut socket, "400 Bad Request", message).await?;
             return Err(anyhow!(
                 "OpenRouter authorization server returned error: {error}"
             ));
@@ -145,7 +145,7 @@ async fn wait_for_callback(listener: TcpListener) -> Result<String> {
             write_response(
                 &mut socket,
                 "200 OK",
-                "OpenRouter login complete. You can return to the client.",
+                "Yolop will now request your OpenRouter API key.",
             )
             .await?;
             return Ok(code.clone());
@@ -297,7 +297,7 @@ mod tests {
         let page = browser.await.unwrap();
         assert_eq!(key, "sk-or-test-key");
         assert!(page.contains("HTTP/1.1 200 OK"));
-        assert!(page.contains("OpenRouter is connected."));
+        assert!(page.contains("OpenRouter authorization received"));
         let request = server.received.lock().await.clone().expect("keys POST");
         assert!(request.starts_with("POST /api/v1/auth/keys"));
         assert!(request.contains("\"code\":\"auth-code-1\""));
@@ -348,7 +348,7 @@ mod tests {
             write_response(
                 &mut socket,
                 "200 OK",
-                "OpenRouter login complete. You can return to the client.",
+                "Yolop will now request your OpenRouter API key.",
             )
             .await
             .unwrap();
@@ -358,7 +358,7 @@ mod tests {
         server.await.unwrap();
         let mut response = String::new();
         browser.read_to_string(&mut response).await.unwrap();
-        assert!(response.contains("OpenRouter is connected."));
+        assert!(response.contains("OpenRouter authorization received"));
         assert!(response.contains("<svg"));
     }
 }

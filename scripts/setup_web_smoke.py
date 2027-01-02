@@ -6,9 +6,7 @@ import re
 import select
 import subprocess
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -61,7 +59,19 @@ printf '%s' "$1" > "$HOME/launch"
             page = browser.new_page(viewport={"width": 1160, "height": 850})
             page.set_default_timeout(10000)
 
-            def snap(name):
+            official_logo = (
+                Path(__file__).resolve().parents[1] / "logo.svg"
+            ).read_text()
+
+            def snap(name, page=page):
+                assert page.locator("header .brand svg").evaluate(
+                    """(svg, source) => {
+                        const template = document.createElement("template");
+                        template.innerHTML = source;
+                        return svg.isEqualNode(template.content.firstElementChild);
+                    }""",
+                    official_logo,
+                ), name
                 if args.out:
                     page.screenshot(path=args.out / (name + ".png"), full_page=True)
                 assert page.evaluate(
@@ -72,6 +82,7 @@ printf '%s' "$1" > "$HOME/launch"
                 )
 
             assert page.goto(link[:-1]).status == 403
+            snap("invalid-link")
             assert page.goto(link).status == 200
 
             def link_to(text):
@@ -152,19 +163,26 @@ printf '%s' "$1" > "$HOME/launch"
             assert params["code_challenge_method"] == ["S256"]
             callback = params["callback_url"][0]
             assert urllib.parse.urlparse(callback).hostname == "127.0.0.1"
-            try:
-                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-                    callback + "?error=access_denied", timeout=5
-                )
-            except urllib.error.HTTPError as err:
-                assert err.code == 400
-            else:
-                raise AssertionError("Expected OAuth denial")
+            tab = browser.new_page(viewport={"width": 1160, "height": 850})
+            assert tab.goto(callback + "?error=access_denied").status == 400
+            assert "OpenRouter" in tab.locator("h1").inner_text()
+            assert "Access wasn’t granted" in tab.locator("article").inner_text()
+            assert (
+                tab.locator("style").text_content()
+                == page.locator("style").text_content()
+            )
+            snap("callback", tab)
+            tab.set_viewport_size({"width": 390, "height": 844})
+            snap("phone-callback", tab)
+            tab.close()
+            page.get_by_text("Couldn’t sign in to OpenRouter").wait_for()
+            snap("denied")
             click("Return to setup")
             assert path.read_text() == before
             page.get_by_role("link", name="Use my ChatGPT").click()
             assert page.locator("input[name=token]").count() == 0
             assert page.get_by_role("button", name="Use a device code").is_visible()
+            snap("chatgpt")
             click("Sign in with ChatGPT")
             click("Cancel sign-in")
             assert path.read_text() == before
