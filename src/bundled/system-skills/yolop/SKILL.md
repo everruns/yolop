@@ -65,7 +65,10 @@ also appear in the registry when installed.
 
 For interactive sign-in, start with `/setup`. Users can pick the service,
 replace credentials or disconnect without typing an identifier. Keep keys
-out of chat. Browser setup is also available from a shell with `yolop setup ui`.
+out of chat. In browser Settings, use Agent for approvals, worktrees and
+continuation limits, App for device-wide preferences, and Favorite models to
+search a provider or add an exact model ID. Saving returns to Settings.
+Browser setup is also available from a shell with `yolop setup ui`.
 
 When acting conversationally, use Bash with `yolop setup
 login|reauthenticate <provider>` for authentication. Do not dispatch those

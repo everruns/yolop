@@ -34,19 +34,28 @@ fn logo(provider: &str) -> String {
     format!(r#"<span class="logo" aria-hidden="true">{mark}</span>"#)
 }
 
-fn models(s: &Settings, action: &str) -> String {
+fn models(s: &Settings, action: &str, catalog: &str) -> String {
     let mut html = format!(
-        r#"<section class="card"><form class="add" method="post" action="{action}"><input name="target" aria-label="Model reference" placeholder="provider/model" required><button class="primary" name="operation" value="add">+ Add model</button></form>"#
+        r#"<div class="between"><div><h2>Favorite models</h2><small>Arrange the model picker in Yolop and your editor. Changing the order keeps your default.</small></div><a class="primary" href="{catalog}">Add model</a></div>"#
     );
     let entries = s.model_list();
+    if entries.is_empty() {
+        html.push_str("<p>No favorites yet. Choose Add model to find your first one.</p>");
+    }
     for (index, entry) in entries.iter().enumerate() {
         let id = esc(&format!("{}/{}", entry.provider, entry.model));
-        write!(
-            html,
-            r#"<div class="entry">{}<b>{id}</b>"#,
-            logo(&entry.provider)
-        )
-        .unwrap();
+        let status = if provider_is_usable(s, &entry.provider) {
+            ""
+        } else {
+            " · Disconnected"
+        };
+        let title = entry.label.as_deref().unwrap_or(&entry.model);
+        let subtitle = if entry.label.is_some() {
+            format!("{} · {}", provider_label(&entry.provider), entry.model)
+        } else {
+            provider_label(&entry.provider).to_owned()
+        };
+        write!(html,r#"<div class="entry">{}<div class="grow"><strong>{}</strong><small>{}{status}</small></div>"#,logo(&entry.provider),esc(title),esc(&subtitle)).unwrap();
         for (op, target, label, icon) in [
             ("move", format!("{id} {index}"), "Move up", "↑"),
             ("move", format!("{id} {}", index + 2), "Move down", "↓"),
@@ -62,48 +71,115 @@ fn models(s: &Settings, action: &str) -> String {
         }
         html.push_str("</div>");
     }
-    write!(html,r#"<h3>Search the catalog</h3><form class="add" method="post" action="{action}"><input aria-label="Search query" name="target" required placeholder="Model name"><select name="source" aria-label="Catalog provider">"#).unwrap();
+    write!(html,r#"<details><summary>Test a model</summary><p>This sends a real request and may incur charges.</p>
+    <form class="add" method="post" action="{action}"><select name="target" aria-label="Model to test" required><option value="">Choose a favorite</option>"#).unwrap();
+    for entry in entries
+        .iter()
+        .filter(|m| provider_is_usable(s, &m.provider))
+    {
+        write!(
+            html,
+            r#"<option value="{}/{}">{} · {}</option>"#,
+            esc(&entry.provider),
+            esc(&entry.model),
+            provider_label(&entry.provider),
+            esc(&entry.model)
+        )
+        .unwrap();
+    }
+    html.push_str(r#"</select><button name="operation" value="test">Send paid test</button></form></details>"#);
+    html
+}
+
+pub(super) fn catalog(
+    s: &Settings,
+    token: &str,
+    provider: Option<&str>,
+    query: &str,
+    results: Option<Result<&serde_json::Value, &str>>,
+) -> String {
+    let token = esc(token);
+    let action = format!("{PAGE_PATH}?view=catalog&amp;t={token}");
+    let mut html = format!(
+        r#"<a class="back" href="{PAGE_PATH}?view=models&amp;t={token}">← Favorite models</a><h1>Add a favorite</h1><p>Choose a provider and search by name. You can also enter an exact model ID.</p>"#
+    );
+    let mut options = String::new();
     for &p in SETUP_PROVIDERS {
         if p == "local" {
             continue;
         }
-        let selected = if s.default_provider.as_deref() == Some(p) {
+        let selected = if provider.or(s.default_provider.as_deref()) == Some(p) {
             "selected"
         } else {
             ""
         };
+        let state = if provider_is_usable(s, p) {
+            ""
+        } else {
+            " · Disconnected"
+        };
         write!(
-            html,
-            r#"<option value="{p}" {selected}>{}</option>"#,
+            options,
+            r#"<option value="{p}" {selected}>{}{state}</option>"#,
             provider_label(p)
         )
         .unwrap();
     }
-    write!(html,r#"</select><button name="operation" value="search">Search</button></form>
-    <details><summary>Test a model</summary><p>This sends a real request and may incur charges.</p>
-    <form class="add" method="post" action="{action}"><input name="target" aria-label="Model to test" required placeholder="provider/model"><button name="operation" value="test">Send paid test</button></form></details></section>"#).unwrap();
-    html
+    write!(html,r#"<form method="post" action="{action}" class="catalog"><label>Provider<select name="source">{options}</select></label>
+<label>Model name or ID<input name="target" required placeholder="e.g. sonnet" value="{}"></label>
+<div class="flex"><button class="primary" name="operation" value="search">Search</button><button name="operation" value="add">Add exact ID</button></div></form>"#,esc(query)).unwrap();
+    match results {
+        Some(Ok(data)) => {
+            let matches = data["matches"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if matches.is_empty() {
+                html.push_str("<p>No matches. Try a shorter name or add the exact ID above.</p>");
+            }
+            let favorites = s.model_list();
+            for item in matches {
+                let (Some(p), Some(id)) = (item["provider"].as_str(), item["model"].as_str())
+                else {
+                    continue;
+                };
+                let saved = favorites.iter().any(|m| m.provider == p && m.model == id);
+                let button = if saved {
+                    "<small class=\"badge\">In favorites</small>".to_string()
+                } else {
+                    format!(
+                        r#"<form method="post" action="{action}"><input type="hidden" name="target" value="{}/{}"><button name="operation" value="add">Add</button></form>"#,
+                        esc(p),
+                        esc(id)
+                    )
+                };
+                let name = item["name"].as_str().filter(|v| !v.is_empty() && *v != id);
+                let subtitle = if name.is_some() {
+                    id
+                } else {
+                    provider_label(p)
+                };
+                write!(html,r#"<div class="line">{}<div class="grow"><strong>{}</strong><small>{}</small></div>{button}</div>"#,logo(p),esc(name.unwrap_or(id)),esc(subtitle)).unwrap();
+            }
+        }
+        Some(Err(e)) => html.push_str(&notice(Some(Err(e.into())))),
+        None => {}
+    }
+    shell("", &html, true, "")
 }
-
 pub(super) const MANAGE: &str = r#"<input type="hidden" name="manage" value="1">"#;
 
 pub(super) fn shell(header: &str, body: &str, compact: bool, extra: &str) -> String {
     crate::web::page("Setup", header, body, compact, extra)
 }
 
-pub(super) fn closed(saved: bool) -> String {
-    let (title, detail) = if saved {
-        (
-            "Connection saved",
-            "Return to Yolop. Send your message when ready. No test request was sent.",
-        )
-    } else {
-        (
-            "Setup closed",
-            "You can close this tab and return to Yolop.",
-        )
-    };
-    shell("", &format!("<h1>{title}</h1><p>{detail}</p>"), true, "")
+pub(super) fn closed() -> String {
+    shell(
+        "",
+        "<h1>Setup closed</h1><p>You can close this tab and return to Yolop.</p>",
+        true,
+        "",
+    )
 }
 
 pub(super) fn notice(result: Option<Result<String, String>>) -> String {
@@ -132,7 +208,7 @@ pub(super) fn save_label(manage: bool) -> &'static str {
     if manage {
         "Save changes"
     } else {
-        "Save and return to Yolop"
+        "Save connection"
     }
 }
 
@@ -156,7 +232,7 @@ pub(super) fn model_fields(s: &Settings, p: &str, manage: bool, op: &str, save: 
         r#"<label>Model<input name="model" placeholder="{current}" list="favorites" spellcheck="false" {required}></label><datalist id="favorites">{options}</datalist>"#
     );
     if required.is_empty() {
-        html.push_str("<small>Leave blank to keep the model shown.</small>");
+        html.push_str("<small>Leave this blank to use the suggested model.</small>");
     }
     if manage {
         if s.default_provider.as_deref() == Some(p) {
@@ -184,7 +260,8 @@ fn fields(s: &Settings, p: &str, manage: bool, action: &str) -> String {
     let form = format!(
         r#"<form method="post" action="{action}" autocomplete="off">{flag}<input type="hidden" name="provider" value="{p}">"#
     );
-    let mut html = format!(r#"<h1 class="flex">{}{name}</h1>"#, logo(p));
+    let verb = if connected { "Manage" } else { "Connect" };
+    let mut html = format!(r#"<h1 class="flex">{}{verb} {name}</h1>"#, logo(p));
     if p == "local" {
         return format!(
             "{html}<p>In-process inference is suspended. Use an Ollama or OpenAI-compatible server.</p>"
@@ -285,7 +362,11 @@ pub(super) fn page(
     selected: Option<&str>,
     result: Option<Result<String, String>>,
     failed: Option<&(String, String)>,
+    profile: Option<&str>,
 ) -> String {
+    if view == "catalog" {
+        return catalog(s, token, None, "", None);
+    }
     let token = esc(token);
     let url = |v: &str| format!("{PAGE_PATH}?view={v}&amp;t={token}");
     let edit = |p: &str| url(&format!("edit&amp;provider={p}"));
@@ -306,22 +387,22 @@ pub(super) fn page(
     match view {
         "welcome" => {
             header = format!(r#"<a href="{manage}">Manage settings</a>"#);
-            body.push_str(r#"<div class="eyebrow">Welcome to Yolop</div><h1>How do you want to connect?</h1><p>Choose the access you already have.</p>"#);
+            body.push_str(r#"<div class="eyebrow">Welcome to Yolop</div><h1>How do you want to connect?</h1><p>Start with one provider. You can add others and change your default in Settings.</p><div class="onboard">"#);
             for (p, title, detail) in [
                 (
                     "codex",
                     "Use my ChatGPT subscription",
-                    "Sign in with your browser",
+                    "Continue with your existing account",
                 ),
                 (
                     "openrouter",
                     "Sign in with OpenRouter",
-                    "Authorize in your browser with OAuth",
+                    "Use your OpenRouter account or API key",
                 ),
                 (
                     "key",
                     "Use an API key",
-                    "Anthropic, OpenAI, Gemini or OpenRouter",
+                    "Anthropic, OpenAI, Gemini and more",
                 ),
                 (
                     "custom",
@@ -336,6 +417,7 @@ pub(super) fn page(
                 };
                 body.push_str(&row(&dest, p, title, detail));
             }
+            body.push_str("</div>");
         }
         "keys" | "add" | "choose" => {
             let keys = view == "keys";
@@ -346,7 +428,7 @@ pub(super) fn page(
             } else {
                 "<h1>Connect a provider</h1>"
             });
-            let next = if keys {
+            let next = if keys || (!choose && !connected) {
                 "connect"
             } else if choose {
                 "default"
@@ -393,6 +475,7 @@ pub(super) fn page(
         "connect" | "edit" if selected.is_some_and(|p| SETUP_PROVIDERS.contains(&p)) => {
             let p = selected.unwrap();
             let manage = view == "edit";
+            header.clear();
             body.push_str(&back(
                 "Back",
                 if manage {
@@ -407,46 +490,77 @@ pub(super) fn page(
         }
         _ => {
             compact = false;
-            let menu = view == "models";
-            write!(body,r#"<div class="between"><div><h1>Model settings</h1><small>Local configuration · New sessions</small></div><a class="primary" href="{}">＋ Add provider</a></div>"#,url("add")).unwrap();
-            if let Some((p, id)) = failed.filter(|(p, _)| SETUP_PROVIDERS.contains(&p.as_str())) {
-                write!(body,r#"<div class="warning"><strong>A turn failed with {}</strong><p>Check access or choose a different model. Setup won’t resend your message.</p><div class="between"><a href="{}">Inspect {}</a><a href="{}">Choose replacement</a></div></div>"#,esc(id),edit(p),provider_label(p),url(if connected {"choose"} else {"add"})).unwrap();
+            let section = match view {
+                "models" | "agent" | "app" => view,
+                _ => "manage",
+            };
+            let message = std::mem::take(&mut body);
+            body.push_str("<h1>Settings</h1>");
+            body.push_str("<nav aria-label='Settings'>");
+            for (dest, label) in [
+                ("manage", "Providers"),
+                ("models", "Favorite models"),
+                ("agent", "Agent"),
+                ("app", "App"),
+            ] {
+                write!(
+                    body,
+                    r#"<a href="{}" aria-current="{}">{label}</a>"#,
+                    url(dest),
+                    section == dest
+                )
+                .unwrap();
             }
-            if let Some(p) = s
-                .default_provider
-                .as_deref()
-                .filter(|p| SETUP_PROVIDERS.contains(p))
-            {
-                let label = if provider_is_usable(s, p) {
-                    "Default model"
-                } else {
-                    "Default provider disconnected"
-                };
-                write!(body,r#"<div class="box between"><div class="flex">{}<div><small>{label}</small><strong>{}</strong> · {}</div></div><a class="button" href="{}">Change</a></div>"#,logo(p),esc(&model(s,p)),provider_label(p),url(if connected {"choose"} else {"add"})).unwrap();
-            } else if connected {
-                write!(body,r#"<div class="box between">Automatic provider selection<a href="{}">Choose a default</a></div>"#,url("choose")).unwrap();
-            }
-            write!(body,r#"<nav><a href="{manage}" aria-current="{}">Providers</a><a href="{}" aria-current="{menu}">Favorite models</a></nav>"#,!menu,url("models")).unwrap();
-            if menu {
-                body.push_str(&models(s, &url("models")));
-            } else if !connected {
-                body.push_str(&row(
-                    &url("welcome"),
-                    "key",
-                    "Start setup",
-                    "No providers connected",
+            body.push_str("</nav>");
+            body.push_str(&message);
+            if section == "models" {
+                body.push_str(&models(s, &url("models"), &url("catalog")));
+            } else if section != "manage" {
+                body.push_str(&super::preferences::editor(
+                    s,
+                    section,
+                    &url(section),
+                    profile,
                 ));
             } else {
-                for &p in SETUP_PROVIDERS {
-                    if !provider_is_usable(s, p) {
-                        continue;
-                    }
-                    let badge = if s.default_provider.as_deref() == Some(p) {
-                        r#"<small class="badge">Default</small>"#
+                write!(body,r#"<div class="between"><div><h2>Providers</h2><small>Choose the default for new conversations or manage a connection.</small></div><a class="primary" href="{}">＋ Add provider</a></div>"#,url("add")).unwrap();
+                if let Some((p, id)) = failed.filter(|(p, _)| SETUP_PROVIDERS.contains(&p.as_str()))
+                {
+                    write!(body,r#"<div class="warning"><strong>A turn failed with {}</strong><p>Check access or choose a different model. Setup won’t resend your message.</p><div class="between"><a href="{}">Inspect {}</a><a href="{}">Choose replacement</a></div></div>"#,esc(id),edit(p),provider_label(p),url(if connected {"choose"} else {"add"})).unwrap();
+                }
+                if let Some(p) = s
+                    .default_provider
+                    .as_deref()
+                    .filter(|p| SETUP_PROVIDERS.contains(p))
+                {
+                    let label = if provider_is_usable(s, p) {
+                        "Default model"
                     } else {
-                        ""
+                        "Default provider disconnected"
                     };
-                    write!(body,r#"<div class="line">{}<div class="grow"><strong>{}</strong><small>{}</small></div>{badge}<a class="button" aria-label="Manage {}" href="{}">Manage</a></div>"#,logo(p),provider_label(p),connection(s,p),provider_label(p),edit(p)).unwrap();
+                    write!(body,r#"<div class="box between"><div class="flex">{}<div><small>{label}</small><strong>{}</strong> · {}</div></div><a class="button" href="{}">Change</a></div>"#,logo(p),esc(&model(s,p)),provider_label(p),url(if connected {"choose"} else {"add"})).unwrap();
+                } else if connected {
+                    write!(body,r#"<div class="box between">Automatic provider selection<a href="{}">Choose a default</a></div>"#,url("choose")).unwrap();
+                }
+                if !connected {
+                    body.push_str(&row(
+                        &url("welcome"),
+                        "key",
+                        "Start setup",
+                        "No providers connected",
+                    ));
+                } else {
+                    for &p in SETUP_PROVIDERS {
+                        if !provider_is_usable(s, p) {
+                            continue;
+                        }
+                        let badge = if s.default_provider.as_deref() == Some(p) {
+                            r#"<small class="badge">Default</small>"#
+                        } else {
+                            ""
+                        };
+                        write!(body,r#"<div class="line">{}<div class="grow"><strong>{}</strong><small>{}</small></div>{badge}<a class="button" aria-label="Manage {}" href="{}">Manage</a></div>"#,logo(p),provider_label(p),connection(s,p),provider_label(p),edit(p)).unwrap();
+                    }
                 }
             }
         }

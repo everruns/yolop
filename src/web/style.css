@@ -35,7 +35,7 @@ button:hover:not(:disabled),.button:hover,.row:hover { background: #f0f4fa; bord
 .row::after { content: "→"; margin-left: auto; font: 18px monospace; color: #3e5d80 }
 .row small { margin-top: 2px }
 label { display: block; font-weight: 600; margin: 20px 0 6px }
-label input:not([type=checkbox]) { display: block; width: 100%; margin-top: 6px; font-weight: 400 }
+label input:not([type=checkbox],[type=radio]) { display: block; width: 100%; margin-top: 6px; font-weight: 400 }
 input[type=checkbox] { width: 17px; height: 17px; vertical-align: middle }
 label ~ button,small ~ button { margin-top: 18px }
 details { margin-top: 24px }
@@ -71,3 +71,39 @@ nav a[aria-current=true] { border-bottom: 2px solid #102743; color: #102743 }
   select { max-width: 100% }
 }
 article > form + form { margin-top: 12px }
+
+h2,legend { font-size: 20px; font-weight: 680; margin: 0 0 4px; letter-spacing: -.5px }
+.prefs { accent-color: #153a65 }
+.prefs fieldset { border: 0; margin: 0; padding: 0; min-width: 0 }
+.prefs legend { padding: 0 }
+.choices { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; margin: 16px 0 24px }
+.choices label,.setting { margin: 0; cursor: pointer }
+.choices label:has([type=radio]) { padding: 14px; border: 1px solid #d5dce6 }
+.choices label:has(:checked) { border-color: #345f92; background: #f3f7fc }
+.choices input[type=radio] { margin: 0 9px 0 0; vertical-align: middle }
+.prefs small { margin-top: 5px; max-width: 65ch }
+.setting { display: flex; align-items: center; gap: 24px; justify-content: space-between; border-top: 1px solid #dee4ed; padding: 20px 0 }
+.prefs fieldset + .setting { margin-bottom: 12px; border-bottom: 1px solid #dee4ed }
+.setting select { width: 265px; font-weight: 400; flex-shrink: 0 }
+.setting input[type=checkbox] { flex-shrink: 0; width: 20px; height: 20px; cursor: pointer }
+.actions { border-top: 1px solid #dee4ed; padding-top: 20px }
+.actions details { margin: 0 }
+.catalog select { display: block; width: 100%; margin-top: 6px; font-weight: 400 }
+.catalog .flex { margin: 20px 0; flex-wrap: wrap }
+.entry small { margin-top: 3px }
+.onboard { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
+.onboard .row { display: block; border: 1px solid #d5dce6; padding: 18px; position: relative }
+.onboard .row::after { position: absolute; top: 18px; right: 18px }
+.onboard .logo { margin-bottom: 10px; width: 24px }
+.onboard strong { display: block }
+@media(max-width:720px){
+  nav { gap: 0; justify-content: space-between; flex-wrap: wrap; margin: 12px 0 20px }
+  nav a { font-size: 13px; padding: 10px 3px }
+  .choices,.onboard { grid-template-columns: 1fr; gap: 8px }
+  .onboard .row { display: flex; padding: 14px }
+  .onboard .row::after { position: static }
+  .onboard .logo { margin: 0 }
+  .setting:has(select) { display: block }
+  .setting select { width: 100%; margin-top: 10px }
+  .choices label:has([type=radio]) { padding: 11px }
+}

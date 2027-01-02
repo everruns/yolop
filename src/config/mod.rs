@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod model_list;
 pub(crate) mod oauth_store;
 pub mod paths;
+pub(crate) mod preferences;
 pub mod profile;
 pub mod schema;
 pub mod service;
@@ -41,7 +42,7 @@ use toml::Value;
 pub use everruns_drivers::chatgpt::{ChatGptRegistration, CodexAuth, OpenSourceGrant};
 
 /// When yolop provisions an isolated git worktree for code changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum WorktreesMode {
     /// Create a worktree when the user prompt looks like implementation work.
     #[default]
@@ -81,7 +82,7 @@ impl std::fmt::Display for WorktreesMode {
 /// hard gate: the chosen level is injected into the system prompt so the
 /// model itself decides when to ask, batches safe calls, and the user
 /// approves in plain text ("yes", "approved"). See `capabilities::approval`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum ApprovalMode {
     /// Ask before any state-changing action — the lowest threshold.
     Protective,

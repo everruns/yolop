@@ -740,7 +740,7 @@ impl ControlCapability for SetupCliCapability {
                     }
                     Err(err) => return ToolExecutionResult::tool_error(err.to_string()),
                 }
-                match page.wait().await {
+                match page.wait_closed().await {
                     Ok(message) => ToolExecutionResult::Success(json!({"message":message})),
                     Err(err) => ToolExecutionResult::tool_error(err.to_string()),
                 }

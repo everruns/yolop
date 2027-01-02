@@ -16,8 +16,8 @@
 //!
 //! Same trust boundary as the OAuth callback listeners in `crate::auth`: bound
 //! to loopback only, guarded by an unguessable one-page token, `Host` checked
-//! so a hostile page cannot drive it by DNS rebinding, and torn down once a
-//! first provider is saved, settings are closed, or after [`PAGE_LIFETIME`].
+//! so a hostile page cannot drive it by DNS rebinding, and torn down when
+//! settings are closed or after [`PAGE_LIFETIME`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,6 +37,7 @@ use crate::runtime::SETUP_PROVIDERS;
 use crate::web::html_escape;
 
 mod login;
+mod preferences;
 mod view;
 
 #[derive(Default)]
@@ -71,11 +72,16 @@ pub(crate) struct SetupPageService {
     live: Mutex<Option<LivePage>>,
 }
 
+#[derive(Clone)]
+enum PageEvent {
+    Open,
+    Saved(String),
+    Closed(std::result::Result<String, String>),
+}
+
 struct LivePage {
     url: String,
-    /// `None` while the page is still open; `Some` once it saved a provider,
-    /// failed, or timed out.
-    outcome: watch::Receiver<Option<std::result::Result<String, String>>>,
+    outcome: watch::Receiver<PageEvent>,
     task: JoinHandle<()>,
 }
 
@@ -91,9 +97,10 @@ impl SetupPageService {
     /// hand this to the user; nothing happens until it is opened.
     pub(crate) async fn url(&self) -> Result<String> {
         let mut live = self.live.lock().await;
-        if let Some(existing) = live.as_ref()
+        if let Some(existing) = live.as_mut()
             && !existing.task.is_finished()
         {
+            existing.outcome.borrow_and_update();
             return Ok(existing.url.clone());
         }
 
@@ -107,18 +114,17 @@ impl SetupPageService {
         let token = setup_token();
         let url = format!("http://127.0.0.1:{port}{PAGE_PATH}?t={token}");
 
-        let (tx, rx) = watch::channel(None);
+        let (tx, rx) = watch::channel(PageEvent::Open);
         let settings = self.settings.clone();
         let task = tokio::spawn(async move {
             let served =
-                tokio::time::timeout(PAGE_LIFETIME, serve_until_saved(listener, token, settings))
-                    .await;
+                tokio::time::timeout(PAGE_LIFETIME, serve(listener, token, settings, &tx)).await;
             let outcome = match served {
                 Ok(Ok(summary)) => Ok(summary),
                 Ok(Err(err)) => Err(err.to_string()),
                 Err(_) => Err("the setup page timed out".to_string()),
             };
-            let _ = tx.send(Some(outcome));
+            let _ = tx.send(PageEvent::Closed(outcome));
         });
 
         *live = Some(LivePage {
@@ -132,21 +138,32 @@ impl SetupPageService {
     /// Resolve once the live page saves a provider, fails, or times out.
     /// Errors when no page is running.
     pub(crate) async fn wait(&self) -> Result<String> {
-        let mut outcome = {
-            let live = self.live.lock().await;
-            live.as_ref()
-                .map(|page| page.outcome.clone())
-                .ok_or_else(|| anyhow!("no setup page is running"))?
-        };
+        self.wait_event(false).await
+    }
+
+    /// The standalone CLI owns the process and must keep serving after a save.
+    pub(crate) async fn wait_closed(&self) -> Result<String> {
+        self.wait_event(true).await
+    }
+
+    async fn wait_event(&self, closing: bool) -> Result<String> {
+        let mut outcome = self
+            .live
+            .lock()
+            .await
+            .as_ref()
+            .map(|page| page.outcome.clone())
+            .ok_or_else(|| anyhow!("no setup page is running"))?;
         loop {
-            let settled = outcome.borrow_and_update().clone();
-            if let Some(result) = settled {
-                return result.map_err(|message| anyhow!(message));
-            }
             outcome
                 .changed()
                 .await
                 .map_err(|_| anyhow!("the setup page stopped without a result"))?;
+            match outcome.borrow_and_update().clone() {
+                PageEvent::Saved(summary) if !closing => return Ok(summary),
+                PageEvent::Closed(result) => return result.map_err(|message| anyhow!(message)),
+                _ => {}
+            }
         }
     }
 
@@ -163,10 +180,11 @@ impl SetupPageService {
     }
 }
 
-async fn serve_until_saved(
+async fn serve(
     listener: TcpListener,
     token: String,
     settings: Arc<SettingsStore>,
+    events: &watch::Sender<PageEvent>,
 ) -> Result<String> {
     let mut state = PageState::default();
     loop {
@@ -174,7 +192,7 @@ async fn serve_until_saved(
             .accept()
             .await
             .context("accept a yolop setup page request")?;
-        match handle_connection(&mut socket, &token, &settings, &mut state).await {
+        match handle_connection(&mut socket, &token, &settings, &mut state, events).await {
             Ok(Some(summary)) => return Ok(summary),
             // A rejected or re-rendered request leaves the page open.
             Ok(None) => continue,
@@ -194,13 +212,13 @@ struct HttpRequest {
     body: String,
 }
 
-/// Serve one request. `Ok(Some(summary))` means a provider was saved and the
-/// page is done; `Ok(None)` means the page stays open.
+/// Only Done closes the listener. Provider saves notify clients independently.
 async fn handle_connection(
     socket: &mut TcpStream,
     token: &str,
     settings: &Arc<SettingsStore>,
     state: &mut PageState,
+    events: &watch::Sender<PageEvent>,
 ) -> Result<Option<String>> {
     let request = tokio::time::timeout(CONNECTION_TIMEOUT, read_request(socket)).await??;
 
@@ -240,6 +258,7 @@ async fn handle_connection(
             provider,
             notice,
             failed.as_ref(),
+            settings.active_profile_name().as_deref(),
         )
     };
     match request.method.as_str() {
@@ -260,6 +279,13 @@ async fn handle_connection(
             let manage = form.contains_key("manage");
             let select = !manage || form.contains_key("default");
             match operation {
+                "preferences" | "restore" => {
+                    let result = preferences::save(settings, layout, &form);
+                    let dest = if result.is_ok() { "manage" } else { layout };
+                    let page = render(dest, None, Some(result));
+                    write_page(socket, "200 OK", &page).await?;
+                    return Ok(None);
+                }
                 "done" => {
                     let summary = state
                         .selected
@@ -269,7 +295,7 @@ async fn handle_connection(
                                 && provider_is_usable(&snapshot, p)
                         })
                         .unwrap_or_default();
-                    write_page(socket, "200 OK", &view::closed(false)).await?;
+                    write_page(socket, "200 OK", &view::closed()).await?;
                     return Ok(Some(if summary.is_empty() {
                         "Setup closed".to_string()
                     } else {
@@ -335,14 +361,17 @@ async fn handle_connection(
                             .map(String::as_str)
                             .unwrap_or_default()
                             .trim();
-                        let query;
-                        let target = if operation == "search"
-                            && let Some(provider) = form.get("source")
-                            && SETUP_PROVIDERS.contains(&provider.as_str())
+                        let source = form
+                            .get("source")
+                            .map(String::as_str)
+                            .filter(|p| SETUP_PROVIDERS.contains(p) && *p != "local");
+                        let reference;
+                        let target = if operation == "add"
+                            && let Some(provider) = source
                             && !target.is_empty()
                         {
-                            query = format!("{target} --provider {provider}");
-                            &query
+                            reference = format!("{provider}/{target}");
+                            &reference
                         } else {
                             target
                         };
@@ -352,10 +381,34 @@ async fn handle_connection(
                             settings.clone(),
                             None,
                         );
+                        if operation == "search" && !target.is_empty() {
+                            use crate::capabilities::model_list::ModelListAction;
+                            let action = ModelListAction::Search {
+                                query: target.to_string(),
+                                provider: source.map(str::to_owned),
+                            };
+                            let response = menu.execute_action(&action).await;
+                            let results = match &response {
+                                everruns_core::ToolExecutionResult::Success(data) => Ok(data),
+                                _ => Err(
+                                    "Couldn’t load this catalog. Check the connection or use Add exact ID.",
+                                ),
+                            };
+                            let page =
+                                view::catalog(&snapshot, token, source, target, Some(results));
+                            write_page(socket, "200 OK", &page).await?;
+                            return Ok(None);
+                        }
                         match operation {
-                            "add" | "remove" | "move" | "search" | "test" if !target.is_empty() => {
-                                menu.manage(&format!("{operation} {target}"), &choice).await
-                            }
+                            "add" | "remove" | "move" | "test" if !target.is_empty() => menu
+                                .manage(&format!("{operation} {target}"), &choice)
+                                .await
+                                .map(|text| match operation {
+                                    "add" => "Model added to favorites.".into(),
+                                    "remove" => "Model removed from favorites.".into(),
+                                    "move" => "Model moved.".into(),
+                                    _ => text,
+                                }),
                             _ => Err("Enter a model reference or search query.".into()),
                         }
                     };
@@ -376,12 +429,11 @@ async fn handle_connection(
                     if select {
                         state.selected = Some(provider.into());
                         *settings.last_failed_model.lock().unwrap() = None;
+                        let _ = events.send(PageEvent::Saved(summary));
                     }
-                    if !manage {
-                        write_page(socket, "200 OK", &view::closed(true)).await?;
-                        return Ok(Some(summary));
-                    }
-                    let message = if select {
+                    let message = if !manage {
+                        "Connection saved. You can start a conversation now or keep editing settings."
+                    } else if select {
                         "Default updated. Select the model in /model to switch an existing conversation."
                     } else {
                         "Connection saved. Default provider unchanged."
@@ -393,6 +445,7 @@ async fn handle_connection(
                         None,
                         Some(Ok(message.into())),
                         if select { None } else { failed.as_ref() },
+                        settings.active_profile_name().as_deref(),
                     )
                 }
                 Err(message) if operation == "confirm" => login::status(
@@ -734,6 +787,7 @@ mod tests {
             None,
             None,
             Some(&("openrouter".into(), "<missing>".into())),
+            None,
         );
         assert!(page.contains("Choose replacement") && page.contains("&lt;missing&gt;"));
         assert!(!page.contains("sample-secret") && !page.contains("sample-router-secret"));
@@ -754,7 +808,15 @@ mod tests {
         store
             .set_token("openai".to_string(), "sk-secret-value".to_string())
             .expect("save token");
-        let page = view::page(&store.snapshot(), "page-token", "add", None, None, None);
+        let page = view::page(
+            &store.snapshot(),
+            "page-token",
+            "add",
+            None,
+            None,
+            None,
+            None,
+        );
         assert!(!page.contains("llmsim"));
         for &provider in SETUP_PROVIDERS {
             if provider == "local" {
@@ -904,7 +966,7 @@ mod tests {
         let url = service.url().await.unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for (operation, target, expected) in [
-            ("search", "fixture --provider openrouter", "vendor/fixture"),
+            ("search", "fixture", "vendor/fixture"),
             ("add", "openrouter/vendor/fixture", "added"),
             ("move", "openrouter/vendor/fixture 1", "moved"),
             ("remove", "openrouter/vendor/fixture", "removed"),
@@ -917,6 +979,14 @@ mod tests {
                 .form(&[
                     ("operation", operation),
                     ("target", target),
+                    (
+                        "source",
+                        if operation == "search" {
+                            "openrouter"
+                        } else {
+                            ""
+                        },
+                    ),
                     ("provider", "openrouter"),
                 ])
                 .send()
@@ -973,7 +1043,7 @@ mod tests {
             .expect("send");
         assert_eq!(form.status(), 200);
         let html = form.text().await.expect("body");
-        assert!(html.contains("How do you want to connect?") || html.contains("Model settings"));
+        assert!(html.contains("How do you want to connect?") || html.contains("<h1>Settings</h1>"));
 
         let edited = client
             .post(&url)
@@ -1005,6 +1075,8 @@ mod tests {
             .await
             .expect("send");
         assert_eq!(saved.status(), 200);
+        assert!(saved.text().await.unwrap().contains("<h1>Settings</h1>"));
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
 
         assert_eq!(
             service.wait().await.expect("outcome"),

@@ -154,7 +154,9 @@ leave credentials, endpoint and selection intact. Saving does not test inference
 
 Returning users see the default and connected providers. Adding a provider
 preserves the default unless explicitly changed. Favorite edits persist
-immediately. Testing a model is a separate, potentially billable action.
+immediately. Catalog search is explicit and provides an Add action per result.
+The first provider save notifies clients immediately and returns the browser to
+Settings. The CLI keeps serving until Done or timeout. Testing a model is a separate, potentially billable action.
 The process remembers the most recent failed provider and model for recovery
 guidance without saving raw errors or conversation contents.
 
@@ -190,7 +192,7 @@ advertised.
   not establish a saved connection. Return to setup to confirm the save.
 - Trust boundary, matching the OAuth callback listeners in `src/auth/`: loopback
   bind only, an unguessable per-page token, a `Host` check so a hostile page
-  cannot drive it by DNS rebinding, and teardown on first setup, Done or the
+  cannot drive it by DNS rebinding, and teardown on Done or the
   ten-minute deadline.
 
 With no usable provider, a new or resumed session offers setup in chat.

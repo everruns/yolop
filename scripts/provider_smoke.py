@@ -344,7 +344,7 @@ def catalog_recovery(host):
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with opener.open(url[0], timeout=10) as response:
                     page = response.read().decode()
-                assert "Model settings" in page and "Manage OpenRouter" in page
+                assert "<h1>Settings</h1>" in page and "Manage OpenRouter" in page
                 if number == 5:
                     assert "A turn failed with " + MUSE in page and "Inspect OpenRouter" in page
                 with opener.open(url[0], b"operation=done", timeout=10) as response:
@@ -740,6 +740,10 @@ def first_cli():
             with opener.open(url, urllib.parse.urlencode(fields).encode(), timeout=15) as response:
                 assert response.status == 200
                 assert b"fixture-only" not in response.read()
+            with opener.open(url, timeout=10) as home:
+                assert b"Manage Custom endpoint" in home.read()
+            with opener.open(url, b"operation=done", timeout=10) as closed:
+                assert b"Setup closed" in closed.read()
             stdout, stderr = page.communicate(timeout=15)
             assert page.returncode == 0 and "fixture-only" not in stdout + stderr
         finally:
@@ -815,7 +819,7 @@ def first_acp(version):
                 token="not-a-real-key",
                 base_url=endpoint,
             )
-            assert b"not-a-real-key" not in result
+            assert b"not-a-real-key" not in result and b"Manage Custom endpoint" in result
             assert endpoint in path.read_text()
             # No test-side picker change. The page alone activates the model.
             a.until(lambda e: "custom:fixture" in str(e) and "currentValue" in str(e))

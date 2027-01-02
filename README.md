@@ -219,8 +219,19 @@ can keep using the editor while the page is open.
 
 The browser saves the first connection as the default. When adding another
 provider, check **Use for new sessions** only if you want to change the
-default. Settings stay open until you choose **Done**. Saving credentials
-does not send a test message.
+default. Saving returns you to **Settings**. Your first connection is ready
+immediately. Choose **Done** to stop the local page, or let it expire after
+ten minutes. Saving credentials does not send a test message.
+
+**Favorite models** controls the order of the model picker. Choose **Add
+model**, select a provider, then search and pick a result. If a catalog is
+unavailable, use **Add exact ID** with the provider’s own model ID.
+
+**Agent** sets approval guidance, Git worktree isolation and automatic
+continuation limits for new sessions. With an active profile these changes
+apply to that profile. **App** controls the terminal theme, background wake,
+attribution, editor setup and the OpenAI service tier across profiles.
+Each section has its own reset. Use `yolop config` for advanced settings.
 
 Run `yolop login` to pick a provider in a terminal, or `yolop login anthropic`
 to enter a key without displaying it. Use `yolop login codex` for device

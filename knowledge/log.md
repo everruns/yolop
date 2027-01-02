@@ -1,5 +1,10 @@
 # Knowledge Log
 
+## 2027-01-02, Settings home
+
+[Configuration](specs/configuration.md) describes the Agent and App editors.
+[ACP](specs/acp.md) separates connection readiness from closing the page.
+
 ## 2027-01-02, Local browser pages
 
 [ACP](specs/acp.md) records the shared setup and OAuth layout and the

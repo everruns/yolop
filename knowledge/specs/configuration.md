@@ -73,6 +73,16 @@ generic compatible endpoint. It reads `MODEL_API_KEY`, defaults to
 `muse-spark-1.3`, and exposes both the standard and
 `muse-spark-1.3-contributor` published profiles.
 
+### Browser settings
+
+The local setup page offers hand-designed editors for specific tasks. Agent
+groups approval guidance, worktrees and continuation limits. It writes only
+changed values in the active profile, or globally when no profile is active.
+Reset in a profile restores inheritance. App groups the global theme, speed,
+attribution, background wake and ACP setup preferences. A save validates the
+whole group, rejects a stale revision and patches its owning TOML table in
+one write. The page accepts no arbitrary keys or raw configuration text.
+
 ### Top-level config command
 
 `yolop config` is the persistent configuration surface in both attached and
