@@ -9213,6 +9213,9 @@ mod tests {
         // fails here.
         let from_enum: Vec<&str> = Provider::ALL.iter().map(|p| p.as_str()).collect();
         assert_eq!(SUPPORTED_PROVIDERS, from_enum.as_slice());
+        // `SETUP_PROVIDERS` cuts off the last entry, so the simulator must stay there.
+        assert_eq!(SUPPORTED_PROVIDERS.last(), Some(&Provider::Sim.as_str()));
+        assert!(!SETUP_PROVIDERS.contains(&Provider::Sim.as_str()));
 
         // Names round-trip; parsing is case-insensitive and trims.
         for p in Provider::ALL {

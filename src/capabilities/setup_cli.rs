@@ -241,6 +241,7 @@ impl SetupCliCapability {
                     .unwrap_or(input)
             }
         };
+        let name = name.trim().to_lowercase();
         anyhow::ensure!(
             providers.contains(&name.as_str()),
             "Choose a login provider from {}",

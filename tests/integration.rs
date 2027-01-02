@@ -131,6 +131,7 @@ fn terminal_login_names_its_providers_and_fails_without_a_terminal() {
         (vec!["login"], "Provider name or number"),
         (vec!["login", "custom"], "Choose a login provider from"),
         (vec!["login", "anthropic"], "--api-key"),
+        (vec!["login", " Anthropic "], "--api-key"),
     ] {
         let output = yolop_command()
             .args(&args)
