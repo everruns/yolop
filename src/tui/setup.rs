@@ -9,6 +9,7 @@
 //! `render.rs`; this module is state and transitions only.
 
 use super::*;
+pub(crate) mod home;
 
 /// Step a picker selection up one row, clamping at the top. Routes the
 /// transition through tuika's [`SelectState`](tuika::components::SelectState) so every setup
@@ -62,7 +63,7 @@ impl App {
         let message = match rx.try_recv() {
             Ok(message) => message,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Closed) => "Web setup stopped. Retry with /setup web.".into(),
+            Err(TryRecvError::Closed) => "Web setup stopped. Retry with /setup ui.".into(),
         };
         self.web_result = None;
         self.model_catalog.clear();
@@ -83,6 +84,7 @@ impl App {
     }
 
     pub(crate) fn start_setup(&mut self) {
+        self.setup_return = None;
         self.pending_list_model = None;
         self.setup = Some(SetupStep::Provider {
             selected: self.current_provider_index(),
@@ -90,7 +92,7 @@ impl App {
     }
 
     pub(crate) fn start_first_run_setup(&mut self) {
-        self.start_setup();
+        self.start_setup_home();
     }
 
     /// `/model` and the status-bar click open the model list, not one
@@ -819,7 +821,21 @@ impl App {
         let Some(step) = self.setup.clone() else {
             return;
         };
+        if key.code == KeyCode::Esc
+            && (matches!(
+                step,
+                SetupStep::Credential { .. }
+                    | SetupStep::BaseUrlInput { .. }
+                    | SetupStep::PickListedModel { .. }
+                    | SetupStep::PickModel { custom: None, .. }
+            ) || (matches!(step, SetupStep::TokenInput { .. })
+                && matches!(self.setup_return, Some((home::Section::Keys, _)))))
+            && self.back_to_setup_home()
+        {
+            return;
+        }
         match step {
+            SetupStep::Home(menu) => self.handle_home_key(key, menu).await,
             SetupStep::Provider { selected } => {
                 self.handle_provider_key(key, selected).await;
             }
@@ -860,6 +876,9 @@ impl App {
             SetupStep::PickEffort { selected, .. } => {
                 self.handle_effort_key(key, selected).await;
             }
+        }
+        if self.setup.is_none() {
+            self.setup_return = None;
         }
     }
 
@@ -908,6 +927,7 @@ impl App {
         }
         let index = state.selected().unwrap_or(picker.selected).min(len - 1);
         enum Choice {
+            Home,
             Provider,
             Credential(String),
             Model(String),
@@ -915,6 +935,10 @@ impl App {
             Effort,
         }
         let choice = match &mut self.setup {
+            Some(SetupStep::Home(menu)) => {
+                menu.selected = index;
+                Choice::Home
+            }
             Some(SetupStep::Provider { selected }) => {
                 *selected = index;
                 Choice::Provider
@@ -952,6 +976,7 @@ impl App {
         let _ = terminal.draw(|frame| draw(frame, &mut *self));
         tokio::time::sleep(SETUP_CLICK_FLASH).await;
         match choice {
+            Choice::Home => self.select_home(index).await,
             Choice::Provider => self.confirm_provider(index).await,
             Choice::Credential(provider) => self.confirm_credential(provider, index).await,
             Choice::Model(provider) => self.confirm_model(provider, index).await,

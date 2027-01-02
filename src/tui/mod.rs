@@ -253,6 +253,7 @@ pub struct App {
     /// handling so provider, token, and model setup never echo through the
     /// normal chat composer.
     setup: Option<SetupStep>,
+    setup_return: Option<(setup::home::Section, usize)>,
     /// Codex login runs outside the terminal input handler. The task owns any
     /// network wait; the event loop only polls its channel between frames.
     codex_login: Option<PendingCodexLogin>,
@@ -455,6 +456,7 @@ pub(crate) struct ModelPickerCatalog {
 /// persistence) live in [`setup`]. Rendering lives in [`render`].
 #[derive(Clone, Debug)]
 pub(crate) enum SetupStep {
+    Home(setup::home::Menu),
     Provider {
         selected: usize,
     },
@@ -810,6 +812,7 @@ impl App {
             turn_cancel_requested: false,
             turn_steering: None,
             setup: None,
+            setup_return: None,
             codex_login: None,
             codex_login_tx,
             codex_login_rx,
@@ -3218,7 +3221,7 @@ impl App {
                 .model_with_provider(&self.settings.snapshot())
                 .is_err()
         {
-            self.start_setup();
+            self.start_setup_home();
             return;
         }
         if self.busy
@@ -4544,15 +4547,15 @@ impl App {
 
         match descriptor.source {
             CommandSource::System => {
-                if descriptor.name == "setup" && matches!(trimmed, "web" | "login local_setup_page")
-                {
+                if descriptor.name == "setup" && trimmed == "ui" {
                     self.open_web_setup().await;
                     return;
                 }
                 if descriptor.name == "setup"
-                    && (trimmed == "login" || trimmed.starts_with("login "))
+                    && let Some(action @ ("login" | "reauthenticate")) =
+                        trimmed.split_whitespace().next()
                 {
-                    let provider = trimmed.strip_prefix("login").unwrap_or_default().trim();
+                    let provider = trimmed[action.len()..].trim();
                     let current = self.current_provider_name();
                     self.start_setup_for_provider(
                         if provider.is_empty() {
@@ -4578,7 +4581,11 @@ impl App {
                     self.model_catalog.clear();
                 }
                 if matches!(descriptor.name.as_str(), "setup" | "provider") && trimmed.is_empty() {
-                    self.start_setup();
+                    if descriptor.name == "setup" {
+                        self.start_setup_home()
+                    } else {
+                        self.start_setup()
+                    }
                     return;
                 }
 
@@ -11827,26 +11834,17 @@ flowchart TD
 
         app.handle_command("setup").await;
 
-        assert!(matches!(
-            app.setup,
-            Some(SetupStep::Provider { selected: 0 })
-        ));
-        assert!(
-            app.lines.is_empty(),
-            "plain /setup should open the overlay without transcript chatter: {:?}",
-            app.lines
-        );
-        let rendered = setup_overlay_text(app);
-        assert!(rendered.iter().any(|line| line.contains("Set Up Yolop")));
-        assert!(rendered.iter().any(|line| line.contains("OpenAI")));
-        assert!(rendered.iter().any(|line| line.contains("Meta Model API")));
-        assert!(
-            rendered
-                .iter()
-                .any(|line| line.contains("Codex Subscription")),
-            "provider picker should use the title-cased Codex Subscription label: {rendered:?}"
-        );
-        assert!(!rendered.iter().any(|line| line.contains("Offline demo")));
+        assert!(matches!(app.setup, Some(SetupStep::Home(_))));
+        assert!(app.lines.is_empty());
+        let text = setup_overlay_text(app).join("\n");
+        if text.contains("Set Up Yolop") {
+            for option in ["ChatGPT", "OpenRouter", "API key", "local server"] {
+                assert!(text.contains(option), "{text}");
+            }
+        } else {
+            assert!(text.contains("Favorite models"), "{text}");
+        }
+        assert!(!text.contains("llmsim"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11955,11 +11953,7 @@ flowchart TD
             }) if provider == "openai"
         ));
         let rendered = setup_overlay_text(app);
-        assert!(
-            rendered
-                .iter()
-                .any(|line| line.contains("API Key for OpenAI"))
-        );
+        assert!(rendered.iter().any(|line| line.contains("Connect OpenAI")));
         assert!(
             rendered
                 .iter()
@@ -12537,7 +12531,7 @@ flowchart TD
         assert!(app.setup.is_none());
         let url = app.setup_page.url().await.unwrap();
         assert!(app.lines.iter().any(|line| line.text.contains(&url)));
-        app.handle_command("setup web").await;
+        app.handle_command("setup ui").await;
         assert_eq!(app.setup_page.url().await.unwrap(), url);
         reqwest::Client::builder()
             .no_proxy()

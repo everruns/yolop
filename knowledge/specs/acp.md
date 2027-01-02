@@ -44,7 +44,7 @@ v1; [Protocol v2](#protocol-v2) lists what differs.
 | Method | Direction | Behaviour |
 |--------|-----------|-----------|
 | `initialize` | client → agent | Negotiates protocol version and advertises agent capabilities. Echoes the client's version when supported, else advertises v1. Detects the editor identity from `client_info.name` (Paseo sends `Paseo`), then `_meta` vendor keys, then `YOLOP_ACP_CLIENT`; stored per connection and rendered as the reserved `editor` context entry (`paseo/dev`, or `unknown`) in every later session. |
-| `authenticate` | client → agent | Runs an advertised agent-handled login. Yolop currently advertises browser-based ChatGPT/Codex OAuth and OpenRouter PKCE login; other API-key providers continue to use inherited environment variables or `/setup token`. |
+| `authenticate` | client → agent | Runs an advertised agent-handled login. Yolop currently advertises browser-based ChatGPT/Codex OAuth and OpenRouter PKCE login; other API-key providers continue to use inherited environment variables or local setup. |
 | `session/new` | client → agent | Builds a fresh runtime rooted at the client-supplied `cwd`; returns the everruns session id as the ACP `sessionId`. CLI `--env-context KEY=VALUE` entries apply as session defaults; the detected `editor` entry wins on its reserved key. |
 | `session/load` | client → agent | Rehydrates an existing Yolop session for the supplied `sessionId` and `cwd`, replays persisted conversation history as `session/update` notifications, and then returns success. |
 | `session/prompt` | client → agent | Runs one turn, or executes a recognised `/command`; streams `session/update`s, and resolves a `stopReason`. |
@@ -122,11 +122,10 @@ unknown method ids. A successful login refreshes open sessions' model options,
 so clients can expose the newly connected provider's models without restarting
 the ACP process. Key-based providers can use the terminal picker, local setup
 page or environment. Yolop rejects `/setup token` over ACP without echoing or persisting
-the supplied value. Plain `/setup` and `/setup login` run the active provider's
-advertised login, or ask the user to choose a method when the active provider
-has none. This gives failed Codex and OpenRouter sessions an in-conversation
-recovery path even when the client does not expose its own authentication
-control. `/setup login <provider>` accepts the provider name (`codex`,
+the supplied value. Plain `/setup` opens the local settings page regardless of
+the active provider. Only explicit login commands can start authentication.
+`/setup login` uses the advertised method for the active provider when available.
+`/setup login <provider>` accepts the provider name (`codex`,
 `openrouter`) for its browser method. `/setup login codex --device` runs the
 Codex device-code sign-in and posts the verification URL and code into the
 chat. It reaches the Codex client route when the default
@@ -140,17 +139,24 @@ reauthentication.
 
 ### Local setup page (on by default)
 
-Use `/setup web` to request the loopback page explicitly. The editor gets the
-link before the browser launch. The protocol still accepts `local_setup_page`.
-The terminal and `yolop setup web` share the page. An invalid form must not
-persist a partial credential, endpoint or selection. Saving credentials alone
-does not test inference.
+In an editor, `/setup` and `/setup ui` post the private loopback link,
+attempt a browser launch and return control to the conversation. A background
+watcher handles completion. The separate protocol `authenticate` request for
+`local_setup_page` waits for the user. With web setup disabled, show the
+shell command `yolop setup ui` without starting a provider login.
 
 The setup link ends in 33 random ASCII letters and digits so editor link
-detectors include the full token. Split shows the provider picker alongside
-its settings, Grid opens one provider at a time, and List expands settings
-in place. Switching providers never submits a key. The Model menu tab saves
-each edit immediately. Testing a model requires an explicit paid request.
+detectors include the full token. No usable connection opens onboarding.
+Choose ChatGPT, OpenRouter, a key or a local server. Browser and device flows
+keep results in memory until the matching form is confirmed. Cancellation,
+expiry and a superseding login drop the pending result. A rejected form must
+leave credentials, endpoint and selection intact. Saving does not test inference.
+
+Returning users see the default and connected providers. Adding a provider
+preserves the default unless explicitly changed. Favorite edits persist
+immediately. Testing a model is a separate, potentially billable action.
+The process remembers the most recent failed provider and model for recovery
+guidance without saving raw errors or conversation contents.
 
 `/provider`, `/login`, `/logout` and `/model` are local commands in both
 protocol versions. A named logout clears only that provider. Protocol logout clears the
@@ -175,17 +181,14 @@ advertised.
   `http://127.0.0.1:<port>/setup?t=<token>`, and resolves once the form is
   submitted, so the client's own authenticating state tracks the real flow.
 - The form writes provider, API key, base URL, and model into the same settings
-  the TUI overlay writes, then makes that provider the default. The credential
+  the TUI overlay writes. First setup selects the provider. The credential
   goes over loopback into the settings store, never through the ACP transcript
   or the session log. An invalid submission leaves settings intact. The form says what is missing,
   judged by the same predicate that builds the ACP model list.
-- Plain `/setup` and `/setup login` fall back to this method when the active
-  provider advertises no browser login of its own, and `/setup token` points at
-  it instead of at the environment.
 - Trust boundary, matching the OAuth callback listeners in `src/auth/`: loopback
   bind only, an unguessable per-page token, a `Host` check so a hostile page
-  cannot drive it by DNS rebinding, and teardown once a provider is saved or
-  after ten minutes.
+  cannot drive it by DNS rebinding, and teardown on first setup, Done or the
+  ten-minute deadline.
 
 With no usable provider, a new or resumed session offers setup in chat.
 A message sent during setup remains an in-memory draft for the open session.
@@ -313,8 +316,8 @@ can activate the skill.
 
 ACP v1 command input only standardises an unstructured `input.hint`. yolop also
 adds compatible extension metadata under `_meta["yolop.dev/command"]` so richer
-clients can render command argument suggestions (for example `/setup login`,
-`/setup status`, `/setup provider openai`, or `/setup effort high`). Standard clients ignore
+clients can render command argument suggestions (for example `/setup ui`,
+`/setup status`, or `/setup help`). Standard clients ignore
 this metadata and still see the command name, description, and hint. After a
 system command runs, yolop re-emits `available_commands_update` so clients can
 refresh any state-sensitive command UI.

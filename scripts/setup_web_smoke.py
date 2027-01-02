@@ -1,9 +1,14 @@
 """Exercise the loopback setup service in Chromium with an isolated profile."""
 
 import argparse
+import os
 import re
 import select
 import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -29,8 +34,17 @@ model="claude-sonnet-4-6"
 provider="openrouter"
 model="meta/muse-spark-1.3-contributor"
 """)
+        # Capture browser launches locally. Never submit real account credentials.
+        for name in ("open", "xdg-open"):
+            opener = cwd / name
+            opener.write_text("""#!/bin/sh
+printf '%s' "$1" > "$HOME/launch"
+""")
+            opener.chmod(0o700)
+        env["PATH"] = str(cwd) + os.pathsep + env["PATH"]
+        env["YOLOP_CHATGPT_SIGN_IN"] = "codex"
         proc = subprocess.Popen(
-            cmd + ["setup", "web"],
+            cmd + ["setup", "ui"],
             cwd=cwd,
             env=env,
             stderr=subprocess.PIPE,
@@ -59,29 +73,40 @@ model="meta/muse-spark-1.3-contributor"
 
             assert page.goto(link[:-1]).status == 403
             assert page.goto(link).status == 200
-            snap("split")
-            page.locator("button[value=openai]").click()
-            snap("openai")
+
+            def link_to(text):
+                page.get_by_role("link", name=text, exact=True).click()
+
+            def click(text):
+                page.get_by_role("button", name=text, exact=True).click()
+
+            snap("settings")
+            link_to("＋ Add provider")
+            page.get_by_role("link", name="OpenAI API key").click()
             page.locator("input[name=token]").fill("discard-me")
-            page.locator("button[value=codex]").click()
-            assert page.locator("[name=token]").count() == 0
+            link_to("← Back")
             assert "discard-me" not in page.url + path.read_text()
-            page.get_by_text("Grid", exact=True).click()
-            snap("grid")
-            page.locator("button[value=custom]").click()
-            assert page.locator("[name=base_url]").is_visible()
+            link_to("＋ Add provider")
+            page.get_by_role("link", name="Custom endpoint").click()
             before = path.read_text()
             page.locator("input[name=base_url]").fill("ftp://localhost")
+            page.locator("input[name=model]").fill("fixture")
             page.locator("input[name=token]").fill("rejected-key")
-            page.locator("button[value=save]").click()
+            click("Save changes")
             assert page.get_by_role("alert").is_visible()
-            assert page.locator("input[name=base_url]").is_visible()
             assert "rejected-key" not in page.content()
             assert path.read_text() == before
-            page.get_by_text("List", exact=True).click()
-            page.locator(".row > summary").first.click()
-            snap("list")
-            page.get_by_text("Model menu", exact=True).click()
+            page.locator("input[name=base_url]").fill(url)
+            page.locator("input[name=model]").fill("fixture")
+            click("Save changes")
+            assert 'default_provider = "anthropic"' in path.read_text()
+            assert url in path.read_text()
+            link_to("Change")
+            page.get_by_role("link", name="OpenRouter").click()
+            click("Set default")
+            assert 'default_provider = "openrouter"' in path.read_text()
+            assert "Default updated" in page.locator("body").inner_text()
+            link_to("Favorite models")
             snap("models")
             page.locator(".entry").last.get_by_title("Move up").click()
             assert "muse-spark" in page.locator(".entry").first.inner_text()
@@ -92,25 +117,58 @@ model="meta/muse-spark-1.3-contributor"
             assert "demo:free" in path.read_text()
             page.set_viewport_size({"width": 390, "height": 844})
             snap("phone-models")
-            page.get_by_text("Providers", exact=True).click()
-            snap("phone-split")
-            page.get_by_text("Grid", exact=True).click()
-            snap("phone-grid")
-            page.get_by_text("List", exact=True).click()
-            page.locator(".row > summary").first.click()
-            snap("phone-list")
-            page.get_by_text("Disconnect Anthropic").click()
-            page.get_by_role("button", name="Confirm logout").click()
-            assert "secret-test" not in path.read_text()
-            page.locator(".row > summary").filter(has_text="OpenRouter").click()
-            page.get_by_text("Disconnect OpenRouter").click()
-            page.get_by_role("button", name="Confirm logout").click()
-            assert "dummy-key" not in path.read_text()
-            page.get_by_text("Split", exact=True).click()
-            assert page.get_by_role("button", name="Connect provider").is_visible()
-            assert "llmsim" not in page.content()
-            snap("disconnected")
-            page.locator("button[value=custom]").click()
+            link_to("Providers")
+            snap("phone-settings")
+            for name in ["OpenRouter", "Custom endpoint", "Anthropic"]:
+                link_to("Manage " + name)
+                page.get_by_text("Disconnect " + name, exact=True).click()
+                click("Confirm logout")
+            assert (
+                "secret-test" not in path.read_text()
+                and "dummy-key" not in path.read_text()
+            )
+            assert page.get_by_role("link", name="Use my ChatGPT").is_visible()
+            page.goto(link)
+            snap("phone-welcome")
+            page.set_viewport_size({"width": 1160, "height": 850})
+            snap("welcome")
+            page.get_by_role("link", name="Use an API key").click()
+            snap("keys")
+            page.get_by_role("link", name="OpenRouter").click()
+            assert page.locator("input[name=token]").is_visible()
+            snap("openrouter")
+            before = path.read_text()
+            click("Sign in with OpenRouter")
+            launch = Path(env["HOME"]) / "launch"
+            for _ in range(100):
+                if launch.exists() and launch.read_text().startswith(
+                    "https://openrouter.ai/"
+                ):
+                    break
+                time.sleep(0.05)
+            auth = urllib.parse.urlparse(launch.read_text())
+            assert auth.hostname == "openrouter.ai"
+            params = urllib.parse.parse_qs(auth.query)
+            assert params["code_challenge_method"] == ["S256"]
+            callback = params["callback_url"][0]
+            assert urllib.parse.urlparse(callback).hostname == "127.0.0.1"
+            try:
+                urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                    callback + "?error=access_denied", timeout=5
+                )
+            except urllib.error.HTTPError as err:
+                assert err.code == 400
+            else:
+                raise AssertionError("Expected OAuth denial")
+            click("Return to setup")
+            assert path.read_text() == before
+            page.get_by_role("link", name="Use my ChatGPT").click()
+            assert page.locator("input[name=token]").count() == 0
+            assert page.get_by_role("button", name="Use a device code").is_visible()
+            click("Sign in with ChatGPT")
+            click("Cancel sign-in")
+            assert path.read_text() == before
+            page.get_by_role("link", name="Use a local server").click()
             page.locator("input[name=base_url]").fill(url)
             page.locator("input[name=token]").fill("hidden-key")
             page.locator("input[name=model]").fill("fixture")
@@ -120,7 +178,9 @@ model="meta/muse-spark-1.3-contributor"
                 "hidden-key" in path.read_text() and "hidden-key" not in page.content()
             )
             browser.close()
-            print("Web setup layouts, model edits, logout and saving verified.")
+            print(
+                "Web onboarding, OAuth recovery, settings, favorites and logout verified."
+            )
         finally:
             if proc.poll() is None:
                 proc.terminate()

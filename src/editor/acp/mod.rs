@@ -2061,18 +2061,15 @@ mod tests {
             .expect("setup command");
         assert_eq!(
             setup["description"],
-            "Configure providers or open /setup web. Arguments: action (optional): web | login | logout | status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>"
+            "Manage providers and models. Arguments: action (optional): ui | status | help"
         );
         assert_eq!(setup["input"]["hint"], "<action>");
         let suggestions = setup["_meta"]["yolop.dev/command"]["args"][0]["suggestions"]
             .as_array()
             .expect("setup suggestions");
-        assert!(
-            suggestions.iter().any(|s| s == "web")
-                && suggestions.iter().any(|s| s == "login")
-                && suggestions.iter().any(|s| s == "status")
-                && suggestions.iter().any(|s| s == "provider openai"),
-            "expected setup choices in command metadata, got: {setup:?}"
+        assert_eq!(
+            suggestions,
+            &vec![json!("ui"), json!("status"), json!("help")]
         );
     }
 
@@ -2150,10 +2147,10 @@ mod tests {
         let run = with_sdk_client(fixed("unwanted inference"), |client| async move {
             let mut session = client.new_session().await?;
             let _ = collect_available_commands(&mut session).await?;
-            SdkClient::prompt(&mut session, "/setup web").await
+            SdkClient::prompt(&mut session, "/setup ui").await
         })
         .await;
-        assert!(run.assistant_text().contains("yolop setup web"));
+        assert!(run.assistant_text().contains("yolop setup ui"));
         assert!(!run.assistant_text().contains("unwanted inference"));
     }
 
@@ -2176,7 +2173,7 @@ mod tests {
         let run = with_factory(factory, |client| async move {
             let mut session = client.new_session().await?;
             let _ = collect_available_commands(&mut session).await?;
-            SdkClient::prompt(&mut session, "/setup web").await
+            SdkClient::prompt(&mut session, "/setup").await
         })
         .await;
         assert!(run.assistant_text().contains(url));
@@ -2214,11 +2211,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn plain_setup_runs_advertised_acp_authentication() {
+    async fn explicit_setup_login_runs_advertised_acp_authentication() {
         let run = with_sdk_client(fixed("model should not run"), |client| async move {
             let mut session = client.new_session().await?;
             let _ = collect_available_commands(&mut session).await?;
-            SdkClient::prompt(&mut session, "/setup").await
+            SdkClient::prompt(&mut session, "/setup login").await
         })
         .await;
 

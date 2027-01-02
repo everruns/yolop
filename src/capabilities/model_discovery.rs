@@ -253,7 +253,7 @@ pub(crate) fn catalog_error(provider: &str, error: &anyhow::Error) -> anyhow::Er
         });
     match status {
         Some(code @ (401 | 403)) => anyhow!(
-            "{provider} catalog access denied (HTTP {code}). Use /login {provider} or /setup web."
+            "{provider} catalog access denied (HTTP {code}). Use /login {provider} or /setup ui."
         ),
         Some(429) => {
             anyhow!("{provider} rate limit (HTTP 429). Retry later or switch with /provider.")

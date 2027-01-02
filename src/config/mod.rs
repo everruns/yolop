@@ -789,6 +789,8 @@ pub(crate) fn save_table_to(path: &Path, table: &Table) -> Result<()> {
 /// optional sparse profile stay separate in memory; snapshots merge them for
 /// reads, while mutations flush only their owning layer via atomic rename.
 pub struct SettingsStore {
+    // Process-local setup guidance. Never retain provider errors or conversation content.
+    pub(crate) last_failed_model: Mutex<Option<(String, String)>>,
     #[cfg(test)]
     pub(crate) test_catalogs: Mutex<BTreeMap<String, Vec<String>>>,
     path: PathBuf,
@@ -865,6 +867,7 @@ impl SettingsStore {
             path,
             #[cfg(test)]
             test_catalogs: Default::default(),
+            last_failed_model: Default::default(),
             inner: Mutex::new(SettingsState {
                 base: settings,
                 base_fingerprint,
@@ -885,6 +888,7 @@ impl SettingsStore {
             path,
             #[cfg(test)]
             test_catalogs: Default::default(),
+            last_failed_model: Default::default(),
             inner: Mutex::new(SettingsState {
                 base: settings,
                 base_fingerprint,
@@ -1260,14 +1264,27 @@ impl SettingsStore {
         key: &str,
         url: &str,
         model: &str,
+        select: bool,
+        auth: Option<CodexAuth>,
     ) -> Result<()> {
+        let _lease = auth
+            .as_ref()
+            .map(|_| oauth_store::rotation_lock(&self.path))
+            .transpose()?;
         let mut state = self.lock_fresh_for_update()?;
         let mut next = (*state).clone();
+        let credentials_changed = auth.is_some() || !key.is_empty();
+        if let Some(auth) = auth {
+            Self::check_registration(&next.base, &auth)?;
+            next.base.codex_auth = Some(auth);
+        }
         if !key.is_empty() {
             next.base.tokens.insert(provider.into(), key.into());
         }
         if let Some(profile) = &mut next.profile {
-            profile.overlay.default_provider = Some(Some(provider.into()));
+            if select {
+                profile.overlay.default_provider = Some(Some(provider.into()));
+            }
             if !url.is_empty() {
                 profile
                     .overlay
@@ -1280,17 +1297,19 @@ impl SettingsStore {
                     .default_models
                     .insert(provider.into(), Some(model.into()));
             }
-            if !key.is_empty() {
+            if credentials_changed {
                 self.save_base_locked(&mut next)?;
             }
             if let Err(err) = self.save_overlay_locked(&mut next) {
-                if !key.is_empty() {
+                if credentials_changed {
                     self.save_base_locked(&mut state)?;
                 }
                 return Err(err);
             }
         } else {
-            next.base.default_provider = Some(provider.into());
+            if select {
+                next.base.default_provider = Some(provider.into());
+            }
             if !url.is_empty() {
                 next.base.base_urls.insert(provider.into(), url.into());
             }
@@ -1387,16 +1406,10 @@ impl SettingsStore {
         Ok(existed)
     }
 
-    pub fn set_codex_auth(&self, auth: CodexAuth) -> Result<()> {
-        let _lease = oauth_store::rotation_lock(&self.path)?;
-        self.set_codex_auth_under_lease(auth)
-    }
-    pub(crate) fn set_codex_auth_under_lease(&self, auth: CodexAuth) -> Result<()> {
-        let mut guard = self.lock_fresh_for_update()?;
+    fn check_registration(settings: &Settings, auth: &CodexAuth) -> Result<()> {
         if let Some(grant) = &auth.open_source {
             anyhow::ensure!(
-                guard
-                    .base
+                settings
                     .chatgpt_registration
                     .as_ref()
                     .is_some_and(|registration| auth.client_id.as_deref()
@@ -1405,6 +1418,16 @@ impl SettingsStore {
                 "ChatGPT login no longer matches the saved registration. Try again."
             );
         }
+        Ok(())
+    }
+
+    pub fn set_codex_auth(&self, auth: CodexAuth) -> Result<()> {
+        let _lease = oauth_store::rotation_lock(&self.path)?;
+        self.set_codex_auth_under_lease(auth)
+    }
+    pub(crate) fn set_codex_auth_under_lease(&self, auth: CodexAuth) -> Result<()> {
+        let mut guard = self.lock_fresh_for_update()?;
+        Self::check_registration(&guard.base, &auth)?;
         guard.base.codex_auth = Some(auth);
         self.save_base_locked(&mut guard)
     }
@@ -1667,10 +1690,10 @@ mod tests {
         let path = dir.path().join("settings.toml");
         let endpoint = "https://example.test/v1";
         settings
-            .save_provider_form("custom", "fixture-key", endpoint, "first")
+            .save_provider_form("custom", "fixture-key", endpoint, "first", true, None)
             .unwrap();
         settings
-            .save_provider_form("custom", "", "", "second")
+            .save_provider_form("custom", "", "", "second", true, None)
             .unwrap();
         let global = SettingsStore::open(path.clone()).snapshot();
         assert_eq!(global.token_for("custom"), Some("fixture-key"));

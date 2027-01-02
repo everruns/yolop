@@ -3,21 +3,18 @@ use super::{PAGE_PATH, SETUP_PROVIDERS, html_escape as esc, provider_is_usable, 
 use crate::config::Settings;
 use std::fmt::Write;
 
-// Partner marks from Everruns' integration cards (Simple Icons 13.21.0, CC0).
+// Everruns provider-icon.tsx and integration cards. OpenRouter via lobehub/lobe-icons (MIT).
 fn logo(provider: &str) -> String {
     let mark = match provider {
-        "openai" => include_str!("logos/openai.svg"),
         "anthropic" => include_str!("logos/anthropic.svg"),
         "meta" => include_str!("logos/meta.svg"),
         "google" => include_str!("logos/gemini.svg"),
         "vercel" => include_str!("logos/vercel.svg"),
         "cloudflare" => include_str!("logos/cloudflare.svg"),
-        "codex" => {
-            r##"<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="7" fill="#2267eb"/><path d="m6 8 4 4-4 4m6 0h6" stroke="white" stroke-width="2" fill="none"/></svg>"##
-        }
-        "openrouter" => {
-            r#"<svg viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.5" fill="none" d="M2 12h4c5 0 4-7 10-7h4m-14 7c5 0 4 7 10 7h4M16 1l5 4-5 4m0 6 5 4-5 4"/></svg>"#
-        }
+        "codex" | "openai" => include_str!("logos/openai.svg"),
+        "openrouter" => include_str!("logos/openrouter.svg"),
+        "custom" => include_str!("logos/server.svg"),
+        "key" => include_str!("logos/key.svg"),
         "mistral" => {
             r##"<svg viewBox="0 0 20 20"><path fill="#ff7900" d="M0 18V2h4v4h4v4h4V6h4V2h4v16h-4v-8h-4v4H8v-4H4v8z"/></svg>"##
         }
@@ -35,146 +32,6 @@ fn logo(provider: &str) -> String {
         }
     };
     format!(r#"<span class="logo" aria-hidden="true">{mark}</span>"#)
-}
-
-fn status(s: &Settings, p: &str) -> &'static str {
-    if provider_is_usable(s, p) {
-        if s.default_provider.as_deref() == Some(p) {
-            "Default"
-        } else {
-            "Connected"
-        }
-    } else if p == "local" {
-        "Unavailable"
-    } else {
-        ""
-    }
-}
-
-fn fields(s: &Settings, p: &str, action: &str) -> String {
-    let title = provider_label(p);
-    let connected = provider_is_usable(s, p);
-    let mut text = format!(
-        r#"<div class="identity">{}<div><h2>{title}</h2><small>{}</small></div></div>"#,
-        logo(p),
-        match p {
-            "codex" => "ChatGPT subscription",
-            "custom" => "OpenAI-compatible server",
-            "ollama" => "Local model server",
-            "local" => "In-process engine",
-            _ if connected => "Connection settings",
-            _ => "Connect with an API key",
-        }
-    );
-    if p == "local" {
-        text.push_str("<p>Local inference is suspended. Use Ollama or a custom endpoint to run a local model.</p>");
-        return text;
-    }
-    if p == "codex" && !connected {
-        text.push_str("<h3>Sign in with ChatGPT</h3><p>Close setup with Done, then run this command in your terminal. A browser window will open for sign-in.</p><code>yolop setup login codex</code>");
-        return text;
-    }
-    if p == "ollama" && !connected {
-        text.push_str("<p>Start Ollama and set <code>OLLAMA_BASE_URL</code> before starting Yolop. You can also use Custom endpoint with your local server URL.</p>");
-        return text;
-    }
-    write!(text,r#"<form method="post" action="{action}" autocomplete="off"><input type="hidden" name="provider" value="{p}">"#).unwrap();
-    if p == "custom" {
-        text.push_str(r#"<label>Base URL<input type="url" name="base_url" placeholder="http://localhost:8080/v1" spellcheck="false"></label>"#);
-        if connected {
-            text.push_str("<small>Leave blank to keep the current endpoint.</small>");
-        }
-    }
-    if !matches!(p, "codex" | "ollama") {
-        let optional = if connected || p == "custom" {
-            "<em>Optional</em>"
-        } else {
-            ""
-        };
-        let hint = if connected {
-            "Leave blank to keep your current key"
-        } else {
-            "Paste your API key"
-        };
-        write!(text,r#"<label>API key {optional}<input name="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="{hint}"></label>"#).unwrap();
-    }
-    let model = esc(s.model_for(p).unwrap_or("Provider default"));
-    let save = if connected {
-        "Save changes"
-    } else {
-        "Connect provider"
-    };
-    write!(text,r#"<label>Default model <em>Optional</em><input name="model" placeholder="{model}" spellcheck="false"></label>
-    <small>Leave blank to keep the default. You can switch later with <b>/model</b>.</small>
-    <div class="bottom"><span>Sets the provider for new sessions.</span><button class="primary" name="operation" value="save">{save} <span aria-hidden="true">→</span></button></div></form>"#).unwrap();
-    if s.has_token(p)
-        || (p == "codex" && s.has_codex_auth())
-        || (p == "custom" && s.base_url_for(p).is_some())
-    {
-        write!(text,r#"<details class="logout"><summary>Disconnect {title}</summary><form method="post" action="{action}"><input type="hidden" name="provider" value="{p}"><p>This removes the saved connection on this machine. Environment variables stay in place.</p><button name="operation" value="logout">Confirm logout</button></form></details>"#).unwrap();
-    }
-    text
-}
-
-fn providers(
-    s: &Settings,
-    layout: &str,
-    selected: Option<&str>,
-    action: &str,
-    token: &str,
-) -> String {
-    let mut providers = SETUP_PROVIDERS.to_vec();
-    providers.sort_by_key(|p| (*p == "local", !provider_is_usable(s, p)));
-    let active = selected
-        .or(s.default_provider.as_deref())
-        .filter(|p| providers.contains(p))
-        .unwrap_or(providers[0]);
-    let mut html = String::new();
-    if layout == "grid" && selected.is_some() {
-        return format!(
-            r#"<section class="card focus"><a href="{action}">← All providers</a>{}</section>"#,
-            fields(s, active, action)
-        );
-    }
-    if layout != "list" {
-        write!(html,r##"<form class="picker" action="{PAGE_PATH}#settings" method="get"><input type="hidden" name="view" value="{layout}">"##).unwrap();
-    }
-    for p in providers {
-        let name = provider_label(p);
-        let info = status(s, p);
-        let tile = format!(
-            r#"<span class="name">{}</span><span class="status">{info}</span>"#,
-            name
-        );
-        if layout == "list" {
-            let open = if selected == Some(p) { " open" } else { "" };
-            write!(html,r#"<details class="row {p}"{open}><summary>{}{tile}<span class="plus">+</span></summary><section>{}</section></details>"#,logo(p),fields(s,p,action)).unwrap();
-        } else {
-            let current = layout == "split" && p == active;
-            write!(
-                html,
-                r#"<button name="provider" value="{p}" aria-pressed="{current}">{}{tile}</button>"#,
-                logo(p)
-            )
-            .unwrap();
-        }
-    }
-    if layout != "list" {
-        write!(
-            html,
-            r#"<input type="hidden" name="t" value="{token}"></form>"#
-        )
-        .unwrap();
-    }
-    if layout == "split" {
-        write!(
-            html,
-            r#"<section class="card" id="settings">{}</section>"#,
-            fields(s, active, action)
-        )
-        .unwrap();
-    }
-    html
 }
 
 fn models(s: &Settings, action: &str) -> String {
@@ -207,6 +64,9 @@ fn models(s: &Settings, action: &str) -> String {
     }
     write!(html,r#"<h3>Search the catalog</h3><form class="add" method="post" action="{action}"><input aria-label="Search query" name="target" required placeholder="Model name"><select name="source" aria-label="Catalog provider">"#).unwrap();
     for &p in SETUP_PROVIDERS {
+        if p == "local" {
+            continue;
+        }
         let selected = if s.default_provider.as_deref() == Some(p) {
             "selected"
         } else {
@@ -225,67 +85,375 @@ fn models(s: &Settings, action: &str) -> String {
     html
 }
 
+pub(super) const MANAGE: &str = r#"<input type="hidden" name="manage" value="1">"#;
+
+pub(super) fn shell(header: &str, body: &str, compact: bool, extra: &str) -> String {
+    let class = if compact { "compact" } else { "" };
+    let style = include_str!("style.css");
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{extra}<title>Yolop · Setup</title><style>{style}</style></head><body><main class="{class}"><header><strong><b>›_</b> yolop</strong>{header}</header><article>{body}</article></main></body></html>"#
+    )
+}
+
+pub(super) fn closed(saved: bool) -> String {
+    let (title, detail) = if saved {
+        (
+            "Connection saved",
+            "Return to Yolop. Send your message when ready. No test request was sent.",
+        )
+    } else {
+        (
+            "Setup closed",
+            "You can close this tab and return to Yolop.",
+        )
+    };
+    shell("", &format!("<h1>{title}</h1><p>{detail}</p>"), true, "")
+}
+
+pub(super) fn notice(result: Option<Result<String, String>>) -> String {
+    match result {
+        Some(Err(e)) => format!(
+            r#"<div class="notice error" role="alert">{}</div>"#,
+            esc(&e)
+        ),
+        Some(Ok(m)) => format!(r#"<div class="notice" role="status">{}</div>"#, esc(&m)),
+        None => String::new(),
+    }
+}
+
+fn model(s: &Settings, p: &str) -> String {
+    s.model_for(p)
+        .map(str::to_owned)
+        .or_else(|| {
+            crate::runtime::ProviderChoice::default_for_provider_name(p)
+                .ok()
+                .map(|c| c.model_id().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn save_label(manage: bool) -> &'static str {
+    if manage {
+        "Save changes"
+    } else {
+        "Save and return to Yolop"
+    }
+}
+
+pub(super) fn model_fields(s: &Settings, p: &str, manage: bool, op: &str, save: &str) -> String {
+    let current = esc(&model(s, p));
+    let required = if p == "custom" && current.is_empty() {
+        "required"
+    } else {
+        ""
+    };
+    let mut options = String::new();
+    for entry in s.model_list().iter().filter(|e| e.provider == p) {
+        write!(
+            options,
+            r#"<option value="{}"></option>"#,
+            esc(&entry.model)
+        )
+        .unwrap();
+    }
+    let mut html = format!(
+        r#"<label>Model<input name="model" placeholder="{current}" list="favorites" spellcheck="false" {required}></label><datalist id="favorites">{options}</datalist>"#
+    );
+    if required.is_empty() {
+        html.push_str("<small>Leave blank to keep the model shown.</small>");
+    }
+    if manage {
+        if s.default_provider.as_deref() == Some(p) {
+            html.push_str("<p>This provider is already the default for new sessions.</p>");
+        } else {
+            html.push_str(
+                r#"<label><input type="checkbox" name="default"> Use for new sessions</label>"#,
+            );
+        }
+    } else {
+        html.push_str("<p>This sets the default for new sessions.</p>");
+    }
+    write!(
+        html,
+        r#"<button class="primary" name="operation" value="{op}">{save}</button>"#
+    )
+    .unwrap();
+    html
+}
+
+fn fields(s: &Settings, p: &str, manage: bool, action: &str) -> String {
+    let name = provider_label(p);
+    let connected = provider_is_usable(s, p);
+    let flag = if manage { MANAGE } else { "" };
+    let form = format!(
+        r#"<form method="post" action="{action}" autocomplete="off">{flag}<input type="hidden" name="provider" value="{p}">"#
+    );
+    let mut html = format!(r#"<h1 class="flex">{}{name}</h1>"#, logo(p));
+    if p == "local" {
+        return format!(
+            "{html}<p>In-process inference is suspended. Use an Ollama or OpenAI-compatible server.</p>"
+        );
+    }
+    if p == "ollama" && !connected {
+        return format!(
+            "{html}<p>Set OLLAMA_BASE_URL before starting Yolop or use a custom endpoint.</p>"
+        );
+    }
+    if matches!(p, "openrouter" | "codex") {
+        let service = if p == "codex" {
+            "ChatGPT"
+        } else {
+            "OpenRouter"
+        };
+        write!(html,r#"<p>Approve access in your browser, then return here to choose a model.</p>{form}<button class="primary" name="operation" value="oauth">Sign in with {service}</button></form>"#).unwrap();
+        if p == "codex" && crate::auth::codex::device_sign_in_client_id(s).is_ok() {
+            write!(
+                html,
+                r#"{form}<button name="operation" value="device">Use a device code</button></form>"#
+            )
+            .unwrap();
+        }
+        if p == "codex" && !connected {
+            return html;
+        }
+        if p == "openrouter" {
+            html.push_str("<h3>Or use an API key</h3>");
+        }
+    }
+    html.push_str(&form);
+    if p == "custom" {
+        let required = if connected { "" } else { "required" };
+        write!(html,r#"<label>Base URL<input type="url" name="base_url" placeholder="http://localhost:11434/v1" spellcheck="false" {required}></label>"#).unwrap();
+        if connected {
+            html.push_str("<small>Leave blank to keep the current endpoint.</small>");
+        }
+    }
+    if !matches!(p, "codex" | "ollama") {
+        let label = if connected {
+            "Replace API key"
+        } else {
+            "API key"
+        };
+        let hint = if connected {
+            "Leave blank to keep your current key"
+        } else {
+            "Paste your API key"
+        };
+        let attr = if connected || p == "custom" {
+            ""
+        } else {
+            "required"
+        };
+        write!(html,r#"<label>{label}<input name="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="{hint}" {attr}></label>"#).unwrap();
+    }
+    html.push_str(&model_fields(s, p, manage, "save", save_label(manage)));
+    html.push_str("</form>");
+    if s.has_token(p)
+        || (p == "codex" && s.has_codex_auth())
+        || (p == "custom" && s.base_url_for(p).is_some())
+    {
+        write!(html,r#"<details class="logout"><summary>Disconnect {name}</summary>{form}<p>This removes the saved connection on this machine. Favorites and environment variables stay in place.</p><button name="operation" value="logout">Confirm logout</button></form></details>"#).unwrap();
+    }
+    html
+}
+
+fn row(url: &str, p: &str, title: &str, detail: &str) -> String {
+    format!(
+        r#"<a class="row" href="{url}">{}<span><strong>{title}</strong><small>{detail}</small></span></a>"#,
+        logo(p)
+    )
+}
+
+fn connection(s: &Settings, p: &str) -> &'static str {
+    if !provider_is_usable(s, p) {
+        return "Disconnected";
+    }
+    if crate::runtime::Provider::from_name(p).is_some_and(|v| {
+        v.presence_env_vars()
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+    }) {
+        return "Environment variable";
+    }
+    match p {
+        "codex" => "ChatGPT sign-in",
+        "custom" => "Saved endpoint",
+        _ => "Saved API key",
+    }
+}
+
 pub(super) fn page(
     s: &Settings,
     token: &str,
     view: &str,
     selected: Option<&str>,
-    notice: Option<Result<String, String>>,
+    result: Option<Result<String, String>>,
+    failed: Option<&(String, String)>,
 ) -> String {
     let token = esc(token);
-    let selected = selected.filter(|p| SETUP_PROVIDERS.contains(p));
-    let layout = match view {
-        "grid" | "list" | "models" => view,
-        _ => "split",
-    };
     let url = |v: &str| format!("{PAGE_PATH}?view={v}&amp;t={token}");
-    let action = url(layout);
-    let is_menu = layout == "models";
-    let mut switches = String::new();
-    if !is_menu {
-        for (v, label, icon) in [
-            ("split", "Split", "M3 4h18v16H3zM10 4v16"),
-            (
-                "grid",
-                "Grid",
-                "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
-            ),
-            ("list", "List", "M3 5h18M3 12h18M3 19h18"),
-        ] {
-            write!(switches,r#"<a href="{}" aria-current="{}"><svg viewBox="0 0 24 24"><path d="{icon}"/></svg>{label}</a>"#,url(v),v==layout).unwrap();
+    let edit = |p: &str| url(&format!("edit&amp;provider={p}"));
+    let connected = crate::capabilities::model_discovery::any_provider_connected(s);
+    let view = match view {
+        "auto" if !connected => "welcome",
+        v => v,
+    };
+    let mut body = notice(result);
+    let done = format!(
+        r#"<form method="post" action="{}"><button name="operation" value="done">Done</button></form>"#,
+        url("manage")
+    );
+    let mut header = done;
+    let mut compact = true;
+    let manage = url("manage");
+    let back = |label: &str, v: &str| format!(r#"<a class="back" href="{}">← {label}</a>"#, url(v));
+    match view {
+        "welcome" => {
+            header = format!(r#"<a href="{manage}">Manage settings</a>"#);
+            body.push_str(r#"<div class="eyebrow">Welcome to Yolop</div><h1>How do you want to connect?</h1><p>Choose the access you already have.</p>"#);
+            for (p, title, detail) in [
+                (
+                    "codex",
+                    "Use my ChatGPT subscription",
+                    "Sign in with your browser",
+                ),
+                (
+                    "openrouter",
+                    "Sign in with OpenRouter",
+                    "Authorize in your browser with OAuth",
+                ),
+                (
+                    "key",
+                    "Use an API key",
+                    "Anthropic, OpenAI, Gemini or OpenRouter",
+                ),
+                (
+                    "custom",
+                    "Use a local server",
+                    "Ollama or an OpenAI-compatible endpoint",
+                ),
+            ] {
+                let dest = if p == "key" {
+                    url("keys")
+                } else {
+                    url(&format!("connect&amp;provider={p}"))
+                };
+                body.push_str(&row(&dest, p, title, detail));
+            }
+        }
+        "keys" | "add" | "choose" => {
+            let keys = view == "keys";
+            let choose = view == "choose";
+            body.push_str(&back("Back", if keys { "welcome" } else { "manage" }));
+            body.push_str(if choose {
+                "<h1>Choose a default</h1><p>Select a connection to review its model.</p>"
+            } else {
+                "<h1>Connect a provider</h1>"
+            });
+            let next = if keys {
+                "connect"
+            } else if choose {
+                "default"
+            } else {
+                "edit"
+            };
+            for &p in SETUP_PROVIDERS {
+                if p == "local"
+                    || (keys && matches!(p, "codex" | "ollama" | "custom"))
+                    || (choose && !provider_is_usable(s, p))
+                {
+                    continue;
+                }
+                let detail = if choose {
+                    esc(&model(s, p))
+                } else if provider_is_usable(s, p) {
+                    "Connected".into()
+                } else {
+                    match p {
+                        "codex" => "Browser sign-in",
+                        "custom" => "OpenAI-compatible server",
+                        "ollama" => "Local server",
+                        "openrouter" => "OAuth or API key",
+                        _ => "API key",
+                    }
+                    .to_string()
+                };
+                body.push_str(&row(
+                    &url(&format!("{next}&amp;provider={p}")),
+                    p,
+                    provider_label(p),
+                    &detail,
+                ));
+            }
+        }
+        "default"
+            if selected
+                .is_some_and(|p| SETUP_PROVIDERS.contains(&p) && provider_is_usable(s, p)) =>
+        {
+            let p = selected.unwrap();
+            body.push_str(&back("Back", "choose"));
+            write!(body,r#"<h1>Use {} by default</h1><form method="post" action="{manage}">{MANAGE}<input type="hidden" name="default" value="1"><input type="hidden" name="provider" value="{p}">{}</form>"#,provider_label(p),model_fields(s,p,false,"save","Set default")).unwrap();
+        }
+        "connect" | "edit" if selected.is_some_and(|p| SETUP_PROVIDERS.contains(&p)) => {
+            let p = selected.unwrap();
+            let manage = view == "edit";
+            body.push_str(&back(
+                "Back",
+                if manage {
+                    "manage"
+                } else if matches!(p, "codex" | "openrouter" | "custom") {
+                    "welcome"
+                } else {
+                    "keys"
+                },
+            ));
+            body.push_str(&fields(s, p, manage, &url(view)));
+        }
+        _ => {
+            compact = false;
+            let menu = view == "models";
+            write!(body,r#"<div class="between"><div><h1>Model settings</h1><small>Local configuration · New sessions</small></div><a class="primary" href="{}">＋ Add provider</a></div>"#,url("add")).unwrap();
+            if let Some((p, id)) = failed.filter(|(p, _)| SETUP_PROVIDERS.contains(&p.as_str())) {
+                write!(body,r#"<div class="warning"><strong>A turn failed with {}</strong><p>Check access or choose a different model. Setup won’t resend your message.</p><div class="between"><a href="{}">Inspect {}</a><a href="{}">Choose replacement</a></div></div>"#,esc(id),edit(p),provider_label(p),url(if connected {"choose"} else {"add"})).unwrap();
+            }
+            if let Some(p) = s
+                .default_provider
+                .as_deref()
+                .filter(|p| SETUP_PROVIDERS.contains(p))
+            {
+                let label = if provider_is_usable(s, p) {
+                    "Default model"
+                } else {
+                    "Default provider disconnected"
+                };
+                write!(body,r#"<div class="box between"><div class="flex">{}<div><small>{label}</small><strong>{}</strong> · {}</div></div><a class="button" href="{}">Change</a></div>"#,logo(p),esc(&model(s,p)),provider_label(p),url(if connected {"choose"} else {"add"})).unwrap();
+            } else if connected {
+                write!(body,r#"<div class="box between">Automatic provider selection<a href="{}">Choose a default</a></div>"#,url("choose")).unwrap();
+            }
+            write!(body,r#"<nav><a href="{manage}" aria-current="{}">Providers</a><a href="{}" aria-current="{menu}">Favorite models</a></nav>"#,!menu,url("models")).unwrap();
+            if menu {
+                body.push_str(&models(s, &url("models")));
+            } else if !connected {
+                body.push_str(&row(
+                    &url("welcome"),
+                    "key",
+                    "Start setup",
+                    "No providers connected",
+                ));
+            } else {
+                for &p in SETUP_PROVIDERS {
+                    if !provider_is_usable(s, p) {
+                        continue;
+                    }
+                    let badge = if s.default_provider.as_deref() == Some(p) {
+                        r#"<small class="badge">Default</small>"#
+                    } else {
+                        ""
+                    };
+                    write!(body,r#"<div class="line">{}<div class="grow"><strong>{}</strong><small>{}</small></div>{badge}<a class="button" aria-label="Manage {}" href="{}">Manage</a></div>"#,logo(p),provider_label(p),connection(s,p),provider_label(p),edit(p)).unwrap();
+                }
+            }
         }
     }
-    let (title, subtitle, body) = if is_menu {
-        (
-            "Model menu",
-            "Choose what appears in /model. Changes save immediately.",
-            models(s, &action),
-        )
-    } else {
-        (
-            "Connect a provider",
-            "Choose the service Yolop will use for new sessions.",
-            providers(s, layout, selected, &action, &token),
-        )
-    };
-    let banner = match notice {
-        Some(Err(e)) => format!(
-            r#"<div class="notice error" role="alert">{}</div>"#,
-            esc(&e)
-        ),
-        Some(Ok(msg)) => format!(r#"<div class="notice" role="status">{}</div>"#, esc(&msg)),
-        None => String::new(),
-    };
-    let style = include_str!("style.css");
-    format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yolop · Setup</title><style>{style}</style></head>
-<body class="{layout}"><header><div class="bar"><strong><i>›_</i>yolop</strong><nav><a href="{}" aria-current="{}">Providers</a><a href="{}" aria-current="{is_menu}">Model menu</a></nav><form method="post" action="{action}"><button name="operation" value="done">Done</button></form></div></header>
-<main><div class="intro"><div><h1>{title}</h1><p>{subtitle}</p></div><nav class="views" aria-label="Provider layout">{switches}</nav></div>
-{banner}<div class="content">{body}</div>
-<footer><svg viewBox="0 0 24 24"><path d="M6 10h12v10H6zM8 10V7a4 4 0 0 1 8 0v3"/></svg> Local setup · Credentials are saved on this device.</footer>
-</main></body></html>"#,
-        url("split"),
-        !is_menu,
-        url("models")
-    )
+    shell(&header, &body, compact, "")
 }

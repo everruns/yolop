@@ -30,15 +30,18 @@ also run on pull requests in fullscreen, light and inline modes.
 
 The scheduled workflow runs `python3 scripts/setup_web_smoke.py` with
 Playwright and Chromium. Use `--chromium /path/to/chromium` for an installed
-browser and `--out /tmp/setup` for screenshots. Exercise all three provider
-layouts at desktop and phone widths, reject truncated links, check that
+browser and `--out /tmp/setup` for screenshots. Exercise onboarding and settings
+at desktop and phone widths, reject truncated links, check that
 stored keys never appear in the page, edit the model menu, log out and
-connect a loopback endpoint. No live credentials are needed.
+connect a loopback endpoint. Capture the authorization URL locally and
+exercise OpenRouter denial and ChatGPT cancellation. No live credentials
+are needed. Terminal journeys visit all four connection paths, then open
+provider management and back out of a disconnect confirmation.
 
 Run `python3 scripts/provider_smoke.py first-acp` to exercise both ACP
 versions from empty settings and with a disconnected favorite. Apply T3's
 picker membership check, restore the model and effort, and open both
-`/setup` and `/setup web` without contacting the provider. Reopen a saved
+`/setup` and `/setup ui` without contacting the provider. Reopen a saved
 session twice after removing the favorite and credential in `restart-acp`.
 
 From empty settings, send a message before setup, connect the

@@ -1523,6 +1523,19 @@ fn add_setup_commands(commands: &mut Vec<CommandDescriptor>) {
     if !commands.iter().any(|c| c.name == "login") {
         commands.push(crate::capabilities::client_commands::login_command());
     }
+    if !commands.iter().any(|c| c.name == "effort") {
+        commands.push(CommandDescriptor {
+            name: "effort".into(),
+            description: "Show or set reasoning effort".into(),
+            source: CommandSource::System,
+            args: vec![CommandArg {
+                name: "level".into(),
+                description: "Reasoning effort".into(),
+                required: false,
+                suggestions: vec![],
+            }],
+        });
+    }
     if !commands.iter().any(|c| c.name == "model") {
         commands.push(CommandDescriptor {
             name: "model".into(),
@@ -1609,15 +1622,11 @@ fn command_meta(command: &CommandDescriptor) -> Option<serde_json::Map<String, V
         "yolop.dev/command": {
             "source": source,
             "args": command.args.iter().map(|arg| {
-                let mut suggestions = arg.suggestions.clone();
-                if command.name == "setup" && !suggestions.iter().any(|value| value == "login") {
-                    suggestions.insert(0, "login".to_string());
-                }
                 json!({
                     "name": arg.name,
                     "description": arg.description,
                     "required": arg.required,
-                    "suggestions": suggestions,
+                    "suggestions": arg.suggestions,
                 })
             }).collect::<Vec<_>>()
         }
@@ -1682,7 +1691,7 @@ fn setup_token_guidance<F: RuntimeFactory>(server: &Server<F>) -> &'static str {
         .iter()
         .any(|method| method.id().to_string() == super::SETUP_PAGE_AUTH_METHOD);
     if setup_page_offered {
-        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; open `/setup web` or use `/setup login`"
+        "API keys cannot be entered over ACP because the protocol does not provide secure secret input; open `/setup ui` or use `/setup login`"
     } else {
         "API keys cannot be entered over ACP because the protocol does not provide secure secret input; configure the provider key in the agent process environment"
     }
@@ -1721,7 +1730,7 @@ async fn run_slash_command<F: RuntimeFactory>(
     if server.factory.simulation_enabled()
         && matches!(
             name.as_str(),
-            "setup" | "provider" | "login" | "logout" | "model"
+            "setup" | "provider" | "login" | "logout" | "model" | "effort"
         )
     {
         peer.session_update(
@@ -1798,21 +1807,23 @@ async fn run_slash_command<F: RuntimeFactory>(
                 ),
             );
 
-            let menu_args = (name == "model").then(|| format!("menu {args}"));
+            let setup_args = match name.as_str() {
+                "model" => Some(format!("menu {args}")),
+                "effort" => Some(format!("effort {args}")),
+                _ => None,
+            };
             let (success, message, raw_output) = match session
                 .handles
                 .session
                 .run_command(
-                    if name == "model" {
+                    if setup_args.is_some() {
                         "setup"
                     } else {
                         &descriptor.name
                     },
-                    if name == "model" {
-                        menu_args.as_deref()
-                    } else {
-                        (!args.is_empty()).then_some(args.as_str())
-                    },
+                    setup_args
+                        .as_deref()
+                        .or_else(|| (!args.is_empty()).then_some(args.as_str())),
                 )
                 .await
             {
@@ -1844,8 +1855,18 @@ async fn run_slash_command<F: RuntimeFactory>(
                         .raw_output(raw_output),
                 )),
             );
+            if name == "provider"
+                && args.is_empty()
+                && let Some(url) = server.factory.setup_page_url().await
+            {
+                session.say(&peer, format!("[Manage providers]({url})"));
+                watch_setup_page(server, &peer);
+            }
             refresh_available_commands(&peer, &session).await;
-            if matches!(name.as_str(), "model" | "logout" | "provider" | "setup") {
+            if matches!(
+                name.as_str(),
+                "model" | "logout" | "provider" | "setup" | "effort"
+            ) {
                 for open in server.sessions() {
                     emit_config_options(&peer, &open).await;
                 }
@@ -1873,10 +1894,7 @@ async fn run_slash_command<F: RuntimeFactory>(
     }
 }
 
-/// ACP has no secure generic setup form, but it does have agent-handled auth
-/// methods. Treat plain `/setup` as the host's guided entry point, selecting
-/// the current provider's method when several are advertised, and expose
-/// `/setup login` as the explicit form.
+/// Only explicit login requests may infer an authentication method from the active provider.
 fn select_setup_auth_method(
     methods: &[AuthMethod],
     requested: Option<&str>,
@@ -1935,17 +1953,7 @@ async fn run_setup_login<F: RuntimeFactory>(
 ) -> Option<StopReason> {
     let mut parts = args.split_whitespace();
     let (requested, device) = match parts.next() {
-        None if session.needs_setup()
-            && server
-                .factory
-                .auth_methods()
-                .iter()
-                .any(|m| m.id().to_string() == super::SETUP_PAGE_AUTH_METHOD) =>
-        {
-            (Some(super::SETUP_PAGE_AUTH_METHOD), false)
-        }
-        None => (None, false),
-        Some("web") => (Some(super::SETUP_PAGE_AUTH_METHOD), false),
+        None | Some("ui") => (Some(super::SETUP_PAGE_AUTH_METHOD), false),
         Some("login" | "reauthenticate") => {
             let rest = parts.collect::<Vec<_>>();
             let device = rest.contains(&"--device");
@@ -1979,7 +1987,7 @@ async fn run_setup_login<F: RuntimeFactory>(
         peer.session_update(
             &session.acp_id,
             SessionUpdate::AgentMessageChunk(protocol::text_chunk(
-                "Web setup is disabled for this editor. Run `yolop setup web` in a terminal.",
+                "Web setup is disabled for this editor. Run `yolop setup ui` in a terminal.",
             )),
         );
         return Some(StopReason::EndTurn);
@@ -2013,15 +2021,21 @@ async fn run_setup_login<F: RuntimeFactory>(
             }
         };
 
-    if method_id == super::SETUP_PAGE_AUTH_METHOD
-        && let Some(url) = server.factory.setup_page_url().await
-    {
-        peer.session_update(
-            &session.acp_id,
-            SessionUpdate::AgentMessageChunk(protocol::text_chunk(format!(
-                "Open local setup: {url}"
-            ))),
-        );
+    // A slash command should not hold the prompt open while a user edits settings.
+    // The separate ACP authenticate request still waits for completion.
+    if method_id == super::SETUP_PAGE_AUTH_METHOD {
+        if let Some(url) = server.factory.setup_page_url().await {
+            session.say(peer, format!("Open local setup: {url}"));
+            watch_setup_page(server, peer);
+            #[cfg(not(test))]
+            tokio::task::spawn_blocking(move || crate::auth::oauth_flow::open_browser(&url));
+        } else {
+            session.say(
+                peer,
+                "Could not start local setup. Run `yolop setup ui` in a terminal.",
+            );
+        }
+        return Some(StopReason::EndTurn);
     }
     let tool_call_id = start_setup_login_call(peer, session, json!(method_id), "/setup login");
     let result = server.factory.authenticate(&method_id).await;
@@ -2330,6 +2344,9 @@ async fn run_prompt(peer: Arc<Peer>, session: Arc<Session>, mut input: InputMess
         } else {
             // The engine already reviewed the turn and continued it in place;
             // its notices streamed with the turn's events.
+            session
+                .model
+                .record_provider_result(result.success, result.error.as_deref());
             report_completion_check(&session, &result).await;
             if !result.success
                 && let PeerLink::V2(link) = &peer.link

@@ -17,7 +17,7 @@
 //! Same trust boundary as the OAuth callback listeners in `crate::auth`: bound
 //! to loopback only, guarded by an unguessable one-page token, `Host` checked
 //! so a hostile page cannot drive it by DNS rebinding, and torn down once a
-//! provider is saved (or after [`PAGE_LIFETIME`]).
+//! first provider is saved, settings are closed, or after [`PAGE_LIFETIME`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,7 +35,14 @@ use crate::capabilities::model_discovery::provider_is_usable;
 use crate::config::SettingsStore;
 use crate::runtime::SETUP_PROVIDERS;
 
+mod login;
 mod view;
+
+#[derive(Default)]
+struct PageState {
+    login: Option<login::Login>,
+    selected: Option<String>,
+}
 
 fn setup_token() -> String {
     use rand::distr::{Alphanumeric, SampleString};
@@ -160,12 +167,13 @@ async fn serve_until_saved(
     token: String,
     settings: Arc<SettingsStore>,
 ) -> Result<String> {
+    let mut state = PageState::default();
     loop {
         let (mut socket, _) = listener
             .accept()
             .await
             .context("accept a yolop setup page request")?;
-        match handle_connection(&mut socket, &token, &settings).await {
+        match handle_connection(&mut socket, &token, &settings, &mut state).await {
             Ok(Some(summary)) => return Ok(summary),
             // A rejected or re-rendered request leaves the page open.
             Ok(None) => continue,
@@ -191,6 +199,7 @@ async fn handle_connection(
     socket: &mut TcpStream,
     token: &str,
     settings: &Arc<SettingsStore>,
+    state: &mut PageState,
 ) -> Result<Option<String>> {
     let request = tokio::time::timeout(CONNECTION_TIMEOUT, read_request(socket)).await??;
 
@@ -219,86 +228,187 @@ async fn handle_connection(
         .query
         .get("view")
         .map(String::as_str)
-        .unwrap_or("split");
+        .unwrap_or("auto");
     let selected = request.query.get("provider").map(String::as_str);
+    let failed = settings.last_failed_model.lock().unwrap().clone();
+    let render = |view, provider, notice| {
+        view::page(
+            &settings.snapshot(),
+            token,
+            view,
+            provider,
+            notice,
+            failed.as_ref(),
+        )
+    };
     match request.method.as_str() {
         "GET" => {
-            let page = view::page(&snapshot, token, layout, selected, None);
+            let page = if let Some(id) = request.query.get("login") {
+                login::status(&mut state.login, id, token, &snapshot, None)
+            } else {
+                render(layout, selected, None)
+            };
             write_page(socket, "200 OK", &page).await?;
             Ok(None)
         }
         "POST" => {
             let form = parse_form(&request.body);
-            if form.get("operation").is_some_and(|op| op == "done") {
-                write_page(
-                    socket,
-                    "200 OK",
-                    &callback_page("200 OK", "Setup closed", "provider setup"),
-                )
-                .await?;
-                return Ok(Some("Setup closed".to_string()));
-            }
-            if let Some(operation) = form.get("operation").filter(|op| *op != "save") {
-                let provider = form.get("provider").map(String::as_str).unwrap_or_default();
-                let result = if operation == "logout" {
-                    crate::capabilities::setup_cli::SetupCliCapability::logout(settings, provider)
-                        .await
-                } else {
-                    let target = form
-                        .get("target")
-                        .map(String::as_str)
-                        .unwrap_or_default()
-                        .trim();
-                    let query;
-                    let target = if operation == "search"
-                        && let Some(provider) = form.get("source")
-                        && SETUP_PROVIDERS.contains(&provider.as_str())
-                        && !target.is_empty()
-                    {
-                        query = format!("{target} --provider {provider}");
-                        &query
+            let provider = form.get("provider").map(String::as_str).unwrap_or_default();
+            let operation = form.get("operation").map(String::as_str).unwrap_or("save");
+            let mut auth = None;
+            let manage = form.contains_key("manage");
+            let select = !manage || form.contains_key("default");
+            match operation {
+                "done" => {
+                    let summary = state
+                        .selected
+                        .take()
+                        .filter(|p| {
+                            snapshot.default_provider.as_ref() == Some(p)
+                                && provider_is_usable(&snapshot, p)
+                        })
+                        .unwrap_or_default();
+                    write_page(socket, "200 OK", &view::closed(false)).await?;
+                    return Ok(Some(if summary.is_empty() {
+                        "Setup closed".to_string()
                     } else {
-                        target
-                    };
-                    let choice = crate::runtime::ProviderChoice::from_env_or_settings(&snapshot);
-                    let menu = crate::capabilities::model_list::ModelListCapability::new(
-                        settings.clone(),
-                        None,
-                    );
-                    match operation.as_str() {
-                        "add" | "remove" | "move" | "search" | "test" if !target.is_empty() => {
-                            menu.manage(&format!("{operation} {target}"), &choice).await
-                        }
-                        _ => Err("Enter a model reference or search query.".into()),
-                    }
-                };
-                let (layout, selected) = if operation == "logout" {
-                    (layout, Some(provider))
-                } else {
-                    ("models", None)
-                };
-                let page = view::page(&settings.snapshot(), token, layout, selected, Some(result));
-                write_page(socket, "200 OK", &page).await?;
-                return Ok(None);
-            }
-            match apply_setup(settings, &form).await {
-                Ok(summary) => {
-                    let page = callback_page("200 OK", &summary, "provider setup");
-                    write_page(socket, "200 OK", &page).await?;
-                    Ok(Some(summary))
+                        format!("setup: provider={summary}")
+                    }));
                 }
-                Err(message) => {
-                    let page = view::page(
+                "oauth" | "device"
+                    if provider == "codex"
+                        || (operation == "oauth" && provider == "openrouter") =>
+                {
+                    let login = login::Login::start(
+                        provider,
+                        settings.clone(),
+                        manage,
+                        operation == "device",
+                    );
+                    let page = login.waiting(token);
+                    state.login = Some(login);
+                    write_page(socket, "200 OK", &page).await?;
+                    return Ok(None);
+                }
+                "cancel" | "confirm" => {
+                    let id = form.get("login").map(String::as_str).unwrap_or_default();
+                    if let Some(login) = state
+                        .login
+                        .as_mut()
+                        .filter(|l| l.matches(id, provider, manage))
+                    {
+                        if operation == "cancel" {
+                            state.login = None;
+                            write_page(socket, "200 OK", &render("auto", None, None)).await?;
+                            return Ok(None);
+                        }
+                        auth = login.credential();
+                    }
+                    if auth.is_none() {
+                        write_page(
+                            socket,
+                            "200 OK",
+                            &render(
+                                "auto",
+                                None,
+                                Some(Err("Sign-in expired. Start again.".into())),
+                            ),
+                        )
+                        .await?;
+                        return Ok(None);
+                    }
+                }
+                "save" => {}
+                _ => {
+                    if operation == "logout" {
+                        state.login = None;
+                    }
+                    let result = if operation == "logout" {
+                        crate::capabilities::setup_cli::SetupCliCapability::logout(
+                            settings, provider,
+                        )
+                        .await
+                    } else {
+                        let target = form
+                            .get("target")
+                            .map(String::as_str)
+                            .unwrap_or_default()
+                            .trim();
+                        let query;
+                        let target = if operation == "search"
+                            && let Some(provider) = form.get("source")
+                            && SETUP_PROVIDERS.contains(&provider.as_str())
+                            && !target.is_empty()
+                        {
+                            query = format!("{target} --provider {provider}");
+                            &query
+                        } else {
+                            target
+                        };
+                        let choice =
+                            crate::runtime::ProviderChoice::from_env_or_settings(&snapshot);
+                        let menu = crate::capabilities::model_list::ModelListCapability::new(
+                            settings.clone(),
+                            None,
+                        );
+                        match operation {
+                            "add" | "remove" | "move" | "search" | "test" if !target.is_empty() => {
+                                menu.manage(&format!("{operation} {target}"), &choice).await
+                            }
+                            _ => Err("Enter a model reference or search query.".into()),
+                        }
+                    };
+                    let view = if operation == "logout" {
+                        "auto"
+                    } else {
+                        "models"
+                    };
+                    let page = render(view, None, Some(result));
+                    write_page(socket, "200 OK", &page).await?;
+                    return Ok(None);
+                }
+            }
+            let result = apply_setup_with(settings, &form, provider_is_usable, auth).await;
+            let page = match result {
+                Ok(summary) => {
+                    state.login = None;
+                    if select {
+                        state.selected = Some(provider.into());
+                        *settings.last_failed_model.lock().unwrap() = None;
+                    }
+                    if !manage {
+                        write_page(socket, "200 OK", &view::closed(true)).await?;
+                        return Ok(Some(summary));
+                    }
+                    let message = if select {
+                        "Default updated. Select the model in /model to switch an existing conversation."
+                    } else {
+                        "Connection saved. Default provider unchanged."
+                    };
+                    view::page(
                         &settings.snapshot(),
                         token,
-                        layout,
-                        form.get("provider").map(String::as_str),
-                        Some(Err(message)),
-                    );
-                    write_page(socket, "200 OK", &page).await?;
-                    Ok(None)
+                        "manage",
+                        None,
+                        Some(Ok(message.into())),
+                        if select { None } else { failed.as_ref() },
+                    )
                 }
-            }
+                Err(message) if operation == "confirm" => login::status(
+                    &mut state.login,
+                    &form["login"],
+                    token,
+                    &snapshot,
+                    Some(message),
+                ),
+                Err(message) => render(
+                    if manage { "edit" } else { "connect" },
+                    Some(provider),
+                    Some(Err(message)),
+                ),
+            };
+            write_page(socket, "200 OK", &page).await?;
+            Ok(None)
         }
         _ => {
             write_page(
@@ -314,11 +424,12 @@ async fn handle_connection(
 
 /// Persist one submission. The returned summary is safe to echo over ACP: it
 /// names the provider and model, never the credential.
+#[cfg(test)]
 async fn apply_setup(
     settings: &Arc<SettingsStore>,
     form: &HashMap<String, String>,
 ) -> std::result::Result<String, String> {
-    apply_setup_with(settings, form, provider_is_usable).await
+    apply_setup_with(settings, form, provider_is_usable, None).await
 }
 
 /// The body of [`apply_setup`], parameterised on the connectivity predicate so
@@ -328,17 +439,28 @@ async fn apply_setup_with(
     settings: &Arc<SettingsStore>,
     form: &HashMap<String, String>,
     is_usable: impl Fn(&crate::config::Settings, &str) -> bool,
+    auth: Option<&login::Credential>,
 ) -> std::result::Result<String, String> {
     let field = |name: &str| form.get(name).map(|v| v.trim()).unwrap_or_default();
     let provider = field("provider");
     if !SETUP_PROVIDERS.contains(&provider) {
         return Err(format!("unknown provider `{provider}`"));
     }
-    let token = field("token");
+    let token = match auth {
+        Some(login::Credential::OpenRouter(key)) => key.as_str(),
+        _ => field("token"),
+    };
+    let codex = match auth {
+        Some(login::Credential::ChatGpt(auth)) => Some(auth.as_ref().clone()),
+        _ => None,
+    };
     let base_url = field("base_url");
     let model = field("model");
 
     let mut candidate = settings.snapshot();
+    if let Some(auth) = &codex {
+        candidate.codex_auth = Some(auth.clone());
+    }
     if !base_url.is_empty() {
         let parsed = Url::parse(base_url).map_err(|err| format!("base URL is not a URL: {err}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -382,7 +504,14 @@ async fn apply_setup_with(
             .map_err(|err| err.to_string())?;
     }
     settings
-        .save_provider_form(provider, token, base_url, model)
+        .save_provider_form(
+            provider,
+            token,
+            base_url,
+            model,
+            !form.contains_key("manage") || form.contains_key("default"),
+            codex,
+        )
         .map_err(|err| format!("Could not save provider: {err}"))?;
 
     let model_note = if model.is_empty() {
@@ -544,8 +673,6 @@ fn denied_page(reason: &str) -> String {
     callback_page("400 Bad Request", reason, "provider setup")
 }
 
-/// The form itself. Kept deliberately plain: one select, three fields, no
-/// scripts, nothing fetched from the network.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +682,52 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Arc::new(SettingsStore::open(dir.path().join("settings.toml")));
         (dir, store)
+    }
+
+    #[tokio::test]
+    async fn oauth_credentials_only_change_the_default_when_requested() {
+        let (_dir, store) = store();
+        store
+            .set_default_provider(Some("anthropic".into()))
+            .unwrap();
+        let mut form = HashMap::from([
+            ("manage".into(), "1".into()),
+            ("provider".into(), "openrouter".into()),
+        ]);
+        let key = login::Credential::OpenRouter("sample-router-secret".into());
+        let summary = apply_setup_with(&store, &form, provider_is_usable, Some(&key))
+            .await
+            .unwrap();
+        assert!(!summary.contains("sample-router-secret"));
+        assert_eq!(
+            store.snapshot().token_for("openrouter"),
+            Some("sample-router-secret")
+        );
+        assert_eq!(
+            store.snapshot().default_provider.as_deref(),
+            Some("anthropic")
+        );
+        form.insert("default".into(), "1".into());
+        form.insert("provider".into(), "codex".into());
+        let auth = login::Credential::ChatGpt(Box::new(
+            crate::auth::codex::auth_from_access_token("sample-secret".into()),
+        ));
+        apply_setup_with(&store, &form, provider_is_usable, Some(&auth))
+            .await
+            .unwrap();
+        let saved = store.snapshot();
+        assert!(saved.has_codex_auth());
+        assert_eq!(saved.default_provider.as_deref(), Some("codex"));
+        let page = view::page(
+            &saved,
+            "test",
+            "auto",
+            None,
+            None,
+            Some(&("openrouter".into(), "<missing>".into())),
+        );
+        assert!(page.contains("Choose replacement") && page.contains("&lt;missing&gt;"));
+        assert!(!page.contains("sample-secret") && !page.contains("sample-router-secret"));
     }
 
     #[test]
@@ -572,11 +745,14 @@ mod tests {
         store
             .set_token("openai".to_string(), "sk-secret-value".to_string())
             .expect("save token");
-        let page = view::page(&store.snapshot(), "page-token", "split", None, None);
+        let page = view::page(&store.snapshot(), "page-token", "add", None, None, None);
         assert!(!page.contains("llmsim"));
-        for provider in SETUP_PROVIDERS {
+        for &provider in SETUP_PROVIDERS {
+            if provider == "local" {
+                continue;
+            }
             assert!(
-                page.contains(&format!(r#"value="{provider}""#)),
+                page.contains(&format!("provider={provider}&amp;")),
                 "provider {provider} missing from the form"
             );
             assert_ne!(
@@ -585,7 +761,7 @@ mod tests {
                 "provider {provider} has no label"
             );
         }
-        assert!(page.contains("Connected"));
+        assert!(page.contains("OpenAI"));
         assert!(!page.contains("sk-secret-value"));
     }
 
@@ -598,7 +774,7 @@ mod tests {
             ("model".to_string(), "claude-test".to_string()),
         ]);
         store.mock_catalog("anthropic", &["claude-test"]);
-        let summary = apply_setup_with(&store, &form, |_, _| true)
+        let summary = apply_setup_with(&store, &form, |_, _| true, None)
             .await
             .expect("setup applies");
         assert_eq!(summary, "setup: provider=anthropic model=claude-test");
@@ -649,7 +825,7 @@ mod tests {
         let (_dir, store) = store();
         let form = HashMap::from([("provider".to_string(), "not-a-provider".to_string())]);
         assert_eq!(
-            apply_setup_with(&store, &form, |_, _| true)
+            apply_setup_with(&store, &form, |_, _| true, None)
                 .await
                 .unwrap_err(),
             "unknown provider `not-a-provider`"
@@ -663,7 +839,7 @@ mod tests {
             ("provider".to_string(), "anthropic".to_string()),
             ("model".into(), "invalid".into()),
         ]);
-        let error = apply_setup_with(&store, &form, |_, _| false)
+        let error = apply_setup_with(&store, &form, |_, _| false, None)
             .await
             .unwrap_err();
         assert!(error.contains("still has no API key"), "got: {error}");
@@ -679,7 +855,7 @@ mod tests {
             ("base_url".to_string(), "file:///etc/passwd".to_string()),
         ]);
         assert_eq!(
-            apply_setup_with(&store, &form, |_, _| true)
+            apply_setup_with(&store, &form, |_, _| true, None)
                 .await
                 .unwrap_err(),
             "base URL must be http or https"
@@ -787,12 +963,8 @@ mod tests {
             .await
             .expect("send");
         assert_eq!(form.status(), 200);
-        assert!(
-            form.text()
-                .await
-                .expect("body")
-                .contains("Connect a provider")
-        );
+        let html = form.text().await.expect("body");
+        assert!(html.contains("How do you want to connect?") || html.contains("Model settings"));
 
         let edited = client
             .post(&url)

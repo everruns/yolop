@@ -1,130 +1,70 @@
-:root {
-  --canvas: #f5f7f8; --panel: #fff; --ink: #192326; --muted: #59686f;
-  --line: #dce3e5; --soft: #f1f5f6; --accent: #006b5c; --tint: #e4f5f0;
-  --danger: #af3533; --width: 980px;
-  font: 15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
-}
 * { box-sizing: border-box }
-body { margin: 0; background: var(--canvas); color: var(--ink) }
-header { background: var(--panel); border-bottom: 1px solid var(--line) }
-main,.bar { width: min(var(--width), 92%); margin: auto }
-.bar,.intro,.identity,.bottom,.row > summary,.entry,.add,nav,nav a,strong,footer,.picker button {
-  display: flex; align-items: center; gap: 12px;
-}
-.bar { height: 74px; gap: 44px }
-.bar form { margin-left: auto }
-strong { letter-spacing: -1.3px; font-size: 25px; gap: 9px }
-i { background: var(--accent); color: white; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 9px; font: bold 22px/1 monospace; padding-bottom: 4px; letter-spacing: -2px }
-a,summary { color: var(--accent); font-weight: 600; text-decoration: none; cursor: pointer }
-.bar nav { height: 100%; gap: 26px }
-nav a { height: 100%; border-bottom: 2px solid transparent; color: var(--muted); padding-top: 2px; font-size: 14px }
-nav a[aria-current=true],a:hover { color: var(--accent); border-color: currentColor }
-.intro,.bottom { justify-content: space-between }
-.intro { margin: 46px 0 27px }
-h1,h2,h3,p { margin: 0 }
-h1 { font-size: clamp(26px,4vw,34px); line-height: 1.2; letter-spacing: -.045em }
-h2 { font-size: 24px; letter-spacing: -.03em; line-height: 1.25 }
-h3 { margin: 30px 0 12px; font-size: 17px }
-p { color: var(--muted); margin-top: 7px }
-.views { background: var(--soft); padding: 4px; border: 1px solid var(--line); border-radius: 10px; gap: 2px }
-.views:empty { display: none }
-.views a { border: 0; gap: 6px; font-size: 13px; padding: 7px 12px; border-radius: 6px }
-.views a[aria-current=true] { background: var(--panel); color: var(--accent); box-shadow: 0 1px 4px #152b3820 }
-nav svg,footer svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round }
-button,input,select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 13px; min-width: 0 }
-button { font-size: 14px; font-weight: 600; padding: 9px 17px; cursor: pointer; white-space: nowrap }
-button:hover:not(:disabled) { background: var(--soft); border-color: var(--muted) }
-button:disabled { opacity: .3; cursor: default }
-:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
-.primary { background: var(--accent); color: #fff; border-color: transparent; min-height: 44px }
-.bottom .primary span { color: inherit; margin-left: 8px; font-size: 17px }
-.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.13) }
-.card,.split .picker,.grid .picker button,.list .content {
-  border: 1px solid var(--line); background: var(--panel); border-radius: 16px;
-  box-shadow: 0 2px 4px #19262805, 0 8px 20px #26384b04;
-}
-.split .content { display: grid; grid-template-columns: 33% 1fr; gap: 22px; align-items: start }
-.split .picker { max-height: 515px; overflow: auto; padding: 9px; scrollbar-width: thin }
-.picker button { width: 100%; border-color: transparent; text-align: left; padding: 11px 12px; white-space: normal; min-height: 50px }
-.split .picker button[aria-pressed=true] { background: var(--tint); color: var(--accent); border-color: color-mix(in srgb,var(--accent) 24%,transparent) }
-.logo { display: inline-grid; place-items: center; width: 24px; height: 24px; flex: none; color: #192326 }
-.logo svg { display: block; width: 100%; height: 100% }
-.name { flex: 1; line-height: 1.35 }
-.status { font-size: 11px; font-weight: 600; color: var(--accent); display: inline-flex; align-items: center; gap: 6px }
-.status:empty { display: none }
-.status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #1eae80 }
-[value=local] .status,.row.local .status { color: var(--muted) }
-[value=local] .status::before,.row.local .status::before { background: currentColor }
-.card { padding: 34px 38px; min-width: 0 }
-.identity { gap: 16px; border-bottom: 1px solid var(--line); margin-bottom: 25px; padding-bottom: 25px }
-.identity .logo,.grid .logo { width: 52px; height: 52px; background: white; padding: 10px; border: 1px solid var(--line); border-radius: 14px }
-label { display: block; font-size: 14px; font-weight: 600; margin-top: 21px }
-em,small,.bottom span,footer { font-size: 13px; color: var(--muted); font-style: normal; font-weight: 400 }
-em { margin-left: 5px; font-size: 12px }
-small { display: block; margin-top: 7px }
-.identity small { margin-top: 3px; font-size: 14px }
-input { font-size: 15px; width: 100%; font-weight: 400; padding: 12px 14px }
-input::placeholder { color: var(--muted); opacity: .85 }
-label input { display: block; margin-top: 7px }
-.bottom { margin-top: 30px; border-top: 1px solid var(--line); padding-top: 24px }
-.bottom button span { color: white }
-summary { padding: 13px 0; font-size: 14px }
-.logout { margin-top: 16px }
-.logout summary,.logout button,.error { color: var(--danger) }
-.logout button,code { margin-top: 14px }
-code { display: block; padding: 12px; border-radius: 8px; background: var(--soft); overflow-wrap: anywhere }
-footer { justify-content: center; gap: 6px; padding: 28px 0 }
-.notice { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid currentColor; padding: 14px 20px; background: var(--panel); border-radius: 12px; margin-bottom: 20px; max-height: 280px; overflow: auto }
-.notice:not(.error) { color: var(--accent) }
-/* Gallery: choose first, then fill in a single focused form. */
-.grid { --canvas: #f8f7f3; --soft: #f0eee8; --line: #e2dfd7; --accent: #974222; --ink: #282622; --muted: #70695f }
-.grid .picker { display: grid; grid-template-columns: repeat(4,1fr); gap: 14px }
-.grid .picker button { flex-direction: column; justify-content: center; gap: 9px; padding: 20px 8px; min-height: 136px; text-align: center; font-size: 15px }
-.grid .name { flex: none }
-.grid .logo { width: 35px; height: 35px; padding: 0; background: none; border: 0 }
-.grid .picker button:hover { border-color: var(--accent); background: var(--panel) }
-.grid [value]:not([value=local]) .status { color: #126549 }
-.focus { max-width: 600px; margin: auto }
-.focus .identity { margin-top: 26px }
-/* Compact list: open a row to edit its settings in place. */
-.list { color-scheme: dark; --canvas: #11161c; --panel: #192027; --line: #303a44; --ink: #f4f6fa; --soft: #242d37; --muted: #acb8c5; --accent: #88dbc4; --danger: #ffa197; --width: 840px }
-.list i,.list .primary { background: #86dec5; color: #112b22 }
-.row + .row { border-top: 1px solid var(--line) }
-.row > summary { padding: 13px 20px; color: var(--ink); list-style: none }
-.row > summary::-webkit-details-marker { display: none }
-.row .logo { background: white; padding: 4px; border-radius: 6px }
-.row .plus { font-size: 20px; line-height: 1; color: var(--muted); font-weight: 400 }
-.row[open] > summary,.row > summary:hover { color: var(--accent) }
-.row[open] .plus { transform: rotate(45deg) }
-.row section { border-top: 1px solid var(--line); padding: 0 56px 22px; background: var(--soft) }
-.row .identity { display: none }
-.row .logout summary { padding-left: 0; color: var(--danger) }
-.models { --width: 840px }
-.add { margin-bottom: 18px; flex-wrap: wrap }
+body { margin: 0; color: #14253c; background: #f6f7f9; font: 15px/1.48 system-ui,sans-serif; overflow-wrap: anywhere }
+main { width: min(1010px,94%); margin: 6vh auto; background: white; border: 1px solid #d5dce6 }
+main.compact { max-width: 660px }
+header,header strong,.flex,.between,.row,.line,.entry,.add,nav { display: flex; align-items: center; gap: 14px }
+header,.between { justify-content: space-between }
+header { padding: 20px 32px; border-bottom: 1px solid #dee4ed }
+header strong { gap: 10px; font-size: 23px; letter-spacing: -1px }
+header b { background: #122640; color: #ffce65; border-radius: 3px; font: 700 21px/34px monospace; text-align: center; width: 34px }
+article { padding: 38px 46px }
+h1,h3,p { margin: 0 }
+h1 { font-size: 32px; line-height: 1.17; letter-spacing: -1.3px; margin-bottom: 10px }
+h3 { font-size: 17px; margin: 24px 0 10px }
+p,small { color: #5b6b80 }
+p { margin: 12px 0 22px }
+small { display: block; font-size: 13px; font-weight: 400 }
+.eyebrow { font: 600 12px monospace; letter-spacing: 1.3px; color: #526580; text-transform: uppercase; margin-bottom: 18px }
+a,summary { color: #335ca2; text-decoration: none; cursor: pointer; font-size: 14px; font-weight: 550 }
+a:hover,summary:hover { text-decoration: underline }
+a.back { display: inline-block; margin-bottom: 22px }
+button,.button,input,select,.primary { font: inherit; color: inherit; background: white; border: 1px solid #ced6e1; border-radius: 3px; padding: 10px 15px; min-width: 0 }
+button,.button,.primary { display: inline-block; cursor: pointer; font-size: 14px; font-weight: 550 }
+button:disabled { opacity: .4; cursor: default }
+button:hover:not(:disabled),.button:hover,.row:hover { background: #f0f4fa; border-color: #b1c0d2; text-decoration: none }
+.primary { background: #102743; color: white; border-color: #102743 }
+.primary:hover:not(:disabled) { background: #25476e; text-decoration: none }
+:focus-visible { outline: 3px solid #5986ed; outline-offset: 1px }
+.logo { display: grid; place-items: center; width: 32px; height: 38px; flex: none }
+.logo svg { width: 24px; height: 24px }
+.row,.line,.entry { color: inherit; padding: 17px 5px; border-bottom: 1px solid #dbe1e9; font-size: 15px }
+.row:first-of-type { border-top: 1px solid #dbe1e9 }
+.row::after { content: "→"; margin-left: auto; font: 18px monospace; color: #3e5d80 }
+.row small { margin-top: 2px }
+label { display: block; font-weight: 600; margin: 20px 0 6px }
+label input:not([type=checkbox]) { display: block; width: 100%; margin-top: 6px; font-weight: 400 }
+input[type=checkbox] { width: 17px; height: 17px; vertical-align: middle }
+label ~ button,small ~ button { margin-top: 18px }
+details { margin-top: 24px }
+.logout summary,.logout button,.error { color: #a3332a }
+.notice,.warning,.box { padding: 18px 20px; background: #f3f6fa; margin: 20px 0; border-left: 3px solid #385477 }
+.warning,.notice.error { background: #fff6e2; color: #864b0e; border-color: #d99929 }
+.warning p { color: inherit; margin: 6px 0 10px }
+.notice { white-space: pre-wrap; max-height: 260px; overflow: auto }
+nav { border-bottom: 1px solid #dee4ed; margin: 24px 0; gap: 3px }
+nav a { padding: 12px 15px; color: #647083 }
+nav a[aria-current=true] { border-bottom: 2px solid #102743; color: #102743 }
+.grow,.entry b { flex: 1; min-width: 0 }
+.flex { min-width: 0 }
+.badge { color: #166544; font-weight: 600 }
+.add,.between { flex-wrap: wrap }
 .add input { flex: 1 1 180px }
-.entry { gap: 7px; border-bottom: 1px solid var(--line); padding: 13px 0 }
-.entry b { margin: 0 8px; flex: 1; overflow-wrap: anywhere; font-size: 14px }
-.entry button { padding: 5px 11px; font-size: 18px }
-@media(max-width: 900px) {
-  .split .content { grid-template-columns: 38% 1fr; gap: 12px }
-  .card { padding: 25px }
-  .bottom { align-items: start; flex-direction: column }
-  .grid .picker { grid-template-columns: repeat(3,1fr) }
-}
-@media(max-width: 710px) {
-  .bar { height: auto; gap: 0; padding-top: 14px; flex-wrap: wrap }
-  .bar nav { order: 3; width: 100%; height: 50px }
-  .intro { margin: 24px 0 18px; align-items: start; flex-direction: column }
-  .split .content { display: flex; flex-direction: column }
-  .split .picker { max-height: 210px; width: 100% }
-  .card { padding: 20px; width: 100% }
-  .grid .picker { grid-template-columns: repeat(2,1fr); gap: 9px }
-  .row section { padding: 0 18px 20px }
+.entry { gap: 7px }
+.entry button { padding: 6px 10px; font-size: 18px }
+@media(max-width: 720px) {
+  body { background: white }
+  main { border: 0; width: 100%; margin: 0 auto }
+  header,article { padding: 18px }
+  header strong { font-size: 20px }
+  h1 { font-size: 26px }
+  .row,.line,.between,.add { gap: 9px }
+  .row { padding: 14px 4px }
+  .line { flex-wrap: wrap }
+  .line .grow { flex-basis: 60% }
+  .button { padding: 8px }
   .entry { gap: 3px }
   .entry .logo { display: none }
-  .entry b { margin-left: 0 }
-  .entry button { padding: 5px 8px }
-  .bottom button { width: 100% }
-  .add select { max-width: 100% }
-  footer { font-size: 12px }
+  .entry button,nav a { padding: 8px }
+  select { max-width: 100% }
 }
+form + form { margin-top: 12px }

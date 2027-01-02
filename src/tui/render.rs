@@ -945,6 +945,28 @@ pub(crate) fn setup_overlay_content(
     let mut lines = Vec::new();
     let mut cursor = None;
     match app.setup.as_ref() {
+        Some(SetupStep::Home(menu)) => {
+            lines.push(setup_title(&menu.title));
+            lines.push(setup_hint(&menu.hint));
+            lines.push(Line::from(""));
+            let window = scroll_window(
+                menu.rows.len(),
+                menu.selected,
+                provider_rows
+                    .unwrap_or(INLINE_PROVIDER_ROWS)
+                    .clamp(1, INLINE_PROVIDER_ROWS),
+            );
+            for idx in window {
+                let row = &menu.rows[idx];
+                lines.push(setup_row(
+                    idx == menu.selected,
+                    idx + 1,
+                    row.label,
+                    &row.hint,
+                ));
+            }
+            lines.push(setup_footer(menu.footer()));
+        }
         Some(SetupStep::Provider { selected }) => {
             lines.push(setup_title("Set Up Yolop"));
             lines.push(setup_hint(
@@ -1011,12 +1033,10 @@ pub(crate) fn setup_overlay_content(
             ..
         }) => {
             lines.push(setup_title(&format!(
-                "API Key for {}",
+                "Connect {}",
                 App::provider_label(provider)
             )));
-            lines.push(setup_hint(
-                "Choose how yolop should authenticate this provider.",
-            ));
+            lines.push(setup_hint("Choose how to connect."));
             lines.push(Line::from(""));
             for (idx, option) in App::credential_options(provider).iter().enumerate() {
                 lines.push(setup_row(
@@ -1258,6 +1278,22 @@ pub(crate) struct SetupPicker {
 /// assertions; both on-screen renderers use this picker model for lists.
 pub(crate) fn setup_picker(app: &App) -> Option<SetupPicker> {
     match app.setup.as_ref()? {
+        SetupStep::Home(menu) => Some(SetupPicker {
+            header: vec![
+                setup_title(&menu.title),
+                setup_hint(&menu.hint),
+                Line::from(""),
+            ],
+            options: menu
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| setup_option_line(i + 1, row.label, &row.hint))
+                .collect(),
+            selected: menu.selected,
+            footer: vec![setup_footer(menu.footer())],
+            viewport: None,
+        }),
         SetupStep::Provider { selected } => {
             let header = vec![
                 setup_title("Set Up Yolop"),
@@ -1296,8 +1332,8 @@ pub(crate) fn setup_picker(app: &App) -> Option<SetupPicker> {
             ..
         } => {
             let header = vec![
-                setup_title(&format!("API Key for {}", App::provider_label(provider))),
-                setup_hint("Choose how yolop should authenticate this provider."),
+                setup_title(&format!("Connect {}", App::provider_label(provider))),
+                setup_hint("Choose how to connect."),
                 Line::from(""),
             ];
             let options = App::credential_options(provider)

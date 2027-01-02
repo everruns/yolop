@@ -275,10 +275,14 @@ attached model commands and adjacent configuration surfaces.
 
 Configuration is distinct from the neighbouring personalization surfaces:
 durable preferences are **memory**, behavioral rules are **hooks**, and
-guided provider setup is **`/setup`**. The TUI and ACP clients own
+guided provider setup is **`/setup`**. The TUI opens a native menu and ACP
+opens the local browser page. Both start with connection methods when empty
+and provider management when configured. Provider rows lead to authentication
+or disconnection without memorizing names. The terminal keeps `/provider` as
+a shortcut to its full list. The TUI and ACP clients own
 `/login` because sign-in needs a secure input surface. Both offer
-`/setup web` and model menu edits through `/model`. From a shell, use
-`yolop setup web` or the `setup` and `config` subcommands.
+`/setup ui` and model menu edits through `/model`. From a shell, use
+`yolop setup ui` or the `setup` and `config` subcommands.
 
 A saved default of `local` cannot run while inference is suspended.
 Interactive and ACP startup use the offline simulator with a notice so the

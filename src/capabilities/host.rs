@@ -801,7 +801,7 @@ impl Capability for ModelsCapability {
     fn commands(&self) -> Vec<CommandDescriptor> {
         let mut commands = vec![CommandDescriptor {
             name: "setup".into(),
-            description: "Configure providers or open /setup web.".into(),
+            description: "Manage providers and models.".into(),
             source: CommandSource::System,
             args: vec![setup_command_arg()],
         }];
@@ -855,7 +855,13 @@ impl Capability for ModelsCapability {
         let action = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().trim();
         match action {
-            "providers" | "logout" | "menu" => Ok(controller.manage(action,rest).await),
+            "help" | "--help" | "-h" => Ok(CommandResult {
+                success: true,
+                message: SETUP_HELP.into(),
+                error_code: None,
+                error_fields: None,
+            }),
+            "providers" | "logout" | "menu" => Ok(controller.manage(action, rest).await),
             "provider" => controller.change_provider_and_persist(rest).await,
             "model" => controller.change_model_and_persist(rest).await,
             "effort" => controller.change_effort(rest).await,
@@ -864,7 +870,7 @@ impl Capability for ModelsCapability {
             "attribution" => controller.change_attribution(rest),
             "approval" => controller.change_approval(rest),
             _ => Ok(failed_result(
-                "usage: /setup [web | login | logout | status], provider <name> [model], token <provider> <value|clear>, url <provider> <base-url|clear>, model <id> [reasoning-effort], effort <reasoning-effort>, attribution <on|off>, approval <protective|normal|off>".to_string(),
+                "Unknown setup action. Use /setup help for commands.".to_string(),
             )),
         }
     }
@@ -880,52 +886,32 @@ impl Capability for ModelsCapability {
 /// tags once, so tags here would render twice.
 pub(crate) const MODELS_PROMPT: &str = "Configure models through `yolop model ...` and \n    `yolop setup ...` or `/model`, `/setup`, `/effort`. Changes apply next turn. Never \n    guess IDs: run `yolop model` or `yolop setup status` first. Switch with \n    `yolop model use <target>` (label, id, or provider/model with optional `:effort`); \n    authenticate or reset through `yolop setup login|reauthenticate <provider>`.";
 
-fn setup_command_arg() -> CommandArg {
-    let mut suggestions = vec![
-        "web".into(),
-        "login".into(),
-        "logout".into(),
-        "status".to_string(),
-        "model".to_string(),
-        "attribution on".to_string(),
-        "attribution off".to_string(),
-        "approval protective".to_string(),
-        "approval normal".to_string(),
-        "approval off".to_string(),
-    ];
-    suggestions.extend(
-        Provider::token_provider_names()
-            .into_iter()
-            .flat_map(|provider| {
-                [
-                    format!("token {provider} "),
-                    format!("token {provider} clear"),
-                ]
-            }),
-    );
-    suggestions.extend(
-        Provider::base_url_provider_names()
-            .into_iter()
-            .flat_map(|provider| [format!("url {provider} "), format!("url {provider} clear")]),
-    );
-    suggestions.extend(
-        SETUP_PROVIDERS
-            .iter()
-            .map(|provider| format!("provider {provider}")),
-    );
-    suggestions.extend(
-        SETUP_PROVIDERS
-            .iter()
-            .flat_map(|provider| ProviderChoice::model_suggestions_for_provider(provider))
-            .copied()
-            .map(|model| format!("model {model}")),
-    );
+const SETUP_HELP: &str = "Run /setup for the terminal picker or the editor’s local settings page.
+ /setup ui     Open the browser from either surface
+ /setup status Check current settings
+ /provider     Inspect connections or choose a provider
+ /model        Choose a model or manage favorites
+ /effort high  Change reasoning effort
 
+Choose a provider to sign in, replace a key, use a device code or disconnect.
+
+Advanced /setup actions
+ providers, provider <name> [model], model <id> [effort], effort <level>
+ menu [list|search|add|move|remove|test] (test may cost money)
+ login [provider], reauthenticate <provider>, logout [provider]
+ url <provider> <base-url|clear>, token <provider> <value|clear> (terminal only)
+ approval <protective|normal|off>, attribution <on|off>
+Keep API keys out of chat. Use the local settings page.";
+
+fn setup_command_arg() -> CommandArg {
     CommandArg {
-        name: "action".to_string(),
-        description: "web | login | logout | status | provider <name> [model] | token <provider> <value|clear> | url <provider> <base-url|clear> | model <id> | effort <level> | attribution <on|off> | approval <protective|normal|off>".to_string(),
+        name: "action".into(),
+        description: "ui | status | help".into(),
         required: false,
-        suggestions,
+        suggestions: ["ui", "status", "help"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
     }
 }
 
@@ -966,7 +952,7 @@ impl SetupController {
             _ => {
                 let settings = self.settings.snapshot();
                 let mut rows = vec![format!(
-                    "Current: {}. /provider <name> · /login <name> · /logout <name> · /setup web",
+                    "Current: {}. Use /setup to manage providers and credentials.",
                     if matches!(current, ProviderChoice::Sim) {
                         "none"
                     } else {

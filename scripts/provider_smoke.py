@@ -332,6 +332,23 @@ def catalog_recovery(host):
             assert MUSE in menu, menu
             setup = interact("/provider", number + 1)
             assert "openrouter" in setup.lower(), setup
+            if host.startswith("acp"):
+                import re
+                import urllib.request
+
+                # A connected provider must not turn /setup into an OAuth prompt.
+                opened = interact("/setup", 100 + number)
+                url = re.search(r"http://127\.0\.0\.1:\d+/setup\?t=[A-Za-z0-9]{33}", opened)
+                assert url, opened
+                assert "setup ui" in interact("/setup help", 110 + number)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(url[0], timeout=10) as response:
+                    page = response.read().decode()
+                assert "Model settings" in page and "Manage OpenRouter" in page
+                if number == 5:
+                    assert "A turn failed with " + MUSE in page and "Inspect OpenRouter" in page
+                with opener.open(url[0], b"operation=done", timeout=10) as response:
+                    assert b"Setup closed" in response.read()
             if isinstance(client, Terminal):
                 client.key("/effort medium", "Enter")
                 client.see("Select Reasoning Effort")
@@ -666,7 +683,7 @@ def disconnected_picker(version):
         try:
             initial = client.connect(cwd, version, allow_auth=True)
             assert_disconnected_muse(initial)
-            for number, command_text in [(2, "/setup"), (5, "/setup web")]:
+            for number, command_text in [(2, "/setup"), (5, "/setup ui")]:
                 select("model", model, number)
                 select("reasoning_effort", "medium", number + 1)
                 client.prompt(command_text, number + 2)
@@ -710,7 +727,7 @@ def first_cli():
 
         assert "provider=<unset>" in run("setup", "status")
         page = subprocess.Popen(
-            cmd + ["setup", "web"], env=env, cwd=cwd, stdout=subprocess.PIPE,
+            cmd + ["setup", "ui"], env=env, cwd=cwd, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -774,7 +791,7 @@ def first_acp(version):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(url, timeout=10) as page:
                 html = page.read()
-                assert b'name="provider"' in html and b"llmsim" not in html
+                assert b"How do you want to connect?" in html and b"llmsim" not in html
             assert "/send" in prompt("Hello from setup", 2)
             assert "llmsim" not in str(trace)
             assert "llmsim" not in prompt("/provider", 11)

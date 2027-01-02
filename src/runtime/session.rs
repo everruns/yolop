@@ -308,6 +308,7 @@ impl Session {
             if admission.is_none()
                 && let Err(error) = model.validate_model_available().await
             {
+                model.record_provider_result(false, Some("model availability check"));
                 let _ = tx.send(TurnEvent::Failed(format!(
                     "model availability check: {error:#}"
                 )));
@@ -530,6 +531,7 @@ impl Session {
             }
             let _ = tx.send(TurnEvent::Lines(out));
             let success = response.success;
+            model.record_provider_result(success, response.error.as_deref());
             let _ = tx.send(TurnEvent::Done {
                 result: Some(response),
                 success,
@@ -607,7 +609,7 @@ pub(crate) fn turn_failure_hints(error: &str, current_effort: Option<&str>) -> V
     }
     if hints.is_empty() && error.contains("provider '") {
         let advice = if error.contains("401 ") || error.contains("403 ") {
-            "Check account access with /login or use /setup web."
+            "Check account access with /login or use /setup ui."
         } else if error.contains("429 ") {
             "Rate limited. Retry later or switch with /model."
         } else if error.contains("402 ") {

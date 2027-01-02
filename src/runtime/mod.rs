@@ -3544,6 +3544,23 @@ pub struct ModelState {
 }
 
 impl ModelState {
+    pub(crate) fn record_provider_result(&self, success: bool, error: Option<&str>) {
+        let key = (self.provider_name(), self.model_id());
+        let mut failed = self.settings.last_failed_model.lock().unwrap();
+        if success {
+            if failed.as_ref() == Some(&key) {
+                *failed = None;
+            }
+        } else if error.is_some_and(|e| {
+            e.contains("provider '")
+                || e.contains("not available from")
+                || e.contains("model availability check")
+                || e.contains("model_not_found")
+        }) {
+            *failed = Some(key);
+        }
+    }
+
     fn new(
         provider: Arc<RwLock<ProviderChoice>>,
         provider_store: Arc<dyn RuntimeProviderStore>,
@@ -8647,7 +8664,16 @@ mod tests {
             .await
             .expect("unknown setup action");
         assert!(!unknown.success);
-        assert!(unknown.message.contains("model <id>"));
+        assert!(unknown.message.contains("/setup help"));
+        let help = built
+            .handles
+            .session
+            .run_command("setup", Some("help"))
+            .await
+            .expect("setup help");
+        assert!(help.success);
+        assert!(help.message.contains("/setup ui"));
+        assert!(help.message.contains("model <id>"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

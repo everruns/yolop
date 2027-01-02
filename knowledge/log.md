@@ -1,5 +1,9 @@
 # Knowledge Log
 
+## 2027-01-02, Provider onboarding and settings
+
+- [Setup](specs/configuration.md) chooses the terminal picker or [ACP page](specs/acp.md) by surface. [Interaction journeys](specs/interaction-journeys.md) cover onboarding, management, and sign-in recovery.
+
 ## 2027-01-02, Local setup layouts and editor link detection
 
 - [Local setup](specs/acp.md) uses alphanumeric tokens and offers Split, Grid and List layouts. [Interaction journeys](specs/interaction-journeys.md) check the forms in Chromium.

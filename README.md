@@ -73,8 +73,7 @@ that version are unaffected.
 
 ```bash
 yolop
-# > /setup    connect a provider (guided)
-# > /setup web    open settings in your browser
+# > /setup    connect or manage providers
 # > /model    pick a model any time
 ```
 
@@ -202,11 +201,26 @@ Transparent authorship: commits yolop creates keep your git identity with a `Co-
 
 ## Providers and models
 
-Click the provider in the terminal footer or type `/provider`. Press `c` to
-configure the selected provider, `x` to log out, or `w` for web setup.
-From a shell, run `yolop setup web`. The temporary link opens on the machine
-running Yolop. Keep it private. In an editor, use `/setup web` unless the
-agent runs with `--no-acp-setup-page`.
+Start with **`/setup`**. In a terminal it opens the native picker. In an
+ACP editor it opens local settings and prints a private link in chat. You
+can keep using the editor while the page is open.
+
+- **First use**. Choose ChatGPT, OpenRouter, an API key or a local server.
+  Finish sign-in and choose a model. Keep API keys out of chat.
+- **Already connected**. Choose a provider to change models, replace a key,
+  sign in again or disconnect. ChatGPT also offers a device code when
+  supported. Open **Favorite models** to edit the menu.
+- **Need the browser from a terminal?** Use `/setup ui` or press `w` in the
+  picker. From a shell, run `yolop setup ui`. The link works on the machine
+  running Yolop. If the editor disables local setup, use the shell command.
+- **Need a shortcut?** `/setup status` shows the current settings.
+  `/setup help` lists advanced commands. `/provider` opens the full terminal
+  provider list. Press `c` to configure the highlighted service.
+
+The browser saves the first connection as the default. When adding another
+provider, check **Use for new sessions** only if you want to change the
+default. Settings stay open until you choose **Done**. Saving credentials
+does not send a test message.
 
 Run `yolop login` to pick a provider in a terminal, or `yolop login anthropic`
 to enter a key without displaying it. Use `yolop login codex` for device

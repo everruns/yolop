@@ -69,7 +69,7 @@ impl SetupCliCapability {
     fn command() -> Command {
         Command::new(SETUP_CONTROL_ROUTE)
             .about("Set up provider authentication")
-            .subcommand(Command::new("web").about("Open local provider and model settings in a browser").after_help("Examples:\n  Open the setup page:\n    yolop setup web"))
+            .subcommand(Command::new("ui").about("Open local provider and model settings in a browser").after_help("Examples:\n  Open the setup page:\n    yolop setup ui"))
             .after_help("Examples:\n  Replace an expired OpenAI credential:\n    yolop setup reauthenticate openai\n\n  Authenticate Codex using its device-code flow:\n    yolop setup login codex --device")
             .subcommand(
                 Command::new("status")
@@ -127,7 +127,7 @@ impl SetupCliCapability {
     fn action(matches: &ArgMatches) -> anyhow::Result<SetupAction> {
         Ok(match matches.subcommand() {
             None => SetupAction::Guided,
-            Some(("web", _)) => SetupAction::Web,
+            Some(("ui", _)) => SetupAction::Web,
             Some(("status", _)) => SetupAction::Status,
             Some(("login", matches)) => SetupAction::Login {
                 provider: matches
@@ -729,7 +729,7 @@ impl ControlCapability for SetupCliCapability {
             SetupAction::Web => {
                 let Some(settings) = &self.settings else {
                     return ToolExecutionResult::tool_error(
-                        "Use /setup web in the running session.",
+                        "Use /setup ui in the running session.",
                     );
                 };
                 let page = crate::editor::acp::setup_page::SetupPageService::new(settings.clone());
@@ -757,7 +757,7 @@ impl ControlCapability for SetupCliCapability {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
                             ToolExecutionResult::Success(json!({ "message": format!(
-                                "{message}\n\nRun `yolop setup login <provider>` to authenticate."
+                                "{message}\n\nOpen settings with `yolop setup ui` or run `yolop setup login <provider>` to authenticate."
                             ) }))
                         }
                         other => other,
@@ -840,7 +840,7 @@ mod tests {
     #[test]
     fn bare_setup_opens_guided_setup_and_status_reports_status() {
         assert_eq!(parse(&["setup"]), SetupAction::Guided);
-        assert_eq!(parse(&["setup", "web"]), SetupAction::Web);
+        assert_eq!(parse(&["setup", "ui"]), SetupAction::Web);
         assert_eq!(parse(&["setup", "status"]), SetupAction::Status);
     }
 
