@@ -53,7 +53,7 @@ nav a[aria-current=true] { border-bottom: 2px solid #102743; color: #102743 }
 .add,.between { flex-wrap: wrap }
 .add input { flex: 1 1 180px }
 .entry { gap: 7px }
-.entry button { padding: 6px 10px; font-size: 18px }
+.entry button { display: grid; place-items: center; width: 40px; height: 40px; padding: 0; font-size: 18px; line-height: 1 }
 @media(max-width: 720px) {
   body { background: white }
   main { border: 0; width: 100%; margin: 0 auto }
@@ -67,7 +67,7 @@ nav a[aria-current=true] { border-bottom: 2px solid #102743; color: #102743 }
   .button { padding: 8px }
   .entry { gap: 3px }
   .entry .logo { display: none }
-  .entry button,nav a { padding: 8px }
+  nav a { padding: 8px }
   select { max-width: 100% }
 }
-form + form { margin-top: 12px }
+article > form + form { margin-top: 12px }

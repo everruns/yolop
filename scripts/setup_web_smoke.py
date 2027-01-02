@@ -118,6 +118,22 @@ printf '%s' "$1" > "$HOME/launch"
             assert 'default_provider = "openrouter"' in path.read_text()
             assert "Default updated" in page.locator("body").inner_text()
             link_to("Favorite models")
+
+            def check_model_buttons():
+                rows = page.locator(".entry").evaluate_all(
+                    """rows => rows.map(row => Array.from(row.querySelectorAll("button"),
+                        button => {
+                            const {x, y, width, height} = button.getBoundingClientRect();
+                            return [x, y, width, height];
+                        }))"""
+                )
+                assert rows
+                for row in rows:
+                    assert len(row) == 3
+                    assert len({tuple(button[1:]) for button in row}) == 1, row
+                    assert [b[0] for b in row] == [b[0] for b in rows[0]], row
+
+            check_model_buttons()
             snap("models")
             page.locator(".entry").last.get_by_title("Move up").click()
             assert "muse-spark" in page.locator(".entry").first.inner_text()
@@ -127,6 +143,7 @@ printf '%s' "$1" > "$HOME/launch"
             page.get_by_text("Add model", exact=False).click()
             assert "demo:free" in path.read_text()
             page.set_viewport_size({"width": 390, "height": 844})
+            check_model_buttons()
             snap("phone-models")
             link_to("Providers")
             snap("phone-settings")
